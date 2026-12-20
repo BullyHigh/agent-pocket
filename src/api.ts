@@ -1,5 +1,6 @@
 export interface Config {
   projects: string[]
+  canCreateProject?: boolean
   writable: boolean
   scope: string
 }
@@ -118,11 +119,13 @@ export interface Message {
   hasCommand?: boolean
   agentId?: string
   task?: RunningTask
+  batch?: RunningTask[]
   attachments?: Attachment[]
   phase?: string
   status?: 'inProgress' | 'completed' | 'failed' | 'declined'
 }
 export interface AgentDetail {
+  batch?: boolean
   name: string
   info: string
   effort?: string | null
@@ -162,6 +165,7 @@ export interface Client {
   usage(): Promise<UsageReport>
   resetQuota(): Promise<{ outcome: ResetOutcome }>
   config(): Promise<Config>
+  createProject(name: string): Promise<{ name: string }>
   models(): Promise<ModelOption[]>
   list(
     search: string,
@@ -253,6 +257,7 @@ const real: Client = {
     return result
   },
   config: () => get('config'),
+  createProject: (name) => get('projects', { name }),
   models: () => get('models'),
   list: (search, project, cursor) =>
     get('threads?' + new URLSearchParams({ search, project, cursor })),

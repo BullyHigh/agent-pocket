@@ -18,7 +18,7 @@ from projection import (
     cli_detail,
     command_detail,
     project_item,
-    terminal_task,
+    terminal_tasks,
 )
 
 SOCKET = (
@@ -378,7 +378,8 @@ async def running_tasks(rpc, tid, projects, *, all_chats=False):
             async for row in _rows(
                 rpc, "thread/backgroundTerminals/list", threadId=tid, limit=100
             ):
-                tasks[row["itemId"]] = terminal_task(row)
+                for task in terminal_tasks(row):
+                    tasks[task["id"]] = task
     except (RpcError, TimeoutError):
         pass
 
@@ -455,6 +456,17 @@ async def agent_detail(rpc, tid, task, turn, projects, *, all_chats=False):
             else (latest_turn or {}).get("status", "completed"),
         }
 
+    index = None
+    if task.startswith("batch/"):
+        position, _, task = task.removeprefix("batch/").partition("/")
+        if (
+            not task
+            or not position.isascii()
+            or not position.isdigit()
+            or len(position) > 2
+        ):
+            raise HTTPException(404, "未找到子 Agent 记录")
+        index = int(position)
     # Running terminals can appear before the command is written into history.
     if turn:
         try:
@@ -463,13 +475,15 @@ async def agent_detail(rpc, tid, task, turn, projects, *, all_chats=False):
             if exc.status_code != 404:
                 raise
         else:
-            if item.get("type") == "commandExecution" and (data := cli_detail(item)):
+            if item.get("type") == "commandExecution" and (
+                data := cli_detail(item, index)
+            ):
                 return data
             raise HTTPException(404, "这条记录不是子 Agent")
     async for row in _rows(
         rpc, "thread/backgroundTerminals/list", threadId=tid, limit=100
     ):
-        if row.get("itemId") == task and (data := cli_detail(row)):
+        if row.get("itemId") == task and (data := cli_detail(row, index)):
             return data
     raise HTTPException(404, "未找到子 Agent 记录")
 

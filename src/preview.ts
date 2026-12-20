@@ -222,7 +222,12 @@ export const preview: Client = {
     )
   },
   async config() {
-    return { projects, writable: true, scope: 'demo' }
+    return { projects: [...projects], writable: true, scope: 'demo', canCreateProject: true }
+  },
+  async createProject(name) {
+    if (projects.includes(name)) throw new ApiError('项目已存在，请换个名称。', undefined, 409)
+    projects.push(name)
+    return { name }
   },
   async list(search, project) {
     return {

@@ -84,7 +84,6 @@ onBeforeUnmount(() => {
       <template v-if="detail">
         <strong>{{ detail.name }}</strong>
         <b v-if="detail.effort" class="agent-effort"> · {{ detail.effort }}</b>
-        <span v-if="detail.effortFromConfig">（按配置）</span>
         <span v-if="detail.info" class="source"> · {{ detail.info }}</span>
         <h3>输入</h3>
         <div class="prompt">{{ detail.input || '没有记录输入文本' }}</div>
@@ -95,6 +94,7 @@ onBeforeUnmount(() => {
           class="markdown"
           v-html="renderMarkdown(detail.output)"
         ></div>
+        <p v-else-if="detail.batch">{{ running ? '并行任务运行中，等待汇总…' : '未能单独获取这项任务的输出' }}</p>
         <p v-else-if="running">运行中，等待输出…</p>
         <p v-else>没有记录可显示的输出</p>
       </template>

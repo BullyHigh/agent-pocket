@@ -61,7 +61,7 @@ def save(project, name, data):
     return {"id": str(token), "name": name}
 
 
-def _open(root, path):
+def open_owned(root, path):
     # Resolve every component relative to a pinned directory. Reject symlinks,
     # devices, pipes and hard links even if a file changed since rendering.
     parts = path.relative_to(root).parts
@@ -97,7 +97,7 @@ def inputs(payload, project):
             if folder.is_symlink():
                 raise FileNotFoundError
             (path,) = folder.iterdir()
-            with _open(root, path) as f:
+            with open_owned(root, path) as f:
                 if image_type(f.read(16)):
                     images.append({"type": "localImage", "path": str(path)})
             files.append(str(path))
@@ -125,7 +125,7 @@ class Asset:
     def read(self):
         try:
             if self.path:
-                with _open(self.root, self.path) as f:
+                with open_owned(self.root, self.path) as f:
                     data = f.read(MAX_FILE + 1)
             else:
                 encoded = (

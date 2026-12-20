@@ -301,3 +301,68 @@ def test_cli_stdin_literal_omits_shell_wrapper():
         "command": "codex exec -p deepseek - <<'TASK'\n审查代码\n保留原样\nTASK\necho done"
     }
     assert cli_detail(item)["input"] == "审查代码\n保留原样"
+
+
+def test_literal_parallel_prompts_are_separate_and_redacted():
+    command = """for job in '审查接口
+检查返回值' "检查样式 TOKEN=private"; do
+codex exec -p deepseek --ephemeral "${job}" &
+done; wait"""
+    item = {
+        "type": "commandExecution",
+        "command": command,
+        "id": "pair",
+        "status": "inProgress",
+    }
+    batch = project_item(item)["batch"]
+    assert [t["preview"] for t in batch] == ["审查接口…", "检查样式 [敏感内容已隐藏]"]
+    assert cli_detail(item, 0)["input"] == "审查接口\n检查返回值"
+    assert "private" not in cli_detail(item, 1)["input"]
+    item.update(status="completed", aggregatedOutput="混合输出")
+    assert not cli_detail(item, 0)["output"]
+    assert "审查接口" not in str(project_item(item))
+    assert cli_detail(item, 2) is None
+
+
+@pytest.mark.parametrize(
+    "values", ['"$(example)"', '"$list"', "*.md", "`echo example`"]
+)
+def test_dynamic_list_is_not_expanded(values):
+    command = f'for job in {values}; do codex exec "$job" & done; wait'
+    assert cli_detail({"command": command}, 0) is None
+    assert not cli_detail({"command": command})["input"]
+    assert not terminal_task({"command": command, "id": "job"})["preview"]
+
+
+def test_batch_output_only_from_matching_private_result(monkeypatch, tmp_path):
+    import cli_loop
+    from attachments import open_owned
+
+    command = """for task in '一' '二'; do
+out=$(mktemp /tmp/pocket-review.XXXXXX); echo "$out"; codex exec -o "$out" "$task" > "$out.log" 2>&1 &
+done; wait"""
+    paths = [tmp_path / ("pocket-review." + suffix) for suffix in ("abc123", "ABC987")]
+    for i, path in enumerate(paths):
+        path.write_text(f"输出{i} TOKEN=private")
+        path.chmod(0o600)
+    monkeypatch.setattr(
+        cli_loop,
+        "open_owned",
+        lambda root, path: open_owned(tmp_path, tmp_path / path.name),
+    )
+    stamp = paths[1].stat().st_ctime_ns // 1_000_000
+    item = {
+        "command": command,
+        "status": "completed",
+        "aggregatedOutput": "".join(f"/tmp/{p.name}\n" for p in paths),
+        "startedAtMs": stamp - 10000,
+        "completedAtMs": stamp + 10000,
+    }
+    assert cli_detail(item, 1)["output"] == "输出1 [敏感内容已隐藏]"
+    assert not cli_detail(dict(item, completedAtMs=stamp - 100), 1)["output"]
+    assert not cli_detail(dict(item, aggregatedOutput="/tmp/other\n/tmp/other\n"), 1)[
+        "output"
+    ]
+    paths[1].unlink()
+    paths[1].symlink_to(paths[0])
+    assert not cli_detail(item, 1)["output"]

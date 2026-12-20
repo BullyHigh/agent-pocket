@@ -721,3 +721,56 @@ footer > small {
   min-height: 34px;
   padding: 5px;
 }
+
+/* The launch screen uses the available height above the bottom navigation. */
+footer.welcome {
+  position: static;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding-top: 8px;
+  overflow-y: auto;
+  pointer-events: auto;
+}
+.welcome > * {
+  flex: none;
+}
+.welcome > :is(.directory-trigger, .composer, .picked, .error) {
+  margin-inline: max(8px, (100% - 600px) / 2);
+  max-width: min(600px, 100% - 16px);
+}
+.welcome .directory-trigger {
+  height: 34px;
+  margin-bottom: 7px;
+  border-radius: 10px;
+}
+.welcome .composer {
+  padding: 10px 10px 9px 12px;
+  border-radius: 18px;
+  box-shadow: 0 4px 16px #1f467110;
+}
+.welcome .input-line {
+  align-items: flex-start;
+}
+.welcome textarea {
+  font-size: 16px;
+  line-height: 23px;
+  min-height: clamp(64px, 12dvh, 116px);
+  max-height: clamp(64px, 30dvh, 250px);
+}
+.welcome .chat-bar {
+  margin-top: auto;
+}
+.welcome.keyboard-open::after {
+  content: '';
+  margin-top: auto;
+}
+@media (max-height: 320px) {
+  .welcome .directory-trigger {
+    margin-top: auto;
+  }
+  .welcome textarea {
+    min-height: 36px;
+  }
+}

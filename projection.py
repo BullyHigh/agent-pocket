@@ -15,6 +15,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from cli_loop import parse_loop, review_result
+
 __all__ = [
     "agent_text",
     "child_task",
@@ -22,6 +24,7 @@ __all__ = [
     "command_detail",
     "project_item",
     "terminal_task",
+    "terminal_tasks",
 ]
 
 _MAX_DETAIL = 120
@@ -195,7 +198,7 @@ def _preview(text):
     return _clean_detail(line + ("…" if len(lines) > 1 else "")) or ""
 
 
-def _cli_details(args):
+def _cli_details(args, *, loop_variable=None):
     # Only accept a positional prompt after options we can parse unambiguously.
     values = {}
     ignore_config = False
@@ -253,6 +256,10 @@ def _cli_details(args):
         info.append(mode)
     # _invocations inserts a separator after each newline, including quoted ones.
     prompt = prompt.replace("\n;", "\n")
+    if prompt != loop_variable and re.fullmatch(r"\$(?:\w+|\{\w+\})", prompt):
+        # There is no shell environment in a saved command. Don't show a
+        # variable name as if it were the prompt received by the agent.
+        prompt = ""
     agent = {"name": name, "info": " · ".join(info), "preview": _preview(prompt)}
     key = "model_reasoning_effort"
     if effort := _effort(values.get(key, defaults.get(key))):
@@ -365,7 +372,40 @@ def _operation(binary, args):
     return _command_text(binary)
 
 
+def _batch(script):
+    loop = parse_loop(script)
+    if loop:
+        agent, prompt = _cli_details(
+            [*loop.args, loop.variable], loop_variable=loop.variable
+        )
+        if prompt == loop.variable:
+            return loop, agent
+    return None
+
+
+def terminal_tasks(row: dict) -> list[dict]:
+    if batch := _batch(_script(row.get("command") or "")):
+        loop, agent = batch
+        key = row.get("itemId") or row["id"]
+        if type(row.get("startedAtMs")) is int:
+            agent["startedAtMs"] = row["startedAtMs"]
+        return [
+            {
+                **agent,
+                "id": f"batch/{i}/{key}",
+                "agent": True,
+                "preview": _preview(prompt),
+            }
+            for i, prompt in enumerate(loop.prompts)
+        ]
+    return [_single_task(row)]
+
+
 def terminal_task(row: dict) -> dict:
+    return terminal_tasks(row)[0]
+
+
+def _single_task(row: dict) -> dict:
     # Both live items and the background terminal list use the same item ID.
     task = {"id": row.get("itemId") or row["id"], "agent": False}
     if type(row.get("startedAtMs")) is int:
@@ -487,8 +527,31 @@ def _cli_output(raw):
     ).strip()
 
 
-def cli_detail(item):
+def cli_detail(item, index=None):
     command = _script(item.get("command") or "")
+    if batch := _batch(command):
+        loop, agent = batch
+        index = 0 if index is None else index
+        if not 0 <= index < len(loop.prompts):
+            return None
+        status = item.get("status", "inProgress")
+        output = ""
+        if status != "inProgress" and loop.review_files:
+            output = review_result(
+                item, _command_output(item, command), len(loop.prompts), index
+            )
+        elif len(loop.prompts) == 1 and not loop.review_files:
+            output = _cli_output(_command_output(item, command))
+        agent.pop("preview", None)
+        return {
+            **agent,
+            "input": agent_text(loop.prompts[index]),
+            "output": agent_text(output),
+            "status": status,
+            "batch": True,
+        }
+    if index is not None:
+        return None
     for words in _invocations(command):
         if words[0].rsplit("/", 1)[-1] != "codex" or words[1:2] != ["exec"]:
             continue
@@ -582,8 +645,17 @@ def _activity(item_id: str, kind: str, item: dict) -> dict:
         result["hasCommand"] = True
         running = item.get("status") == "inProgress"
         if running or "codex" in (item.get("command") or ""):
-            task = terminal_task(item)
-            if running:
+            tasks = terminal_tasks(item)
+            task = tasks[0]
+            if task["id"].startswith("batch/"):
+                result["batch"] = (
+                    tasks
+                    if running
+                    else [
+                        {"id": t["id"], "name": t["name"], "agent": True} for t in tasks
+                    ]
+                )
+            elif running:
                 result["task"] = task
             if task["agent"]:
                 result.update(agentId=item_id, text="子Agent", detail=task["name"])

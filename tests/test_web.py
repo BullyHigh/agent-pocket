@@ -10,6 +10,7 @@ from websockets.sync.server import unix_serve
 
 import bridge
 import permissions
+import projects
 from server import ROOT, Settings, create_app
 
 ORIGIN = "http://127.0.0.1:8787"
@@ -38,6 +39,7 @@ def fake(tmp_path, monkeypatch):
     finish = threading.Event()
 
     def handle(ws):
+        experimental = False
         for raw in ws:
             req = json.loads(raw)
             if "method" not in req:
@@ -73,6 +75,12 @@ def fake(tmp_path, monkeypatch):
             if state.get("prompts") and state["busy"]:
                 thread["status"]["activeFlags"] = ["waitingOnApproval"]
             result = {}
+            if method == "initialize":
+                experimental = params["capabilities"]["experimentalApi"]
+            if method in ("project/create", "project/list") or (
+                method == "thread/start" and "projectId" in params
+            ):
+                assert experimental
             if method == "initialized":
                 continue
             if method == "model/list":
@@ -86,6 +94,12 @@ def fake(tmp_path, monkeypatch):
                         }
                     ]
                 }
+            if method == "project/list":
+                result = {"data": state.get("projects", [])}
+            if method == "project/create":
+                project = dict(params, id=str(uuid4()))
+                state.setdefault("projects", []).append(project)
+                result = {"project": project}
             if method == "thread/start":
                 state["start_params"] = params
             if method in ("thread/resume", "thread/start"):
@@ -1720,3 +1734,81 @@ def test_builtin_agent_scopes_and_filters_messages(fake):
         assert c.get(url).status_code == 404
         child.update(parentThreadId=ID, cwd="/other")
         assert c.get(url).status_code == 404
+
+
+def test_create_native_project_and_reopen(fake, tmp_path, monkeypatch):
+    parent = tmp_path / "projects"
+    monkeypatch.setattr(projects, "PARENT", parent)
+    name = "口袋 App"
+    path = parent / name
+    with client(all_chats=True) as c:
+        assert c.get("/api/config").json()["canCreateProject"]
+        response = c.post("/api/projects", headers=HEADERS, json={"name": name})
+        assert response.json() == {"name": name}
+        assert path.is_dir()
+        project = fake["projects"][0]
+        assert project["roots"] == [{"path": str(path)}]
+        assert (
+            c.post("/api/projects", headers=HEADERS, json={"name": name}).status_code
+            == 409
+        )
+    fake["cwd"] = str(path)
+    with client(all_chats=True) as c:
+        assert name in c.get("/api/config").json()["projects"]
+        data = dict(payload(), project=name)
+        assert c.post("/api/send", json=data, headers=HEADERS).status_code == 200
+        assert fake["start_params"]["projectId"] == project["id"]
+        c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+
+
+def test_create_project_boundaries(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "PARENT", tmp_path)
+    with client(all_chats=True) as c:
+        (tmp_path / "exists").mkdir()
+        (tmp_path / "link").symlink_to(tmp_path / "exists")
+        for name in [
+            "../other",
+            "/tmp",
+            ".git",
+            "nested/subdir",
+            " ",
+            "exists",
+            "link",
+        ]:
+            r = c.post("/api/projects", headers=HEADERS, json={"name": name})
+            assert r.status_code in (400, 409)
+    for options in [{"write": False, "all_chats": True}, {"all_chats": False}]:
+        with client(**options) as c:
+            assert not c.get("/api/config").json()["canCreateProject"]
+            assert (
+                c.post(
+                    "/api/projects", headers=HEADERS, json={"name": "new"}
+                ).status_code
+                == 403
+            )
+    assert "project/create" not in fake["calls"]
+    assert not (tmp_path / "new").exists()
+
+
+def test_parallel_cli_terminal_and_history_use_same_ids(fake):
+    command = 'for job in "检查接口" "检查样式"; do codex exec "$job" & done; wait'
+    fake["terminals"] = [{"itemId": "helper", "command": command}]
+    url = f"/api/threads/{ID}"
+    with client(write=False) as c:
+        tasks = c.get(url).json()["thread"]["tasks"]
+        assert [t["preview"] for t in tasks] == ["检查接口", "检查样式"]
+        second = url + "/agent?task=" + tasks[1]["id"] + "&turn=turn"
+        assert c.get(second).json()["input"] == "检查样式"
+        fake["terminals"] = []
+        item = {
+            "id": "helper",
+            "command": command,
+            "type": "commandExecution",
+            "status": "completed",
+        }
+        fake["items"] = [{"turnId": "turn", "item": item}]
+        group = c.get(url).json()["items"][0]["batch"]
+        assert [t["id"] for t in group] == [t["id"] for t in tasks]
+        assert c.get(second).json()["input"] == "检查样式"
+        assert c.get(second.replace("batch/1/", "batch/2/")).status_code == 404
+        assert c.get(second.replace("turn=turn", "turn=other")).status_code == 404

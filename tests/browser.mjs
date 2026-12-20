@@ -247,8 +247,32 @@ try {
   const projectBox = await directory.boundingBox()
   const newBox = await page.locator('.composer').boundingBox()
   assert.ok(projectBox.y + projectBox.height <= newBox.y)
+  const brandBox = await page.getByRole('heading', { name: 'Agent Pocket' }).boundingBox()
+  const middle = (brandBox.y + newBox.y + newBox.height) / 2
+  assert.ok(Math.abs(middle - page.viewportSize().height / 2) < 50)
+  assert.ok(newBox.height > flat)
   await snapshot('new-chat')
   await page.keyboard.type('draft')
+  await directory.tap()
+  await directories.getByText('新建项目').tap()
+  const projectName = page.getByLabel('项目名称')
+  await page.setViewportSize({ width: 390, height: 420 })
+  await switcher.waitFor({ state: 'hidden' })
+  await projectName.fill('notebook')
+  const create = page.getByRole('button', { name: '创建并选中' })
+  await create.click()
+  await page.getByRole('alert').filter({ hasText: /已存在/ }).waitFor()
+  await projectName.fill('口袋笔记')
+  await snapshot('new-project')
+  await create.click()
+  await page.getByRole('dialog').waitFor({ state: 'hidden' })
+  assert.equal(await directory.innerText(), '口袋笔记')
+  const compact = await page.locator('.composer').boundingBox()
+  assert.ok(compact.y > 0 && compact.y + compact.height <= 420)
+  await snapshot('new-chat-keyboard')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await switcher.waitFor()
+  assert.equal(await input.inputValue(), 'draft')
   await directory.tap()
   await directories.getByRole('button', { name: 'photo-tools' }).tap()
   await directories.waitFor({ state: 'hidden' })
@@ -943,7 +967,14 @@ try {
     const url = new URL(r.request().url())
     if (offline) return r.abort('internetdisconnected')
     if (url.pathname.endsWith('/agent')) {
-      const cli = url.searchParams.get('task') === 'cli'
+      const task = url.searchParams.get('task')
+      if (task === 'batch/1/pair') {
+        assert.equal(url.searchParams.get('turn'), 'turn')
+        return r.fulfill({ json: {
+          name: 'DeepSeek', input: '检查样式', output: '样式通过', status: 'completed',
+        } })
+      }
+      const cli = task === 'cli'
       const done = !cli || ++agentReads > 1
       return r.fulfill({ json: {
         name: cli ? 'DeepSeek-Flash' : 'gpt-6',
@@ -1012,6 +1043,34 @@ try {
   const commands = tasks.getByRole('button', { name: /Bash.*2/ })
   const agents = tasks.getByRole('button', { name: /子Agent.*2/ })
   await agents.waitFor()
+  // One shell loop arrives via both the terminal list and the live item.
+  const pair = ['检查接口', '检查样式'].map((preview, i) => ({
+    id: 'batch/' + i + '/pair', name: 'DeepSeek', agent: true, preview,
+  }))
+  const groupEvent = { id: 'turn/pair', role: 'activity', text: '子Agent',
+    agentId: 'pair', batch: pair, status: 'inProgress', hasCommand: true }
+  thread.tasks.push(...pair)
+  await real.clock.fastForward(3100)
+  const four = tasks.getByRole('button', { name: /子Agent.*4/ })
+  await four.waitFor()
+  live.send(JSON.stringify(groupEvent))
+  const second = real.locator('.tool-group').getByText('DeepSeek · 2', { exact: true })
+  await second.waitFor()
+  await four.click()
+  await tasks.getByText('任务 · 检查样式').click()
+  const result = real.getByRole('dialog', { name: '子Agent 详情' })
+  await result.getByText('样式通过').waitFor()
+  await real.goBack()
+  await result.waitFor({ state: 'hidden' })
+  await four.click()
+  thread.tasks.splice(-pair.length)
+  live.send(JSON.stringify({ ...groupEvent, status: 'completed' }))
+  await real.clock.fastForward(3100)
+  await agents.waitFor()
+  await second.click()
+  await result.getByText('检查样式').waitFor()
+  await real.goBack()
+  await result.waitFor({ state: 'hidden' })
   // Count live CLI helpers immediately, once per ID across both sources.
   for (const [id, count] of [['second-cli', 3], ['cli', 2]]) {
     live.send(JSON.stringify({
@@ -1059,7 +1118,7 @@ try {
   await preview.click()
   await agentPage.getByText(/等待输出/).waitFor()
   assert.equal((await agentPage.locator('.agent-effort').innerText()).trim(), '· Low')
-  await agentPage.getByText(/按配置/).waitFor()
+  assert.doesNotMatch(await agentPage.innerText(), /（按配置）/)
   await agentPage.getByText(/确保超长文字/).waitFor()
   await real.clock.fastForward(3100)
   await agentPage.getByText('检查通过', { exact: true }).waitFor()

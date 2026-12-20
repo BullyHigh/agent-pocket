@@ -8,6 +8,7 @@ import os
 import re
 import time
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
@@ -25,6 +26,7 @@ from websockets.exceptions import WebSocketException
 
 import attachments
 import bridge
+import projects
 from approvals import Inbox
 from permissions import Permissions
 
@@ -165,6 +167,10 @@ class QuotaReset(BaseModel):
     confirmed: StrictBool
 
 
+class NewProject(BaseModel):
+    name: str = Field(max_length=80)
+
+
 class ModelChoice(BaseModel):
     model: str
     effort: str
@@ -260,7 +266,36 @@ class PageVersions:
 
 
 def create_app(cfg: Settings):
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    fixed_projects, fixed_ids = cfg.projects.copy(), cfg.project_ids.copy()
+    project_lock = asyncio.Lock()
+    can_create = cfg.write and cfg.all_chats
+    checked_at = None
+
+    async def sync_projects():
+        nonlocal checked_at
+        if not can_create or (
+            checked_at is not None and time.monotonic() - checked_at < 30
+        ):
+            return
+        try:
+            async with (
+                asyncio.timeout(2),
+                project_lock,
+                bridge.connect(experimental=True) as rpc,
+            ):
+                entries = await projects.registered(rpc)
+                cfg.projects, cfg.project_ids = fixed_projects.copy(), fixed_ids.copy()
+                projects.restore(cfg, entries)
+                checked_at = time.monotonic()
+        except RPC_ERRORS:
+            LOG.warning("Codex project list unavailable")
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        await sync_projects()
+        yield
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(GZipMiddleware, minimum_size=800, compresslevel=4)
     versions = PageVersions()
     permissions = Permissions()
@@ -318,7 +353,18 @@ def create_app(cfg: Settings):
         scope = hashlib.sha256(
             (cfg.origin + (cfg.serve_login or cfg.email)).encode()
         ).hexdigest()[:16]
-        return {"projects": list(cfg.projects), "writable": cfg.write, "scope": scope}
+        await sync_projects()
+        return {
+            "projects": list(cfg.projects),
+            "writable": cfg.write,
+            "scope": scope,
+            "canCreateProject": can_create,
+        }
+
+    @app.post("/api/projects")
+    async def create_project(p: NewProject):
+        async with project_lock:
+            return {"name": await projects.create(cfg, p.name)}
 
     @app.get("/api/models")
     async def models():
@@ -486,7 +532,12 @@ def create_app(cfg: Settings):
         created = []
         tid = None
         try:
-            async with bridge.connect(experimental=p.mode == "queue") as rpc:
+            # Codex gates thread/start's projectId behind the experimental API.
+            catalog = cfg.projects
+            project_id = cfg.project_ids.get(p.project) if not p.id else None
+            async with bridge.connect(
+                experimental=p.mode == "queue" or project_id is not None
+            ) as rpc:
                 async with start_lock:
                     if p.mode != "start":
                         result, message = await bridge.followup(
@@ -500,9 +551,9 @@ def create_app(cfg: Settings):
                     tid, turn, sandbox, cwd = await bridge.begin(
                         rpc,
                         p,
-                        cfg.projects,
+                        catalog,
                         created,
-                        cfg.project_ids.get(p.project),
+                        project_id,
                         all_chats=cfg.all_chats,
                     )
                     active[tid] = run

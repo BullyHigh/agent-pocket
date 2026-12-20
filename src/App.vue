@@ -8,7 +8,6 @@ import {
   ChevronDown,
   ChevronUp,
   Folder,
-  Check,
   ArrowDown,
   RefreshCw,
   Settings,
@@ -21,6 +20,8 @@ import {
   X,
 } from 'lucide-vue-next'
 import BottomSheet from './BottomSheet.vue'
+import PocketLogo from './PocketLogo.vue'
+import ProjectSheet from './ProjectSheet.vue'
 import ModelSheet from './ModelSheet.vue'
 import HistorySheet from './HistorySheet.vue'
 import QueueSheet from './QueueSheet.vue'
@@ -223,6 +224,14 @@ function chooseDirectory(name: string) {
   chosen.value = name
   closeSheet()
 }
+async function createProject(name: string) {
+  const scope = config.value.scope
+  const result = await api.createProject(name)
+  if (config.value.scope === scope && !config.value.projects.includes(result.name)) {
+    config.value = { ...config.value, projects: [...config.value.projects, result.name] }
+  }
+  return result
+}
 function applyChoice(value?: ModelChoice) {
   if (value) choices.value[id.value] = value
   else delete choices.value[id.value]
@@ -340,6 +349,12 @@ const runningTasks = computed(() => {
   for (const m of commands.values()) {
     if (m.status !== 'inProgress' || !m.id.startsWith(prefix)) continue
     const key = m.id.slice(prefix.length)
+    if (m.batch) {
+      tasks.delete(key)
+      for (const entry of m.batch)
+        tasks.set(entry.id, { ...entry, ...tasks.get(entry.id) })
+      continue
+    }
     const terminal = tasks.get(key)
     if (m.task) {
       // A live item may have a start timestamp absent from the terminal list.
@@ -410,6 +425,20 @@ function turnOf(id: string) {
 const blocks = computed(() => {
   const rows: (Message & { calls?: Message[] })[] = []
   for (const m of visible.value) {
+    if (m.batch) {
+      // Retain the original item ID for history merging and the turn prefix
+      // for detail requests. Only split the rows at display time.
+      m.batch.forEach((entry, index) => {
+        const call = {
+          ...m,
+          id: turnOf(m.id) + entry.id,
+          agentId: entry.id,
+          detail: entry.name + ' · ' + (index + 1),
+        }
+        rows.push({ ...call, calls: [call] })
+      })
+      continue
+    }
     const previous = rows.at(-1)
     if (m.role !== 'activity') rows.push(m)
     else if (
@@ -951,7 +980,7 @@ let viewportWidth = window.innerWidth
 function viewportChanged() {
   const { innerWidth, innerHeight } = window
   const editing = document.activeElement?.matches(
-    'textarea, input[type="search"]',
+    'textarea, input[type="search"], input[type="text"]',
   )
   if (innerWidth !== viewportWidth || (!editing && !keyboardOpen.value)) {
     viewportWidth = innerWidth
@@ -1222,23 +1251,16 @@ onBeforeUnmount(() => {
         </button>
       </section>
     </BottomSheet>
-    <BottomSheet
+    <ProjectSheet
       v-if="sheet === 'directory' && newChat"
-      title="选择工作目录"
+      :projects="config.projects"
+      :chosen="chosen"
+      :create="config.canCreateProject && online ? createProject : undefined"
+      @select="chooseDirectory"
+      @created="chooseDirectory"
+      @denied="problem"
       @close="closeSheet()"
-    >
-      <section class="directory-options">
-        <button
-          v-for="p in config.projects"
-          :key="p"
-          :aria-current="p === chosen"
-          @click="chooseDirectory(p)"
-        >
-          <Folder /><span>{{ p }}</span
-          ><Check v-if="p === chosen" />
-        </button>
-      </section>
-    </BottomSheet>
+    />
     <ModelSheet
       v-if="sheet === 'model'"
       :load="models.get"
@@ -1264,6 +1286,7 @@ onBeforeUnmount(() => {
     />
     <section
       :key="id"
+      v-show="!newChat"
       ref="feed"
       class="feed"
       :style="{ fontSize: font + 'px', '--footer-height': footerHeight + 'px' }"
@@ -1387,7 +1410,8 @@ onBeforeUnmount(() => {
       @denied="problem"
       @close="closeSheet()"
     />
-    <footer ref="footer" :class="{ 'keyboard-open': keyboardOpen }">
+    <footer ref="footer" :class="{ 'keyboard-open': keyboardOpen, welcome: newChat }">
+      <PocketLogo v-if="newChat" />
       <button
         class="down icon"
         :class="{ updated: hasUpdates }"
@@ -1497,7 +1521,7 @@ onBeforeUnmount(() => {
             :readonly="busy"
             aria-label="消息"
             :placeholder="
-              active ? '输入消息，排队或插入本轮…' : '给 Codex 发消息…'
+              active ? '输入消息，排队或插入本轮…' : newChat ? '想做点什么？' : '给 Codex 发消息…'
             "
             v-model="draft"
           ></textarea>
