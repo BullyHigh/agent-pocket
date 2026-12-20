@@ -1,0 +1,1722 @@
+"""Isolated local socket for the write path. Never starts a real Codex turn."""
+
+import json
+import threading
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from websockets.sync.server import unix_serve
+
+import bridge
+import permissions
+from server import ROOT, Settings, create_app
+
+ORIGIN = "http://127.0.0.1:8787"
+ID = str(uuid4())
+HEADERS = {"origin": ORIGIN}
+
+
+def client(write=True, **kwargs):
+    cfg = Settings(ORIGIN, {"web": ROOT}, write=write, **kwargs)
+    return TestClient(create_app(cfg), base_url=cfg.origin, client=("127.0.0.1", 11211))
+
+
+@pytest.fixture
+def fake(tmp_path, monkeypatch):
+    monkeypatch.setattr(permissions, "STORE", tmp_path / "permissions")
+    monkeypatch.setattr(permissions, "SESSIONS", tmp_path / "sessions")
+    socket = tmp_path / "test.sock"
+    monkeypatch.setattr(bridge, "SOCKET", socket)
+    state = {
+        "calls": [],
+        "busy": False,
+        "approval": "never",
+        "cwd": str(ROOT),
+        "sandbox": "workspaceWrite",
+    }
+    finish = threading.Event()
+
+    def handle(ws):
+        for raw in ws:
+            req = json.loads(raw)
+            if "method" not in req:
+                state["responses"].append((req["id"], req["result"]))
+                if len(state["responses"]) == len(state["prompts"]):
+                    state["busy"] = False
+                    ws.send(
+                        json.dumps(
+                            {
+                                "method": "turn/completed",
+                                "params": {
+                                    "threadId": ID,
+                                    "turn": {"id": "turn"},
+                                },
+                            }
+                        )
+                    )
+                continue
+            method = req["method"]
+            params = req.get("params", {})
+            state["calls"].append(method)
+            thread = {
+                "id": ID,
+                "name": "测试会话",
+                "path": state.get("path"),
+                "projectId": params.get("projectId"),
+                "cwd": state["cwd"],
+                "createdAt": 100,
+                "recencyAt": state.get("recency", 120),
+                "updatedAt": state.get("updated", 123),
+                "status": {"type": "active" if state["busy"] else "idle"},
+            }
+            if state.get("prompts") and state["busy"]:
+                thread["status"]["activeFlags"] = ["waitingOnApproval"]
+            result = {}
+            if method == "initialized":
+                continue
+            if method == "model/list":
+                result = {
+                    "data": [
+                        {
+                            "model": "test-model",
+                            "displayName": "Test model",
+                            "defaultReasoningEffort": "low",
+                            "supportedReasoningEfforts": [{"reasoningEffort": "low"}],
+                        }
+                    ]
+                }
+            if method == "thread/start":
+                state["start_params"] = params
+            if method in ("thread/resume", "thread/start"):
+                result = {
+                    "thread": thread,
+                    "approvalPolicy": params.get("approvalPolicy", state["approval"]),
+                    "cwd": state["cwd"],
+                    "model": params.get("model", bridge.MODEL),
+                    "sandbox": {"type": state["sandbox"]},
+                }
+            if method == "thread/backgroundTerminals/list":
+                result = {"data": state.get("terminals", [])}
+            if method == "thread/list" and "parentThreadId" in params:
+                assert params["parentThreadId"] == ID
+                result = {"data": state.get("children", [])}
+            elif method == "thread/list":
+                state["listing"] = params
+                if "includedThreadIds" in params:
+                    result = {"data": [thread] if state.get("listed", True) else []}
+                else:
+                    result = {"data": [thread, dict(thread, id="other", cwd="/other")]}
+            if method == "thread/read":
+                result = {
+                    "thread": state["child"]
+                    if params["threadId"] == "child"
+                    else thread
+                }
+            if method in ("thread/items/list", "thread/items/read"):
+                result = {
+                    "data": state.get(
+                        "items",
+                        [
+                            {
+                                "turnId": "turn",
+                                "item": {
+                                    "type": "agentMessage",
+                                    "id": "m",
+                                    "text": "hello",
+                                },
+                            },
+                            {
+                                "turnId": "turn",
+                                "item": {
+                                    "type": "reasoning",
+                                    "id": "x",
+                                    "text": "private",
+                                },
+                            },
+                        ],
+                    )
+                }
+            if method == "account/rateLimitResetCredit/consume":
+                state["reset_params"] = params
+                result = {"outcome": state["reset_outcome"], "accountId": "private"}
+            if method == "account/rateLimits/read":
+                state["usage_params"] = params
+                result = {
+                    "accountId": "private",
+                    "rateLimits": {
+                        "primary": {
+                            "usedPercent": 24,
+                            "windowDurationMins": 300,
+                            "resetsAt": 123,
+                        }
+                    },
+                    "rateLimitsByLimitId": None,
+                    "rateLimitResetCredits": state.get("credits"),
+                }
+            if method == "thread/queue/list":
+                if state.get("queue_unavailable"):
+                    ws.send(json.dumps({"id": req["id"], "error": {"code": -32602}}))
+                    continue
+                queue = state.get("queue", [])
+                start = int(params.get("cursor") or 0)
+                end = start + 2
+                result = {
+                    "data": queue[start:end],
+                    "nextCursor": str(end) if end < len(queue) else None,
+                }
+            if method == "thread/queue/reorder":
+                assert params["threadId"] == ID
+                if state.get("reject"):
+                    ws.send(json.dumps({"id": req["id"], "error": {"code": -32600}}))
+                    continue
+                by_id = {q["id"]: q for q in state["queue"]}
+                order = params["queuedSubmissionIds"]
+                assert sorted(order) == sorted(by_id)
+                state["queue"] = [by_id[k] for k in order]
+            if method == "thread/queue/add":
+                params["id"] = str(uuid4())
+                state.setdefault("queue", []).append(params)
+                result = {"queuedSubmission": params}
+            if method in ("thread/queue/update", "thread/queue/delete"):
+                entry = next(
+                    q for q in state["queue"] if q["id"] == params["queuedSubmissionId"]
+                )
+                if method == "thread/queue/update":
+                    entry["input"] = params["input"]
+                    result = {"queuedSubmission": entry}
+                else:
+                    state["queue"].remove(entry)
+                    result = {"deleted": not state.get("consumed")}
+            if method == "turn/steer":
+                state["steer"] = params
+                if state.get("reject"):
+                    ws.send(json.dumps({"id": req["id"], "error": {"code": -32602}}))
+                    continue
+                result = {"turnId": params["expectedTurnId"]}
+            if method == "thread/turns/list":
+                result = {
+                    "data": [
+                        {
+                            "id": state.get("turn", "turn"),
+                            "status": "inProgress" if state["busy"] else "completed",
+                            "startedAt": 1700000000,
+                        }
+                    ]
+                }
+            if method == "turn/start":
+                state["turn_params"] = params
+                assert params["input"][0]["text"] == "第一行\n第二行"
+                state["busy"] = True
+                result = {"turn": {"id": "turn"}}
+                # Events may arrive even before the reply to turn/start.
+                for turn, text in [
+                    ("other", "ignored"),
+                    ("turn", "he"),
+                    ("turn", "llo"),
+                ]:
+                    ws.send(
+                        json.dumps(
+                            {
+                                "method": "item/agentMessage/delta",
+                                "params": {
+                                    "threadId": ID,
+                                    "turnId": turn,
+                                    "itemId": "m",
+                                    "delta": text,
+                                },
+                            }
+                        )
+                    )
+            if method == "turn/interrupt":
+                assert params == {"threadId": ID, "turnId": "turn"}
+                state["busy"] = False
+                finish.set()
+            if (
+                method in ("turn/start", "thread/resume")
+                and state["busy"]
+                and state.get("prompts")
+            ):
+                # Replays and early requests arrive before the original call returns.
+                for prompt in state["prompts"]:
+                    ws.send(json.dumps(prompt))
+                ws.send(json.dumps({"id": req["id"], "result": result}))
+                continue
+            ws.send(json.dumps({"id": req["id"], "result": result}))
+            if method == "turn/start":
+                finish.wait(5)
+                ws.send(
+                    json.dumps(
+                        {
+                            "method": "turn/completed",
+                            "params": {"threadId": ID, "turn": {"id": "turn"}},
+                        }
+                    )
+                )
+
+    with unix_serve(handle, str(socket)) as sock:
+        thread = threading.Thread(target=sock.serve_forever, daemon=True)
+        thread.start()
+        yield state
+        finish.set()
+        sock.shutdown()
+        thread.join(2)
+
+
+def payload(**kw):
+    return dict(project="web", text="第一行\n第二行", request=str(uuid4()), **kw)
+
+
+def test_scope_and_history(fake):
+    with client() as c:
+        assert len(c.get("/api/threads").json()["threads"]) == 1
+        r = c.get("/api/threads/" + ID)
+        assert r.json()["items"] == [
+            {"id": "turn/m", "role": "assistant", "text": "hello"}
+        ]
+        assert r.headers["cache-control"] == "no-store"
+        fake["cwd"] = "/other"
+        assert c.get("/api/threads/" + ID).status_code == 404
+        assert "thread/resume" not in fake["calls"]
+
+
+def test_all_chats_uses_current_account_for_lists_and_direct_access(fake, tmp_path):
+    url = "/api/threads/" + ID
+    with client(all_chats=True) as c:
+        assert c.get("/api/config").json()["projects"] == ["web"]
+        rows = c.get(
+            "/api/threads", params={"search": "测试", "cursor": "next"}
+        ).json()["threads"]
+        assert "cwd" not in fake["listing"]
+        assert fake["listing"]["searchTerm"] == "测试"
+        assert fake["listing"]["cursor"] == "next"
+        assert [t["project"] for t in rows] == ["web", "other"]
+        assert fake["listing"]["currentAccountOnly"]
+        filtered = c.get("/api/threads", params={"project": "web"}).json()
+        assert filtered["threads"] == rows[:1]
+
+        # A matching basename does not grant the configured project's rights.
+        fake["cwd"] = str(tmp_path / "web")
+        page = c.get(url).json()
+        assert not page["thread"]["configuredProject"]
+        assert page["thread"]["queue"]["count"] == 0
+        assert page["items"][0]["text"] == "hello"
+        assert fake["listing"]["includedThreadIds"] == [ID]
+        assert fake["listing"]["currentAccountOnly"]
+        fake["listed"] = False
+        assert c.get(url).status_code == 404
+        fake["cwd"] = str(ROOT)
+        assert c.get(url).status_code == 404
+        for route, data in [
+            ("send", payload(id=ID)),
+            ("send", payload(id=ID, mode="steer", turn="turn")),
+            ("stop", {"id": ID, "turn": "turn"}),
+            ("queue", {"id": ID, "action": "cancel", "item": "q", "version": "v"}),
+        ]:
+            assert (
+                c.post("/api/" + route, json=data, headers=HEADERS).status_code == 404
+            )
+        assert "thread/resume" not in fake["calls"]
+        assert (
+            c.post(
+                f"/api/uploads?thread={ID}&project=web&name=x",
+                headers=HEADERS,
+                content=b"x",
+            ).status_code
+            == 404
+        )
+
+
+def test_all_chats_continue_in_original_directory(fake, tmp_path, monkeypatch):
+    import attachments
+
+    monkeypatch.setattr(attachments, "STORE", tmp_path / "store")
+    fake.update(cwd=str(tmp_path), sandbox="readOnly")
+    url = "/api/threads/" + ID
+    with client(all_chats=True) as c:
+
+        def send(**kw):
+            data = dict(payload(id=ID, **kw), project=tmp_path.name)
+            return c.post("/api/send", headers=HEADERS, json=data)
+
+        assert send().json()["sandbox"] == "readOnly"
+        with c.websocket_connect(
+            "ws://127.0.0.1:8787/api/live/" + ID, headers=HEADERS
+        ) as ws:
+            assert ws.receive_json()["text"] in ("he", "hello")
+        assert send(mode="steer", turn="turn").status_code == 200
+        uploaded = c.post(
+            "/api/uploads",
+            params={"thread": ID, "project": "web", "name": "test.txt"},
+            headers=HEADERS,
+            content=b"test",
+        ).json()
+        assert (
+            send(mode="queue", turn="turn", attachments=[uploaded["id"]]).status_code
+            == 200
+        )
+        content = fake["queue"][0]["input"]
+        assert str(attachments.upload_dir(tmp_path)) in content[0]["text"]
+        (entry,) = c.get(url).json()["thread"]["queue"]["items"]
+        assert entry["files"] == ["test.txt"]
+        cancel = {
+            "id": ID,
+            "action": "cancel",
+            "item": entry["id"],
+            "version": entry["version"],
+        }
+        assert c.post("/api/queue", json=cancel, headers=HEADERS).status_code == 200
+        assert (
+            c.post(
+                "/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS
+            ).status_code
+            == 200
+        )
+        fake["items"] = [
+            {
+                "turnId": "turn",
+                "item": {"id": "u", "type": "userMessage", "content": content},
+            }
+        ]
+        assert c.get(url + "/media?item=turn/u&index=0").content == b"test"
+        assert (
+            c.post(
+                "/api/send",
+                json=dict(payload(), project=tmp_path.name),
+                headers=HEADERS,
+            ).status_code
+            == 403
+        )
+
+
+def test_all_chats_embedded_images_without_local_file_access(fake, tmp_path):
+    fake["cwd"] = str(tmp_path)
+    (tmp_path / "report.txt").write_text("local file")
+    fake["items"] = [
+        {
+            "turnId": "t",
+            "item": {"type": "agentMessage", "id": "a", "text": "[报告](report.txt)"},
+        },
+        {
+            "turnId": "t",
+            "item": {
+                "type": "userMessage",
+                "id": "u",
+                "content": [
+                    {"type": "image", "url": "data:image/png;base64,iVBORw0KGgo="},
+                ],
+            },
+        },
+    ]
+    url = "/api/threads/" + ID
+    with client(all_chats=True) as c:
+        user, answer = c.get(url).json()["items"]
+        assert user["attachments"][0]["image"]
+        assert "attachments" not in answer
+        assert c.get(url + "/media?item=t/u&index=0").content == b"\x89PNG\r\n\x1a\n"
+        assert c.get(url + "/media?item=t/a&index=0").status_code == 404
+
+
+def test_list_uses_conversation_time(fake):
+    with client() as c:
+
+        def listed_time():
+            page = c.get("/api/threads").json()
+            assert fake["listing"]["sortKey"] == "recency_at"
+            return page["threads"][0]["updated"]
+
+        assert listed_time() == 120
+        fake["updated"] = 180
+        assert c.get("/api/threads/" + ID).json()["thread"]["updated"] == 120
+        assert listed_time() == 120
+        fake["recency"] = 200
+        assert listed_time() == 200
+        fake["recency"] = None
+        assert listed_time() == 100
+
+
+def test_page_delta_and_revalidation(fake):
+    def message(key, text):
+        return {
+            "turnId": "turn",
+            "item": {"id": key, "type": "agentMessage", "text": text},
+        }
+
+    url = "/api/threads/" + ID
+    with client() as c:
+        fake["items"] = [message("b", "partial"), message("a", "unchanged")]
+        initial = c.get(url).json()
+        assert initial["thread"]["turnStartedAt"] is None
+        version = initial["version"]
+        headers = {"x-page-version": version}
+        same = c.get(url, headers=headers)
+        assert same.status_code == 204 and same.content == b""
+        assert same.headers["cache-control"] == "no-store"
+        fake["busy"] = True
+        status = c.get(url, headers=headers).json()
+        assert status["thread"]["state"] == "active" and status["patch"] == [0, 1]
+        assert status["thread"]["turnStartedAt"] == 1700000000
+        fake["items"] = [
+            message("c", "new"),
+            message("b", "final"),
+            message("a", "unchanged"),
+        ]
+        delta = c.get(url, headers=headers).json()
+        assert delta["base"] == version and "items" not in delta
+        assert delta["patch"][0] == 0
+        assert [x["text"] for x in delta["patch"][1:]] == ["final", "new"]
+        fake["items"].pop()
+        shifted = c.get(url, headers={"x-page-version": delta["version"]}).json()
+        assert shifted["patch"] == [1, 2]
+        assert "items" in c.get(url, headers={"x-page-version": "expired"}).json()
+        assert "items" in c.get(url + "?cursor=i:old", headers=headers).json()
+        fake["cwd"] = "/other"
+        assert c.get(url, headers=headers).status_code == 404
+
+
+def test_static_cache_policy(tmp_path, monkeypatch):
+    import server
+
+    monkeypatch.setattr(server, "ROOT", tmp_path)
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html></html>")
+    (dist / "assets/index-12345678.js").write_text("var a = 123;" * 1000)
+    with client() as c:
+        path = "/assets/index-12345678.js"
+        r = c.get(path, headers={"accept-encoding": "gzip"})
+        assert "immutable" in r.headers["cache-control"]
+        assert r.headers["content-encoding"] == "gzip"
+        assert c.get(path, headers={"host": "other"}).status_code == 403
+        for url in ["/", "/api/config", "/assets/missing-12345678.js"]:
+            assert c.get(url).headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("new", [True, False])
+def test_stream_then_interrupt_only_the_original_turn(fake, new):
+    with client() as c:
+        if not new:
+            fake["sandbox"] = "readOnly"
+        data = payload() if new else payload(id=ID)
+
+        def send():
+            return c.post("/api/send", json=data, headers=HEADERS)
+
+        assert send().json() == {"id": ID, "turn": "turn", "sandbox": fake["sandbox"]}
+        if new:
+            assert fake["turn_params"]["effort"] == "high"
+        else:
+            assert (
+                "effort" not in fake["turn_params"]
+                and "model" not in fake["turn_params"]
+            )
+        assert send().status_code == 200
+        data["text"] = "changed"
+        assert send().status_code == 409
+        assert fake["calls"].count("turn/start") == 1
+        with c.websocket_connect(
+            "ws://127.0.0.1:8787/api/live/" + ID, headers=HEADERS
+        ) as ws:
+            msg = ws.receive_json()
+            if msg["text"] == "he":
+                msg = ws.receive_json()
+            assert msg["text"] == "hello"
+        assert fake["busy"]
+        for turn, status in (("old", 409), ("turn", 200)):
+            assert (
+                c.post(
+                    "/api/stop", json={"id": ID, "turn": turn}, headers=HEADERS
+                ).status_code
+                == status
+            )
+        assert fake["calls"].count("turn/interrupt") == 1
+
+
+@pytest.mark.parametrize("new", [True, False])
+def test_model_selection(fake, new):
+    with client() as c:
+        assert c.get("/api/models").json()[0]["efforts"] == ["low"]
+        data = payload(choice={"model": "test-model", "effort": "high"})
+        if not new:
+            data["id"] = ID
+        assert c.post("/api/send", json=data, headers=HEADERS).status_code == 409
+        assert "thread/start" not in fake["calls"] and "turn/start" not in fake["calls"]
+        data["request"] = str(uuid4())
+        data["choice"]["effort"] = "low"
+        assert c.post("/api/send", json=data, headers=HEADERS).status_code == 200
+        assert fake["turn_params"]["model"] == "test-model"
+        assert fake["turn_params"]["effort"] == "low"
+        c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+
+
+def test_approval_and_sandbox(fake):
+    with client() as c:
+        fake["approval"] = "unknown"
+        assert (
+            c.post("/api/send", json=payload(id=ID), headers=HEADERS).status_code == 409
+        )
+        fake.update(approval="never", sandbox="dangerFullAccess")
+        assert c.post("/api/send", json=payload(), headers=HEADERS).status_code == 409
+        assert "turn/start" not in fake["calls"]
+        result = c.post("/api/send", json=payload(id=ID), headers=HEADERS)
+        assert result.status_code == 200
+        assert result.json()["sandbox"] == "dangerFullAccess"
+        assert fake["calls"].count("turn/start") == 1
+        c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+
+
+@pytest.mark.parametrize("desktop", [False, True])
+def test_interactive_approvals(fake, desktop):
+    import time
+
+    params = {
+        "threadId": ID,
+        "turnId": "turn",
+        "itemId": "one",
+        "command": "printf test",
+        "availableDecisions": ["accept", "cancel"],
+    }
+    fake.update(
+        approval="on-request",
+        busy=desktop,
+        responses=[],
+        prompts=[
+            {
+                "id": k,
+                "method": "item/commandExecution/requestApproval",
+                "params": params,
+            }
+            for k in (0, "second")
+        ],
+    )
+    url = "/api/approvals/respond"
+    target = {"id": ID, "turn": "turn"}
+    with client() as c:
+        if desktop:
+            assert c.get("/api/threads/" + ID).json()["thread"]["state"] == "attention"
+            assert "thread/resume" not in fake["calls"]
+            assert (
+                c.post(
+                    "/api/approvals/connect", json=target, headers=HEADERS
+                ).status_code
+                == 200
+            )
+        else:
+            assert (
+                c.post("/api/send", json=payload(id=ID), headers=HEADERS).status_code
+                == 200
+            )
+
+        def pending():
+            return c.get("/api/threads/" + ID).json()["thread"].get("approvals", [])
+
+        for _ in range(50):
+            if len(pending()) == 2:
+                break
+            time.sleep(0.01)
+        first, second = pending()
+        assert first["command"] == "printf test"
+        data = dict(target, token=first["id"], decision="accept")
+        assert c.post(url, json=data).status_code == 403
+        assert (
+            c.post(url, json=dict(data, turn="old"), headers=HEADERS).status_code == 409
+        )
+        assert (
+            c.post(
+                url, json=dict(data, decision="acceptForSession"), headers=HEADERS
+            ).status_code
+            == 400
+        )
+        assert c.post(url, json=data, headers=HEADERS).status_code == 200
+        assert c.post(url, json=data, headers=HEADERS).status_code == 409
+        assert pending() == [second]
+        data.update(token=second["id"], decision="cancel")
+        assert c.post(url, json=data, headers=HEADERS).status_code == 200
+        for _ in range(50):
+            if not fake["busy"]:
+                break
+            time.sleep(0.01)
+        assert fake["responses"] == [
+            (0, {"decision": "accept"}),
+            ("second", {"decision": "cancel"}),
+        ]
+        assert not pending()
+    with client(False) as c:
+        assert c.post(url, json=data, headers=HEADERS).status_code == 403
+
+
+def test_access_scope():
+    with client(False) as c:
+        assert c.post("/api/send", json=payload(), headers=HEADERS).status_code == 403
+        for h in (
+            {"host": "other"},
+            {"x-forwarded-for": "127.0.0.1"},
+            {"origin": "https://other.invalid"},
+        ):
+            assert c.get("/api/config", headers=h).status_code == 403
+    with client() as c:
+        assert c.post("/api/send", json=payload()).status_code == 403
+    cfg = Settings(
+        "https://test.example",
+        {"web": ROOT},
+        team="test",
+        email="me@example.org",
+        audience="example",
+    )
+    with TestClient(create_app(cfg), base_url=cfg.origin) as c:
+        assert (
+            c.get(
+                "/api/config", headers={"cf-access-authenticated-user-email": cfg.email}
+            ).status_code
+            == 403
+        )
+
+
+def test_access_checks_signed_identity(monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    cfg = Settings(
+        "https://test.example",
+        {"web": ROOT},
+        team="test",
+        email="me@example.org",
+        audience="demo",
+    )
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr(
+        cfg.keys,
+        "get_signing_key_from_jwt",
+        lambda _: SimpleNamespace(key=key.public_key()),
+    )
+    with TestClient(create_app(cfg), base_url=cfg.origin) as c:
+        for changes, expected in (
+            ({}, 200),
+            ({"email": "other@example.org"}, 403),
+            ({"exp": 1}, 403),
+            ({"aud": "another"}, 403),
+            ({"iss": "not-our-team"}, 403),
+        ):
+            claims = {
+                "aud": cfg.audience,
+                "iss": cfg.issuer,
+                "exp": int(time.time()) + 60,
+                "email": cfg.email,
+                "sub": "example",
+                **changes,
+            }
+            token = jwt.encode(claims, key, algorithm="RS256")
+            r = c.get("/api/config", headers={"cf-access-jwt-assertion": token})
+            assert r.status_code == expected
+
+
+def test_quiet_stream_keeps_running_until_status_changes(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(bridge, "STATUS_CHECK_SECONDS", 0.01)
+    for end in (
+        {"id": "turn", "status": "completed"},
+        {"id": "next", "status": "inProgress"},
+    ):
+
+        async def check(end):
+            rpc = AsyncMock()
+            rpc.event.side_effect = asyncio.Event().wait
+            rpc.call.side_effect = [
+                {"data": [{"id": "turn", "status": "inProgress"}]},
+                {"data": [end]},
+            ]
+            await asyncio.wait_for(bridge.stream(rpc, ID, "turn", lambda _: None), 1)
+            assert [c.args[0] for c in rpc.call.await_args_list] == [
+                "thread/turns/list"
+            ] * 2
+
+        asyncio.run(check(end))
+
+
+def test_activity_and_progress_stream_only_display_fields():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    rpc = AsyncMock()
+    command = {
+        "type": "commandExecution",
+        "id": "cmd",
+        "command": "pytest secret",
+        "aggregatedOutput": "private",
+        "status": "inProgress",
+    }
+
+    def event(method, **data):
+        return {"method": method, "params": {"threadId": ID, "turnId": "t", **data}}
+
+    rpc.event.side_effect = [
+        event("item/started", item=command),
+        event("item/completed", item=dict(command, status="failed")),
+        event(
+            "item/started",
+            item={"type": "agentMessage", "id": "a", "phase": "commentary"},
+        ),
+        event("item/agentMessage/delta", itemId="a", delta="正在复查"),
+        event("turn/completed", turn={"id": "t"}),
+    ]
+    seen = []
+    asyncio.run(bridge.stream(rpc, ID, "t", seen.append))
+    assert [item.get("status") for item in seen[:2]] == ["inProgress", "failed"]
+    assert seen[0]["detail"] == "pytest"
+    assert "secret" not in str(seen) and "private" not in str(seen)
+    assert seen[-1] == {
+        "id": "t/a",
+        "role": "assistant",
+        "phase": "commentary",
+        "text": "正在复查",
+    }
+
+
+def test_history_pagination_and_legacy_fallback():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    first = {
+        "id": "a",
+        "type": "userMessage",
+        "content": [{"type": "text", "text": "代发原文"}],
+    }
+    last = {"id": "b", "type": "agentMessage", "text": "已收到"}
+    rpc = AsyncMock()
+    rpc.call.side_effect = [
+        {
+            "data": [{"turnId": "t", "item": last}, {"turnId": "t", "item": first}],
+            "nextCursor": "older",
+        },
+        {"data": []},
+        bridge.RpcError("thread/items/list", -32601),
+        {"data": [{"id": "t", "items": [first, last]}], "nextCursor": "past"},
+        {"data": []},
+    ]
+    page = asyncio.run(bridge.history(rpc, ID, ""))
+    assert [m["text"] for m in page["items"]] == ["代发原文", "已收到"]
+    asyncio.run(bridge.history(rpc, ID, page["next"]))
+    assert rpc.call.call_args.kwargs["cursor"] == "older"
+    legacy = asyncio.run(bridge.history(rpc, ID, ""))
+    assert legacy["items"] == page["items"]
+    asyncio.run(bridge.history(rpc, ID, legacy["next"]))
+    assert rpc.call.call_args.args == ("thread/turns/list",)
+    assert rpc.call.call_args.kwargs["cursor"] == "past"
+
+
+def test_private_serve_proxy(fake, tmp_path):
+    from starlette.websockets import WebSocketDisconnect
+
+    host = "agent.test.ts.net"
+    origin = "https://" + host
+    headers = {
+        "host": "localhost",
+        "x-forwarded-host": host,
+        "x-forwarded-proto": "https",
+        "x-forwarded-for": "100.64.0.7",
+        "tailscale-user-login": "tester@github",
+    }
+    cfg = Settings(
+        origin,
+        {"web": ROOT},
+        serve_socket=tmp_path / "web.sock",
+        serve_login="tester@github",
+        serve_ips=("100.64.0.7", "fd7a:115c:a1e0::7"),
+    )
+    app = create_app(cfg)
+    with TestClient(app, base_url=origin, client=None) as c:
+        assert c.get("/api/config", headers=headers).status_code == 200
+        assert (
+            c.get(
+                "/api/threads",
+                headers={**headers, "x-forwarded-for": "fd7a:115c:a1e0::7"},
+            ).status_code
+            == 200
+        )
+        assert c.get("/api/config").status_code == 403
+        for name, value in (
+            ("tailscale-user-login", "other@github"),
+            ("x-forwarded-host", "other.test.ts.net"),
+            ("x-forwarded-proto", "http"),
+            ("x-forwarded-for", "100.64.0.8"),
+            ("x-forwarded-for", "100.64.0.7, 100.64.0.8"),
+            ("tailscale-funnel-request", "?1"),
+            ("origin", "https://other.test.ts.net"),
+        ):
+            denied = {**headers, "origin": origin, name: value}
+            assert c.get("/api/threads", headers=denied).status_code == 403
+            with (
+                pytest.raises(WebSocketDisconnect),
+                c.websocket_connect("/api/live/" + ID, headers=denied),
+            ):
+                pass
+        with c.websocket_connect(
+            "/api/live/" + ID, headers={**headers, "origin": origin}
+        ):
+            pass
+        assert c.post("/api/send", json=payload(), headers=headers).status_code == 403
+    with TestClient(app, base_url=origin, client=("127.0.0.1", 1234)) as c:
+        assert c.get("/api/config", headers=headers).status_code == 403
+    with pytest.raises(ValueError):
+        Settings(origin, {"web": ROOT}, serve_login="tester@github")
+    tmp_path.chmod(0o755)
+    with pytest.raises(ValueError):
+        Settings(
+            origin,
+            {"web": ROOT},
+            serve_socket=tmp_path / "web.sock",
+            serve_login="tester@github",
+            serve_ips=("100.64.0.7",),
+        )
+
+
+def test_command_only_on_demand_and_scoped(fake):
+    fake["items"] = [
+        {
+            "turnId": "t",
+            "item": {
+                "type": "commandExecution",
+                "id": "c",
+                "command": "pytest -q",
+                "aggregatedOutput": "passed",
+                "exitCode": 0,
+                "durationMs": 7,
+            },
+        },
+        {"turnId": "t", "item": {"type": "reasoning", "id": "r", "text": "private"}},
+    ]
+    url = "/api/threads/" + ID
+    with client() as c:
+        page = c.get(url)
+        assert "passed" not in page.text and "-q" not in page.text
+        assert page.json()["items"][0]["hasCommand"]
+        url += "/command"
+        response = c.get(url, params={"item": "t/c"})
+        assert response.json() == {
+            "command": "pytest -q",
+            "output": "passed",
+            "exitCode": 0,
+            "durationMs": 7,
+        }
+        assert response.headers["cache-control"] == "no-store"
+        for key in ("other/c", "t/r", "t/unknown"):
+            assert c.get(url, params={"item": key}).status_code == 404
+        fake["cwd"] = "/not-allowed"
+        assert c.get(url, params={"item": "t/c"}).status_code == 404
+        assert fake["calls"][-1] == "thread/read"
+
+
+def test_command_lookup_paginates_in_requested_turn():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    rpc = AsyncMock()
+    command = {"type": "commandExecution", "id": "c", "command": "sleep 2"}
+    rpc.call.side_effect = [
+        bridge.RpcError("thread/items/read", -32601),
+        {"data": [], "nextCursor": "older"},
+        {"data": [{"turnId": "t", "item": command}]},
+    ]
+    assert asyncio.run(bridge.command(rpc, ID, "t/c"))["command"] == "sleep 2"
+    assert rpc.call.call_args.kwargs["cursor"] == "older"
+    assert rpc.call.call_args.kwargs["turnId"] == "t"
+    rpc.call.side_effect = [
+        bridge.RpcError("thread/items/read", -32601),
+        bridge.RpcError("thread/items/list", -32601),
+        {"data": [{"id": "new"}], "nextCursor": "older"},
+        {"data": [{"id": "middle"}, {"id": "t"}]},
+        {"data": [{"id": "middle"}], "nextCursor": "target"},
+        {"data": [{"id": "t", "items": [command]}]},
+    ]
+    assert asyncio.run(bridge.command(rpc, ID, "t/c"))["command"] == "sleep 2"
+    calls = [
+        c.kwargs for c in rpc.call.call_args_list if c.args[0] == "thread/turns/list"
+    ]
+    assert [c.get("cursor") for c in calls] == [None, "older", "older", "target"]
+    assert [c["itemsView"] for c in calls] == ["notLoaded"] * 3 + ["full"]
+    assert calls[-1]["limit"] == 1
+
+
+@pytest.mark.parametrize("mode", ["queue", "steer"])
+def test_followup_uses_active_turn_and_preserves_worker(fake, mode):
+    with client() as c:
+
+        def send(data):
+            return c.post("/api/send", json=data, headers=HEADERS)
+
+        assert send(payload()).status_code == 200
+        thread_url = "/api/threads/" + ID
+        assert c.get(thread_url).json()["thread"]["sandbox"] == "workspaceWrite"
+        more = payload(id=ID, turn="turn", mode=mode)
+        assert send(more).status_code == 200
+        assert send(more).status_code == 200
+        assert fake["calls"].count("turn/start") == 1
+        if mode == "queue":
+            assert len(fake["queue"]) == 1
+            assert c.get(thread_url).json()["thread"]["queue"]["count"] == 1
+        else:
+            assert fake["steer"]["expectedTurnId"] == "turn"
+            assert fake["calls"].count("turn/steer") == 1
+        assert send(payload(id=ID, turn="old", mode=mode)).status_code == 409
+        assert (
+            c.post(
+                "/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS
+            ).status_code
+            == 200
+        )
+        assert send(payload(id=ID, turn="turn", mode=mode)).status_code == 409
+
+
+def test_followup_unknown_permissions_and_scope(fake):
+    fake["busy"] = True
+    with client() as c:
+
+        def send():
+            return c.post(
+                "/api/send",
+                json=payload(id=ID, turn="turn", mode="steer"),
+                headers=HEADERS,
+            )
+
+        assert send().status_code == 200
+        fake["cwd"] = "/elsewhere"
+        assert send().status_code == 404
+        assert fake["calls"].count("turn/steer") == 1
+
+
+def test_usage_omits_account_identifiers(fake):
+    with client(False) as c:
+        r = c.get("/api/usage")
+        assert r.json() == [
+            {"name": "Codex", "used": 24, "minutes": 300, "resets": 123}
+        ]
+        assert r.headers["cache-control"] == "no-store"
+        assert c.get("/api/usage", headers={"host": "other"}).status_code == 403
+
+
+def test_usage_reset_card_count_survives_partial_details_and_hides_ids(fake):
+    url = "/api/usage?credits=true"
+    with client(write=False) as c:
+        assert "resetCredits" not in c.get(url).json()
+        fake["credits"] = {"availableCount": 0, "credits": []}
+        assert "resetCredits" not in c.get(url).json()
+        fake["credits"] = {"availableCount": 3, "credits": None}
+        report = c.get(url).json()
+        assert report["resetCredits"] == {"count": 3, "expirations": []}
+        fake["credits"]["credits"] = [
+            {"id": "sensitive", "status": "available", "expiresAt": 345},
+            {"id": "unused", "status": "available", "expiresAt": None},
+            {"id": "used", "status": "redeemed", "expiresAt": 123},
+        ]
+        result = c.get(url)
+        assert fake["usage_params"]["excludeResetCreditDetails"] is False
+        assert result.json() == {
+            "windows": [{"name": "Codex", "used": 24, "minutes": 300, "resets": 123}],
+            "resetCredits": {"count": 3, "expirations": [345, None]},
+        }
+        assert result.headers["cache-control"] == "no-store"
+        assert "account/rateLimitResetCredit/consume" not in fake["calls"]
+
+
+def test_usage_reset_requires_write_origin_and_explicit_confirmation(fake):
+    url = "/api/usage/reset"
+    data = {"request": str(uuid4()), "confirmed": True}
+    with client(False) as c:
+        assert c.post(url, json=data, headers=HEADERS).status_code == 403
+    with client() as c:
+        assert c.post(url, json=data).status_code == 403
+        for invalid in (
+            {"request": data["request"]},
+            dict(data, confirmed=False),
+            dict(data, confirmed="true"),
+            dict(data, request=""),
+        ):
+            assert c.post(url, json=invalid, headers=HEADERS).status_code in (400, 422)
+        assert "account/rateLimitResetCredit/consume" not in fake["calls"]
+
+
+def test_usage_reset_forwards_request_key_and_only_known_outcomes(fake):
+    url = "/api/usage/reset"
+    with client() as c:
+        for outcome in ("reset", "nothingToReset", "noCredit", "alreadyRedeemed"):
+            fake["reset_outcome"] = outcome
+            data = {"request": str(uuid4()), "confirmed": True}
+            r = c.post(url, json=data, headers=HEADERS)
+            assert r.json() == {"outcome": outcome}
+            assert fake["reset_params"] == {"idempotencyKey": data["request"]}
+        fake["reset_outcome"] = "unknown"
+        data = {"request": str(uuid4()), "confirmed": True}
+        assert c.post(url, json=data, headers=HEADERS).status_code == 502
+        assert fake["calls"].count("account/rateLimitResetCredit/consume") == 5
+
+
+def test_upload_and_retrieve(fake, tmp_path, monkeypatch):
+    import attachments
+
+    monkeypatch.setattr(attachments, "STORE", tmp_path / "store")
+    icon = (ROOT / "public/icon-192.png").read_bytes()
+    fake["busy"] = True
+    url = "/api/threads/" + ID
+    with client() as c:
+
+        def upload(name, data):
+            r = c.post(
+                "/api/uploads",
+                params={"project": "web", "name": name},
+                headers=HEADERS,
+                content=data,
+            )
+            assert r.status_code == 200
+            return r.json()["id"]
+
+        ids = [upload("清单.txt", b"hello"), upload("截图 (1).png", icon)]
+        p = payload(id=ID, mode="steer", turn="turn", attachments=ids)
+        p["text"] = ""
+        assert c.post("/api/send", json=p, headers=HEADERS).status_code == 200
+        content = fake["steer"]["input"]
+        assert content[1]["type"] == "localImage"
+        path = content[1]["path"]
+        fake["items"] = [
+            {
+                "turnId": "turn",
+                "item": {"type": "agentMessage", "id": "a", "text": f"![收到]({path})"},
+            },
+            {
+                "turnId": "turn",
+                "item": {"type": "userMessage", "id": "u", "content": content},
+            },
+        ]
+        r = c.get(url)
+        user, assistant = r.json()["items"]
+        assert user["text"] == "" and assistant["text"] == "收到"
+        assert str(tmp_path) not in r.text
+        assert user["attachments"] == [
+            {"name": "清单.txt", "image": False},
+            {"name": "截图 (1).png", "image": True},
+        ]
+        assert assistant["attachments"] == user["attachments"][1:]
+
+        def read(key, i, download=False):
+            return c.get(
+                url + "/media", params={"item": key, "index": i, "download": download}
+            )
+
+        file = read("turn/u", 0)
+        assert file.content == b"hello" and file.headers[
+            "content-disposition"
+        ].startswith("attachment;")
+        assert file.headers["cache-control"] == "no-store"
+        assert read("turn/u", 1).content == icon
+        assert read("turn/a", 0).headers["content-type"] == "image/png"
+        assert (
+            read("turn/a", 0, True)
+            .headers["content-disposition"]
+            .startswith("attachment;")
+        )
+        assert read("turn/u", -1).status_code == read("other/u", 0).status_code == 404
+        fake["cwd"] = "/other"
+        assert read("turn/u", 1).status_code == 404
+
+
+def test_replayed_upload_images(fake, tmp_path, monkeypatch):
+    import base64
+
+    import attachments
+
+    monkeypatch.setattr(attachments, "STORE", tmp_path)
+    png = (ROOT / "public/icon-192.png").read_bytes()
+    first = attachments.save(ROOT, "shot.png", png)
+    note = attachments.save(ROOT, "note.txt", b"text")
+    second = attachments.save(ROOT, "shot.png", png + b"second")
+    paths = [
+        attachments.upload_dir(ROOT) / f["id"] / f["name"]
+        for f in (first, note, second)
+    ]
+    text = "查看" + attachments.MARKER + "\n".join(map(str, paths))
+    content = [
+        {"type": "text", "text": text},
+        {"type": "image", "imageRef": {"index": 1}},
+        {"type": "image", "imageRef": {"index": 2}},
+    ]
+    item = {"type": "userMessage", "id": "u", "content": content}
+    fake["items"] = [{"turnId": "turn", "item": item}]
+    url = "/api/threads/" + ID
+    with client() as c:
+
+        def fetch(i):
+            return c.get(url + "/media", params={"item": "turn/u", "index": i})
+
+        def names():
+            (msg,) = c.get(url).json()["items"]
+            return [a["name"] for a in msg["attachments"]]
+
+        expected = ["shot.png", "note.txt", "shot.png"]
+        assert names() == expected
+        # A direct read can return re-encoded pixels instead of deferred references.
+        preview = png + b"preview"
+        inline = "data:image/png;base64," + base64.b64encode(preview).decode()
+        content[1:] = [{"type": "image", "url": inline}] * 2
+        assert names() == expected
+        assert fetch(0).content == png
+        assert fetch(1).content == b"text"
+        assert fetch(2).content == png + b"second"
+        paths[0].unlink()
+        assert names() == expected
+        assert fetch(0).content == preview
+        assert fetch(2).content == png + b"second"
+
+        # Ordinary CLI images without an upload list are independent.
+        content[0]["text"] = "查看"
+        assert len(names()) == 2
+        assert fetch(0).content == fetch(1).content == preview
+
+
+def test_upload_limits(fake, tmp_path, monkeypatch):
+    import attachments
+
+    monkeypatch.setattr(attachments, "STORE", tmp_path / "store")
+    monkeypatch.setattr(attachments, "MAX_FILE", 4)
+    url = "/api/uploads?project=web&name=test"
+    with client(write=False) as c:
+        assert c.post(url, headers=HEADERS, content=b"x").status_code == 403
+    with client() as c:
+        assert c.post(url, content=b"x").status_code == 403
+        assert c.post(url, headers=HEADERS, content=b"12345").status_code == 413
+        other = attachments.save(tmp_path, "../../foreign.txt", b"123")
+        assert "/" not in other["name"]
+        p = payload(attachments=[other["id"]])
+        assert c.post("/api/send", headers=HEADERS, json=p).status_code == 400
+        assert "thread/start" not in fake["calls"]
+
+
+def test_tool_images_and_file_scope(fake, tmp_path):
+    import base64
+
+    from fastapi import HTTPException
+
+    import attachments
+
+    icon = (ROOT / "public/icon-192.png").read_bytes()
+    data = base64.b64encode(icon).decode()
+    inline = "data:image/png;base64," + data
+    tools = [
+        {"type": "imageView", "path": str(ROOT / "public/icon-192.png")},
+        {"type": "imageGeneration", "result": data},
+        {
+            "type": "dynamicToolCall",
+            "contentItems": [{"type": "inputImage", "imageUrl": inline}],
+        },
+        {
+            "type": "functionCallOutput",
+            "output": [{"type": "input_image", "image_url": inline}],
+        },
+        {
+            "type": "mcpToolCall",
+            "result": {"content": [{"type": "image", "data": data}]},
+        },
+    ]
+    fake["items"] = [
+        {"turnId": "turn", "item": dict(m, id=str(i))} for i, m in enumerate(tools)
+    ]
+    url = "/api/threads/" + ID
+    with client() as c:
+        history = c.get(url)
+        assert data not in history.text
+        items = history.json()["items"]
+        assert len(items) == len(tools)
+        for item in items:
+            assert item["role"] == "activity" and item["attachments"][0]["image"]
+            assert (
+                c.get(url + "/media", params={"item": item["id"], "index": 0}).content
+                == icon
+            )
+
+    def links(path):
+        return attachments.collect(
+            {"type": "agentMessage", "text": f"[下载]({path})"},
+            tmp_path,
+            {"web": tmp_path},
+        )
+
+    for path in (
+        "../file.txt",
+        "/etc/passwd",
+        ".hidden.txt",
+        "secret.txt",
+        "https://example.org/a.jpg",
+    ):
+        assert not links(path)
+    (tmp_path / "link").symlink_to(ROOT / "public", target_is_directory=True)
+    with pytest.raises(HTTPException):
+        links("link/icon-192.png")[0].read()
+    (tmp_path / "fake.jpg").write_bytes(b"<script>unsafe</script>")
+    with pytest.raises(HTTPException):
+        links("fake.jpg")[0].read()
+
+
+def test_manage_queue_keeps_attachments_order_and_checks_version(
+    fake, tmp_path, monkeypatch
+):
+    import attachments
+
+    monkeypatch.setattr(attachments, "STORE", tmp_path / "store")
+    image = attachments.save(
+        ROOT, "示例.png", (ROOT / "public/icon-192.png").read_bytes()
+    )
+    url = "/api/threads/" + ID
+    with client() as c:
+        assert c.post("/api/send", json=payload(), headers=HEADERS).status_code == 200
+        for ids in ([image["id"]], []):
+            data = payload(id=ID, mode="queue", turn="turn", attachments=ids)
+            assert c.post("/api/send", json=data, headers=HEADERS).status_code == 200
+        page = c.get(url).json()
+        first, second = page["thread"]["queue"]["items"]
+        assert first["text"] == "第一行\n第二行" and first["files"] == ["示例.png"]
+        assert str(tmp_path) not in json.dumps(page)
+        original = fake["queue"][0]["input"]
+
+        def change(m, action, text=""):
+            return c.post(
+                "/api/queue",
+                headers=HEADERS,
+                json={
+                    "action": action,
+                    "turn": "turn",
+                    "id": ID,
+                    "item": m["id"],
+                    "version": m["version"],
+                    "text": text,
+                },
+            )
+
+        assert change(second, "edit", "   ").status_code == 400
+        assert change(first, "edit", "修改后").status_code == 200
+        patch = c.get(url, headers={"x-page-version": page["version"]}).json()
+        changed, unchanged = patch["thread"]["queue"]["items"]
+        assert changed["id"] == first["id"] and unchanged == second
+        assert changed["text"] == "修改后" and changed["files"] == first["files"]
+        assert change(first, "cancel").status_code == 409
+        assert change(second, "cancel").status_code == 200
+        assert change(changed, "steer").status_code == 200
+        pending = c.get(url).json()["thread"]["inserts"]
+        assert pending == [
+            {
+                "clientId": fake["steer"]["clientUserMessageId"],
+                "text": "修改后",
+                "files": ["示例.png"],
+            }
+        ]
+        assert fake["steer"]["input"][1] == original[1]
+        assert (
+            fake["steer"]["input"][0]["text"]
+            == "修改后" + attachments.MARKER + original[1]["path"]
+        )
+        assert fake["queue"] == []
+        assert change(changed, "steer").status_code == 409
+        assert fake["calls"].count("turn/steer") == 1
+        assert (
+            c.post(
+                "/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS
+            ).status_code
+            == 200
+        )
+
+
+def test_move_queue_across_pages_checks_neighbor_and_preserves_input(fake):
+    fake["busy"] = True
+    fake["queue"] = [
+        {
+            "id": key,
+            "clientUserMessageId": str(uuid4()),
+            "input": [{"type": "text", "text": key}],
+        }
+        for key in ("a", "b", "c")
+    ]
+    first, second, third = fake["queue"]
+    url = "/api/threads/" + ID
+    with client() as c:
+        page = c.get(url).json()
+        a, b, last = page["thread"]["queue"]["items"]
+
+        def move(item, action, neighbor, turn="turn"):
+            return c.post(
+                "/api/queue",
+                headers=HEADERS,
+                json={
+                    "id": ID,
+                    "turn": turn,
+                    "item": item["id"],
+                    "version": item["version"],
+                    "action": action,
+                    "neighbor": neighbor,
+                },
+            ).status_code
+
+        assert move(a, "up", "c") == 409
+        assert move(last, "down", "a") == 409
+        assert move(b, "down", "c", turn="old") == 409
+        assert move(dict(b, version="old"), "down", "c") == 409
+        assert move(b, "down", "c") == 200
+        assert fake["queue"] == [first, third, second]
+        patch = c.get(url, headers={"x-page-version": page["version"]}).json()
+        assert patch["thread"]["queue"]["items"] == [a, last, b]
+        assert move(a, "down", "b") == 409  # Stale neighbor from the first page.
+        assert move(b, "up", "c") == 200
+        assert fake["queue"] == [first, second, third]
+        assert fake["calls"].count("thread/queue/reorder") == 2
+        fake["reject"] = True
+        assert move(b, "up", "a") == 409
+        assert fake["queue"] == [first, second, third]
+        assert "thread/queue/delete" not in fake["calls"]
+        assert "turn/steer" not in fake["calls"]
+
+
+@pytest.mark.parametrize("race", ["consumed", "reject"])
+def test_queue_guards_and_transfer_races(fake, race):
+    fake["busy"] = True
+    fake["queue"] = [
+        {
+            "id": "q",
+            "clientUserMessageId": "c",
+            "input": [{"type": "text", "text": "待发"}],
+        }
+    ]
+    with client() as c:
+        item = c.get("/api/threads/" + ID).json()["thread"]["queue"]["items"][0]
+        p = {
+            "id": ID,
+            "item": "q",
+            "version": item["version"],
+            "turn": "turn",
+            "action": "steer",
+        }
+        assert c.post("/api/queue", json=p).status_code == 403
+        assert (
+            c.post("/api/queue", json=dict(p, turn="old"), headers=HEADERS).status_code
+            == 409
+        )
+        fake["cwd"] = "/other"
+        assert c.post("/api/queue", json=p, headers=HEADERS).status_code == 404
+        fake["cwd"] = str(ROOT)
+        assert "thread/queue/delete" not in fake["calls"]
+        fake[race] = True
+        r = c.post("/api/queue", json=p, headers=HEADERS)
+        assert r.status_code == 409
+        assert fake["calls"].count("turn/steer") == int(race == "reject")
+        assert "thread/queue/add" not in fake["calls"]
+    with client(write=False) as c:
+        assert c.post("/api/queue", json=p, headers=HEADERS).status_code == 403
+
+
+def test_rpc_notifications_do_not_extend_response_deadline(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    async def exercise():
+        ws = AsyncMock()
+        events = iter([{"method": "progress"}] * 10 + [{"id": 1, "result": {}}])
+
+        async def recv():
+            await asyncio.sleep(0.005)
+            return json.dumps(next(events))
+
+        ws.recv.side_effect = recv
+        with pytest.raises(TimeoutError):
+            await bridge.Rpc(ws).call("thread/read")
+
+    monkeypatch.setattr(bridge, "RPC_TIMEOUT_SECONDS", 0.025)
+    asyncio.run(exercise())
+
+
+def test_edit_queue_does_not_append_tail_from_empty_text_parts():
+    parts = [{"type": "text", "text": s} for s in ("", "旧内容", "", "第二段")]
+    message = bridge.queue_message({"id": "q", "input": parts}, ROOT)
+    assert bridge.edited_input(parts, message, "新内容") == [
+        {"type": "text", "text": "新内容"}
+    ]
+
+
+def test_queue_survives_client_restart_and_temporary_list_failure(fake):
+    fake["busy"] = True
+    url = "/api/threads/" + ID
+    with client() as first:
+        data = payload(id=ID, turn="turn", mode="queue")
+        assert first.post("/api/send", json=data, headers=HEADERS).status_code == 200
+    with client() as reopened:
+        fake["queue_unavailable"] = True
+        missing = reopened.get(url).json()
+        assert missing["thread"]["queue"] is None
+        fake["queue_unavailable"] = False
+        headers = {"x-page-version": missing["version"]}
+        current = reopened.get(url, headers=headers).json()
+        assert current["thread"]["queue"]["items"][0]["text"] == data["text"]
+        assert fake["calls"].count("thread/queue/add") == 1
+        fake["queue"].clear()
+        headers = {"x-page-version": current["version"]}
+        assert (
+            reopened.get(url, headers=headers).json()["thread"]["queue"]["count"] == 0
+        )
+
+
+def test_running_tasks_scoped_and_independent_of_chat_history(fake):
+    child = {
+        "id": "child",
+        "cwd": str(ROOT),
+        "parentThreadId": ID,
+        "status": {"type": "active"},
+        "agentNickname": "Atlas",
+        "agentRole": "reviewer",
+        "model": "example-model",
+        "reasoningEffort": "high",
+        "preview": "核对变更和测试覆盖",
+    }
+    fake["children"] = [
+        child,
+        dict(child, id="done", status={"type": "idle"}),
+        dict(child, id="elsewhere", cwd="/other"),
+        dict(child, id="sibling", parentThreadId="other"),
+    ]
+    fake["terminals"] = [
+        {"itemId": "run", "command": "pytest -q"},
+        {
+            "itemId": "agent",
+            "command": "set -e\ncodex exec -p deepseek --ephemeral -m test-model -c model_reasoning_effort=low '检查布局'",
+        },
+    ]
+    with client(write=False) as c:
+        url = "/api/threads/" + ID
+        page = c.get(url).json()
+        assert page["thread"]["tasks"] == [
+            {"id": "run", "agent": False, "name": "pytest", "preview": "pytest -q"},
+            {
+                "id": "agent",
+                "agent": True,
+                "name": "test-model",
+                "effort": "low",
+                "info": "Codex CLI",
+                "preview": "检查布局",
+            },
+            {
+                "id": "agent/child",
+                "agent": True,
+                "name": "example-model",
+                "effort": "high",
+                "info": "Codex 内置 · Atlas · reviewer",
+                "preview": "核对变更和测试覆盖",
+            },
+        ]
+        assert "tasks" not in c.get(url + "?cursor=i:old").json()["thread"]
+        fake["children"].clear()
+        fake["terminals"].clear()
+        result = c.get(url, headers={"x-page-version": page["version"]}).json()
+        assert result["thread"]["tasks"] == []
+
+
+def test_registered_project_and_permission_across_restart(fake):
+    url = "/api/threads/" + ID
+    with client(project_ids={"web": "registered"}) as c:
+        assert c.post("/api/send", json=payload(), headers=HEADERS).status_code == 200
+        assert fake["start_params"]["projectId"] == "registered"
+        assert (
+            c.post(
+                "/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS
+            ).status_code
+            == 200
+        )
+    with client() as c:
+        assert c.get(url).json()["thread"]["sandbox"] == "workspaceWrite"
+        fake["turn"] = "new"
+    with client() as reopened:
+        thread = reopened.get(url).json()["thread"]
+        assert "sandbox" not in thread
+        assert thread["lastSandbox"] == "workspaceWrite"
+
+
+def test_external_permission_uses_scoped_context(fake, tmp_path):
+    url = "/api/threads/" + ID
+    permissions.SESSIONS.mkdir()
+    path = permissions.SESSIONS / f"rollout-date-{ID}.jsonl"
+    fake["path"] = str(path)
+
+    def row(turn, cwd=ROOT):
+        return (
+            json.dumps(
+                {
+                    "type": "turn_context",
+                    "payload": {
+                        "turn_id": turn,
+                        "cwd": str(cwd),
+                        "sandbox_policy": {"type": "read-only"},
+                    },
+                }
+            )
+            + "\n"
+        )
+
+    path.write_text(row("turn") + row("other") + "x" * 800000 + "\n{")
+    with client() as c:
+        assert c.get(url).json()["thread"]["sandbox"] == "readOnly"
+    path.unlink()
+    with client() as c:
+        assert c.get(url).json()["thread"]["sandbox"] == "readOnly"
+        fake["turn"] = "second"
+        path.write_text(row("second", tmp_path))
+        moved = c.get(url).json()
+        assert "sandbox" not in moved["thread"]
+        assert moved["thread"]["lastSandbox"] == "readOnly"
+        path.write_text(row("second").replace("read-only", "danger-full-access"))
+        headers = {"x-page-version": moved["version"]}
+        assert c.get(url, headers=headers).status_code == 204
+        refreshed = c.get(url + "?checkPermission=true", headers=headers).json()
+        assert refreshed["thread"]["sandbox"] == "dangerFullAccess"
+        assert "lastSandbox" not in refreshed["thread"]
+        fake["turn"] = "third"
+        path.unlink()
+        outside = tmp_path / path.name
+        outside.write_text(row("third"))
+        path.symlink_to(outside)
+        assert "sandbox" not in c.get(url).json()["thread"]
+    assert "thread/resume" not in fake["calls"]
+
+
+def test_moved_upload_requires_project_local_copy(tmp_path, monkeypatch):
+    import attachments
+
+    monkeypatch.setattr(attachments, "STORE", tmp_path)
+    old = attachments.upload_dir(tmp_path / "old") / str(uuid4()) / "file.txt"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"old")
+    new = tmp_path / "new"
+    item = {
+        "type": "userMessage",
+        "content": [
+            {"type": "text", "text": "message" + attachments.MARKER + str(old)}
+        ],
+    }
+    assert not attachments.collect(item, new, {})
+    copy = attachments.upload_dir(new) / old.parent.name / old.name
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(b"imported")
+    visible = {}
+    (asset,) = attachments.collect(item, new, {}, visible)
+    assert asset.read()[0] == b"imported"
+    assert visible["text"] == "message"
+
+
+def test_pending_inserts_match_by_client_id_until_recorded(fake):
+    fake["busy"] = True
+    url = "/api/threads/" + ID
+    with client() as c:
+        first, second = (payload(id=ID, turn="turn", mode="steer") for _ in range(2))
+        for data in (first, second):
+            assert c.post("/api/send", json=data, headers=HEADERS).status_code == 200
+        assert fake["steer"]["clientUserMessageId"] == second["request"]
+        page = c.get(url).json()
+        assert [m["clientId"] for m in page["thread"]["inserts"]] == [
+            first["request"],
+            second["request"],
+        ]
+        fake["items"] = [
+            {
+                "turnId": "turn",
+                "item": {
+                    "id": "m",
+                    "type": "userMessage",
+                    "clientId": second["request"],
+                    "content": fake["steer"]["input"],
+                },
+            }
+        ]
+        patch = c.get(url, headers={"x-page-version": page["version"]}).json()
+        assert patch["patch"][0]["clientId"] == second["request"]
+        assert patch["thread"]["inserts"] == [
+            {"text": first["text"], "files": [], "clientId": first["request"]}
+        ]
+        fake["turn"] = "next"
+        assert "inserts" not in c.get(url).json()["thread"]
+
+
+def test_moved_permission_is_only_a_hint_on_first_open(fake, tmp_path):
+    permissions.SESSIONS.mkdir()
+    path = permissions.SESSIONS / f"rollout-date-{ID}.jsonl"
+    fake["path"] = str(path)
+    context = {
+        "turn_id": "turn",
+        "cwd": str(tmp_path),
+        "sandbox_policy": {"type": "danger-full-access"},
+    }
+    path.write_text(json.dumps({"type": "turn_context", "payload": context}))
+    with client() as c:
+        thread = c.get("/api/threads/" + ID).json()["thread"]
+        assert thread["lastSandbox"] == "dangerFullAccess"
+        assert "sandbox" not in thread
+    assert "thread/resume" not in fake["calls"]
+
+
+def test_agent_detail_follows_terminal_into_history(fake):
+    task = {
+        "itemId": "helper",
+        "command": "codex exec -m sample '检查布局\n保留字号' 2> /tmp/log",
+    }
+    fake["terminals"] = [task]
+    url = f"/api/threads/{ID}/agent?task=helper&turn=turn"
+    with client(write=False) as c:
+        first = c.get(url).json()
+        assert first["input"] == "检查布局\n保留字号"
+        assert first["status"] == "inProgress" and not first["output"]
+        fake["terminals"] = []
+        item = {
+            "id": "helper",
+            "type": "commandExecution",
+            "command": task["command"],
+            "status": "completed",
+            "aggregatedOutput": "OpenAI Codex v1\nuser\n检查布局\nexec\n工具日志\ncodex\n\x1b[34m检查通过\x1b[0m\ntokens used\n40\n检查通过",
+        }
+        fake["items"] = [{"turnId": "turn", "item": item}]
+        assert c.get(url).json()["output"] == "检查通过"
+        summary = c.get(f"/api/threads/{ID}").json()["items"][0]
+        assert summary["agentId"] == "helper" and "检查通过" not in str(summary)
+        item["command"] = "pytest"
+        assert c.get(url).status_code == 404
+
+
+def test_builtin_agent_scopes_and_filters_messages(fake):
+    child = {
+        "id": "child",
+        "parentThreadId": ID,
+        "cwd": str(ROOT),
+        "model": "test",
+        "reasoningEffort": "high",
+        "status": {"type": "idle"},
+    }
+    fake["child"] = child
+    fake["items"] = [
+        {"turnId": "turn", "item": {"type": "agentMessage", "id": "a", "text": "完成"}},
+        {"turnId": "turn", "item": {"type": "reasoning", "id": "r", "text": "private"}},
+        {
+            "turnId": "turn",
+            "item": {
+                "type": "userMessage",
+                "id": "u",
+                "content": [{"type": "text", "text": "请检查"}],
+            },
+        },
+        {
+            "turnId": "old",
+            "item": {"type": "agentMessage", "id": "old", "text": "其他轮次"},
+        },
+    ]
+    url = f"/api/threads/{ID}/agent?task=agent/child"
+    with client(write=False) as c:
+        detail = c.get(url).json()
+        assert detail["effort"] == "high" and "high" not in detail["info"]
+        assert detail["input"] == "请检查" and detail["output"] == "完成"
+        child["parentThreadId"] = "other"
+        assert c.get(url).status_code == 404
+        child.update(parentThreadId=ID, cwd="/other")
+        assert c.get(url).status_code == 404

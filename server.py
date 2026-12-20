@@ -1,0 +1,753 @@
+"""Single-process Agent Pocket service. The origin never forwards arbitrary RPC."""
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from ipaddress import ip_address
+from pathlib import Path
+from typing import Literal
+from urllib.parse import quote, urlsplit
+from uuid import UUID
+
+import jwt
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, StrictBool
+from websockets.exceptions import WebSocketException
+
+import attachments
+import bridge
+from approvals import Inbox
+from permissions import Permissions
+
+LOG = logging.getLogger("codexweb")
+ROOT = Path(__file__).resolve().parent
+RPC_ERRORS = (
+    bridge.RpcError,
+    WebSocketException,
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+)
+
+
+@dataclass
+class Settings:
+    origin: str
+    projects: dict[str, Path]
+    write: bool = False
+    team: str = ""
+    audience: str = ""
+    email: str = ""
+    serve_socket: Path | None = None
+    serve_login: str = ""
+    serve_ips: tuple[str, ...] = ()
+    project_ids: dict[str, str] = field(default_factory=dict)
+    all_chats: bool = False
+
+    def __post_init__(self):
+        self.keys = None
+        if not self.projects or any(
+            not p.is_absolute() or not p.is_dir() for p in self.projects.values()
+        ):
+            raise ValueError("请指定已有项目目录")
+        if self.serve_socket or self.serve_login or self.serve_ips:
+            if (
+                self.team
+                or self.audience
+                or self.email
+                or not re.fullmatch(r"https://[a-z0-9.-]+\.ts\.net", self.origin)
+                or not self.serve_socket
+                or not self.serve_socket.is_absolute()
+                or not self.serve_login.strip()
+                or not self.serve_ips
+            ):
+                raise ValueError(
+                    "Tailscale Serve 需要独立的 HTTPS 域名、套接字、登录名和设备地址"
+                )
+            parent = self.serve_socket.parent.stat()
+            if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+                raise ValueError("Serve 套接字目录必须仅当前用户可访问")
+            self.serve_ips = tuple(str(ip_address(addr)) for addr in self.serve_ips)
+        elif (
+            self.team or self.audience or self.email or self.origin.startswith("https:")
+        ):
+            if not (
+                re.fullmatch(r"https://[a-zA-Z0-9.-]+", self.origin)
+                and re.fullmatch("[a-zA-Z0-9-]+", self.team)
+                and self.audience
+                and self.email
+            ):
+                raise ValueError("必须完整配置 Cloudflare Access 身份校验")
+            self.issuer = f"https://{self.team}.cloudflareaccess.com"
+            self.keys = jwt.PyJWKClient(
+                self.issuer + "/cdn-cgi/access/certs", timeout=5
+            )
+        elif not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", self.origin):
+            raise ValueError("本机模式仅支持回环地址")
+
+    async def authorize(self, req):
+        h = req.headers
+        host = urlsplit(self.origin).netloc
+        if self.serve_socket:
+            # Serve proxies over a private Unix socket, replacing Host with
+            # localhost and providing the original host and peer identity.
+            if (
+                req.client is not None
+                or h.getlist("host") not in (["localhost"], [host])
+                or h.getlist("x-forwarded-host") != [host]
+                or h.getlist("x-forwarded-proto") != ["https"]
+                or h.getlist("tailscale-user-login") != [self.serve_login]
+                or len(h.getlist("x-forwarded-for")) != 1
+                or h.get("x-forwarded-for") not in self.serve_ips
+                or "tailscale-funnel-request" in h
+            ):
+                return 0
+        elif h.getlist("host") != [host]:
+            return 0
+        if (
+            req.scope["type"] == "websocket"
+            or req.method not in ("GET", "HEAD")
+            or "origin" in h
+        ) and h.getlist("origin") != [self.origin]:
+            return 0
+        if h.get("sec-fetch-site") == "cross-site" and req.url.path.startswith("/api/"):
+            return 0
+        if self.serve_socket:
+            return float("inf")
+        if not self.keys:
+            if (
+                req.client is None
+                or req.client.host != "127.0.0.1"
+                or any(
+                    x in h
+                    for x in (
+                        "cf-connecting-ip",
+                        "x-forwarded-for",
+                        "forwarded",
+                        "x-forwarded-host",
+                    )
+                )
+            ):
+                return 0
+            return float("inf")
+        token = h.get("cf-access-jwt-assertion", "")
+        if not token:
+            return 0
+        try:
+            key = await asyncio.to_thread(self.keys.get_signing_key_from_jwt, token)
+            claims = jwt.decode(
+                token,
+                key.key,
+                algorithms=["RS256"],
+                issuer=self.issuer,
+                audience=self.audience,
+                options={"require": ["exp", "email", "sub"]},
+            )
+            if claims["email"].casefold() == self.email.casefold():
+                return float(claims["exp"])
+        except (jwt.PyJWTError, OSError, ValueError, AttributeError, TypeError):
+            pass
+        return 0
+
+
+class QuotaReset(BaseModel):
+    request: UUID
+    confirmed: StrictBool
+
+
+class ModelChoice(BaseModel):
+    model: str
+    effort: str
+
+
+class Submit(BaseModel):
+    id: UUID | None = None
+    project: str
+    text: str = Field(default="", max_length=100000)
+    attachments: list[UUID] = Field(default_factory=list, max_length=8)
+    title: str = Field(default="", max_length=80)
+    request: UUID
+    choice: ModelChoice | None = None
+    mode: Literal["start", "queue", "steer"] = "start"
+    turn: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class Stop(BaseModel):
+    id: UUID
+    turn: str = Field(min_length=1, max_length=128)
+
+
+class Decision(Stop):
+    token: UUID
+    decision: str
+    answers: dict[str, str] = Field(default_factory=dict)
+
+
+class QueueAction(BaseModel):
+    id: UUID
+    item: str = Field(min_length=1, max_length=256)
+    version: str
+    action: Literal["cancel", "edit", "steer", "up", "down"]
+    neighbor: str | None = Field(default=None, min_length=1, max_length=256)
+    turn: str | None = None
+    text: str = Field(default="", max_length=100000)
+
+
+@dataclass
+class Run:
+    ready: asyncio.Future
+    fingerprint: bytes
+    created: float = field(default_factory=time.monotonic)
+    message: dict | None = None
+    done: bool = False
+
+    def publish(self, msg):
+        self.message = msg.copy()
+
+
+def digest(value):
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+class PageVersions:
+    """Only remember item fingerprints, never chat bodies. One user per app."""
+
+    def __init__(self):
+        self.versions = OrderedDict()
+
+    def reply(self, page, base):
+        fingerprints = [digest(item) for item in page["items"]]
+        thread = page["thread"]
+        version = digest([thread, page["next"], fingerprints])
+        if base == version:
+            return Response(status_code=204)
+        previous = self.versions.get((thread["id"], base))
+        # Legacy turn pagination can return arbitrarily long pages.
+        if len(fingerprints) <= 128:
+            key = (thread["id"], version)
+            self.versions[key] = {fp: i for i, fp in enumerate(fingerprints)}
+            self.versions.move_to_end(key)
+            if len(self.versions) > 64:
+                self.versions.popitem(last=False)
+        if previous:
+            # The new order is authoritative even if entries were removed,
+            # edited in place, or rolled off the first page.
+            patch = [
+                previous.get(fp, item) for fp, item in zip(fingerprints, page["items"])
+            ]
+            return JSONResponse(
+                {
+                    "thread": thread,
+                    "next": page["next"],
+                    "version": version,
+                    "base": base,
+                    "patch": patch,
+                }
+            )
+        return JSONResponse(dict(page, version=version))
+
+
+def create_app(cfg: Settings):
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(GZipMiddleware, minimum_size=800, compresslevel=4)
+    versions = PageVersions()
+    permissions = Permissions()
+    # A successful turn/steer only acknowledges the request. Keep its preview
+    # across page reloads until the corresponding user item reaches history.
+    inserts = OrderedDict()
+
+    def remember_insert(p, message):
+        if message is None:
+            return
+        key = (str(p.id), p.turn, message["clientId"])
+        inserts[key] = {k: message[k] for k in ("clientId", "text", "files")}
+        if len(inserts) > 128:
+            inserts.popitem(last=False)
+
+    active: dict[str, Run] = {}
+    inboxes: dict[tuple[str, str], Inbox] = {}
+    requests: dict[UUID, Run] = {}
+    jobs = set()
+    start_lock = asyncio.Lock()
+    reset_lock = asyncio.Lock()
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        if not await cfg.authorize(request):
+            return JSONResponse(
+                {"detail": "未授权，请重新登录"},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            response = await call_next(request)
+        except RPC_ERRORS as exc:
+            LOG.warning("Codex read error %s", type(exc).__name__)
+            response = JSONResponse(
+                {"detail": "未能读取 Codex 数据，请检查服务或刷新。"}, status_code=502
+            )
+        # Vite fingerprints built scripts/styles. Keep HTML and all private
+        # responses fresh, including errors for missing bundles.
+        static = response.status_code == 200 and re.fullmatch(
+            r"/assets/[\w.-]+-[\w-]{8,}\.(js|css)", request.url.path
+        )
+        response.headers["Cache-Control"] = (
+            "private, max-age=31536000, immutable" if static else "no-store"
+        )
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        )
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    @app.get("/api/config")
+    async def config():
+        scope = hashlib.sha256(
+            (cfg.origin + (cfg.serve_login or cfg.email)).encode()
+        ).hexdigest()[:16]
+        return {"projects": list(cfg.projects), "writable": cfg.write, "scope": scope}
+
+    @app.get("/api/models")
+    async def models():
+        async with bridge.connect() as rpc:
+            return await bridge.models(rpc)
+
+    @app.get("/api/usage")
+    async def usage(credits: bool = False):
+        async with bridge.connect() as rpc:
+            return await bridge.usage(rpc, credits=credits)
+
+    @app.post("/api/usage/reset")
+    async def reset_quota(p: QuotaReset):
+        if not cfg.write:
+            raise HTTPException(403, "只读模式")
+        if not p.confirmed:
+            raise HTTPException(400, "请先确认使用重置卡")
+        if reset_lock.locked():
+            raise HTTPException(409, "额度正在重置")
+        try:
+            async with reset_lock, bridge.connect() as rpc:
+                result = await rpc.call(
+                    "account/rateLimitResetCredit/consume", idempotencyKey=str(p.request)
+                )
+            outcome = result["outcome"]
+            if outcome not in ("reset", "nothingToReset", "noCredit", "alreadyRedeemed"):
+                raise ValueError("Unknown reset outcome")
+            return {"outcome": outcome}
+        except RPC_ERRORS as exc:
+            raise HTTPException(502, "重置结果未确认，请刷新额度核对") from exc
+
+    @app.get("/api/threads")
+    async def threads(search: str = "", project: str = "", cursor: str = ""):
+        if project and project not in cfg.projects:
+            raise HTTPException(404, "项目不存在")
+        paths = (
+            [str(cfg.projects[project])]
+            if project
+            else list(map(str, cfg.projects.values()))
+        )
+        unrestricted = cfg.all_chats and not project
+        params = {"limit": 30, "sortKey": "recency_at"}
+        if not unrestricted:
+            params["cwd"] = paths
+        if search:
+            params["searchTerm"] = search
+        if cursor:
+            params["cursor"] = cursor
+        async with bridge.connect() as rpc:
+            if cfg.all_chats:
+                page = await bridge.chat_list(rpc, **params)
+            else:
+                page = await rpc.call("thread/list", sourceKinds=[], **params)
+        return {
+            "threads": [
+                bridge.describe(t, cfg.projects)
+                for t in page["data"]
+                if unrestricted or t.get("cwd") in paths
+            ],
+            "next": page.get("nextCursor"),
+        }
+
+    @app.get("/api/threads/{thread}")
+    async def read(
+        request: Request, thread: UUID, cursor: str = "", checkPermission: bool = False
+    ):
+        tid = str(thread)
+        # Never let an older in-flight read clear a newly submitted insert.
+        checking = [key for key in inserts if key[0] == tid]
+        async with bridge.connect(experimental=True) as rpc:
+            t = await bridge.inspect_thread(
+                rpc, tid, cfg.projects, all_chats=cfg.all_chats
+            )
+            turn = await bridge.latest(rpc, tid)
+            summary = bridge.describe(t, cfg.projects, turn)
+            root = Path(t["cwd"])
+            data = await bridge.history(rpc, tid, cursor, root, cfg.projects)
+            if not cursor:
+                if cfg.write:
+                    summary["queue"] = await bridge.queued(rpc, tid, root)
+                if t["status"]["type"] != "notLoaded":
+                    summary["tasks"] = await bridge.running_tasks(
+                        rpc, tid, cfg.projects, all_chats=cfg.all_chats
+                    )
+        if not cursor:
+            refresh = checkPermission or not request.headers.get("x-page-version")
+            summary.update(
+                await asyncio.to_thread(permissions.lookup, t, summary["latest"], refresh)
+            )
+        if not cursor and cfg.write and summary["turn"]:
+            inbox = inboxes.get((tid, summary["turn"]))
+            if inbox and inbox.pending:
+                summary["approvals"] = inbox.summaries()
+                summary["state"] = "attention"
+        if checking:
+            recorded = {m.get("clientId") for m in data["items"] if m["role"] == "user"}
+            for key in checking:
+                if key[2] in recorded or (not cursor and key[1] != summary["turn"]):
+                    inserts.pop(key, None)
+                elif not cursor and key in inserts:
+                    summary.setdefault("inserts", []).append(inserts[key])
+        page = dict(thread=summary, **data)
+        if cursor:
+            return page
+        return versions.reply(page, request.headers.get("x-page-version"))
+
+    @app.get("/api/threads/{thread}/agent")
+    async def agent(thread: UUID, task: str, turn: str = ""):
+        async with bridge.connect(experimental=True) as rpc:
+            return await bridge.agent_detail(
+                rpc, str(thread), task, turn, cfg.projects, all_chats=cfg.all_chats
+            )
+
+    @app.get("/api/threads/{thread}/command")
+    async def command(thread: UUID, item: str):
+        tid = str(thread)
+        async with bridge.connect(experimental=True) as rpc:
+            await bridge.inspect_thread(rpc, tid, cfg.projects, all_chats=cfg.all_chats)
+            return await bridge.command(rpc, tid, item)
+
+    @app.post("/api/uploads")
+    async def upload(
+        request: Request, project: str, name: str, thread: UUID | None = None
+    ):
+        if not cfg.write:
+            raise HTTPException(403, "只读模式")
+        if thread:
+            async with bridge.connect() as rpc:
+                t = await bridge.inspect_thread(
+                    rpc, str(thread), cfg.projects, all_chats=cfg.all_chats
+                )
+            root = Path(t["cwd"])
+        elif project in cfg.projects:
+            root = cfg.projects[project]
+        else:
+            raise HTTPException(403, "项目不可写")
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > attachments.MAX_FILE:
+                raise HTTPException(413, "单个附件不能超过 25 MiB")
+            body.extend(chunk)
+        return await asyncio.to_thread(attachments.save, root, name, body)
+
+    @app.get("/api/threads/{thread}/media")
+    async def media(thread: UUID, item: str, index: int, download: bool = False):
+        tid = str(thread)
+        async with bridge.connect(experimental=True) as rpc:
+            t = await bridge.inspect_thread(
+                rpc, tid, cfg.projects, all_chats=cfg.all_chats
+            )
+            root = Path(t["cwd"])
+            asset = await bridge.media(rpc, tid, item, index, root, cfg.projects)
+        data, mime = await asyncio.to_thread(asset.read)
+        disposition = "attachment" if download or not asset.image else "inline"
+        return Response(
+            data,
+            media_type=mime,
+            headers={
+                "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(asset.name, safe='')}",
+                "Cross-Origin-Resource-Policy": "same-origin",
+            },
+        )
+
+    async def perform(p, run):
+        created = []
+        tid = None
+        try:
+            async with bridge.connect(experimental=p.mode == "queue") as rpc:
+                async with start_lock:
+                    if p.mode != "start":
+                        result, message = await bridge.followup(
+                            rpc, p, cfg.projects, all_chats=cfg.all_chats
+                        )
+                        remember_insert(p, message)
+                        run.ready.set_result((200, result))
+                        return
+                    if str(p.id) in active:
+                        raise HTTPException(409, "仍有任务运行，请核对进度。")
+                    tid, turn, sandbox, cwd = await bridge.begin(
+                        rpc,
+                        p,
+                        cfg.projects,
+                        created,
+                        cfg.project_ids.get(p.project),
+                        all_chats=cfg.all_chats,
+                    )
+                    active[tid] = run
+                    inbox = inboxes[tid, turn] = Inbox(turn)
+                    await asyncio.to_thread(
+                        permissions.remember,
+                        tid,
+                        turn,
+                        cwd,
+                        sandbox,
+                    )
+                    run.ready.set_result(
+                        (200, {"id": tid, "turn": turn, "sandbox": sandbox})
+                    )
+                await bridge.stream(rpc, tid, turn, run.publish, inbox)
+        except HTTPException as exc:
+            run.ready.set_result((exc.status_code, {"detail": exc.detail}))
+        except RPC_ERRORS as exc:
+            LOG.warning("Codex worker error %s", type(exc).__name__)
+        finally:
+            if not run.ready.done():
+                run.ready.set_result(
+                    (
+                        502,
+                        {
+                            "detail": "发送结果未确认，请先刷新核对，避免重复发送。",
+                            "thread": next(iter(created), None),
+                        },
+                    )
+                )
+            if tid and active.get(tid) is run:
+                del active[tid]
+                inboxes.pop((tid, turn)).close()
+            run.message = None
+            run.done = True
+
+    @app.post("/api/send")
+    async def send(p: Submit):
+        if not cfg.write or (not p.id and p.project not in cfg.projects):
+            raise HTTPException(403, "项目不可写")
+        if not p.text.strip() and not p.attachments:
+            raise HTTPException(400, "消息不能为空")
+        if p.mode != "start" and (not p.id or not p.turn or p.choice):
+            raise HTTPException(400, "插入和排队需指定会话与轮次，并沿用其模型。")
+        if p.mode == "start" and p.turn:
+            raise HTTPException(400, "普通发送不接受目标轮次。")
+        now = time.monotonic()
+        for k in list(requests):
+            if requests[k].done and now - requests[k].created > 600:
+                del requests[k]
+        fp = hashlib.sha256(p.model_dump_json().encode()).digest()
+        run = requests.get(p.request)
+        if run is None:
+            run = Run(asyncio.get_running_loop().create_future(), fp)
+            requests[p.request] = run
+            task = asyncio.create_task(perform(p, run))
+            jobs.add(task)
+            task.add_done_callback(jobs.discard)
+        elif run.fingerprint != fp:
+            raise HTTPException(409, "请求 ID 已用于其他消息")
+        status, body = await asyncio.shield(run.ready)
+        return JSONResponse(body, status_code=status)
+
+    @app.post("/api/queue")
+    async def queue_action(p: QueueAction):
+        if not cfg.write:
+            raise HTTPException(403, "只读模式")
+        async with bridge.connect(experimental=True) as rpc, start_lock:
+            try:
+                message = await bridge.change_queue(
+                    rpc, p, cfg.projects, all_chats=cfg.all_chats
+                )
+                remember_insert(p, message)
+            except RPC_ERRORS as exc:
+                raise HTTPException(
+                    502, "操作结果未确认，请核对队列和会话记录，避免重复发送。"
+                ) from exc
+        return {"ok": True}
+
+    async def approval_target(p):
+        if not cfg.write:
+            raise HTTPException(403, "只读模式")
+        tid = str(p.id)
+        async with bridge.connect() as rpc:
+            t = await bridge.inspect_thread(rpc, tid, cfg.projects, all_chats=cfg.all_chats)
+            turn = await bridge.latest(rpc, tid)
+            if not turn or turn["status"] != "inProgress" or turn["id"] != p.turn:
+                raise HTTPException(409, "轮次已变化，请刷新会话。")
+        return t
+
+    async def join_pending(t, inbox):
+        # Only rejoin a running desktop turn after an explicit tap. Never resume
+        # for ordinary reads or override its sandbox, reviewer or approval policy.
+        tid = t["id"]
+        try:
+            async with bridge.connect() as rpc:
+                result = await rpc.call("thread/resume", threadId=tid, excludeTurns=True)
+                if result["thread"]["id"] != tid or result["cwd"] != t["cwd"]:
+                    return
+                turn = await bridge.latest(rpc, tid)
+                if turn and turn["id"] == inbox.turn and turn["status"] == "inProgress":
+                    await bridge.stream(rpc, tid, inbox.turn, lambda _: None, inbox)
+        except RPC_ERRORS as exc:
+            LOG.warning("Codex approval stream error %s", type(exc).__name__)
+        finally:
+            inbox.close()
+            inboxes.pop((tid, inbox.turn), None)
+
+    @app.post("/api/approvals/connect")
+    async def connect_approvals(p: Stop):
+        async with start_lock:
+            t = await approval_target(p)
+            key = (t["id"], p.turn)
+            inbox = inboxes.get(key)
+            if not inbox:
+                if not t["status"].get("activeFlags"):
+                    raise HTTPException(409, "请求已结束，请刷新会话。")
+                inbox = inboxes[key] = Inbox(p.turn)
+                task = asyncio.create_task(join_pending(t, inbox))
+                jobs.add(task)
+                task.add_done_callback(jobs.discard)
+        try:
+            await asyncio.wait_for(inbox.ready.wait(), 5)
+        except TimeoutError:
+            pass
+        if not inbox.pending:
+            raise HTTPException(409, "尚未收到待处理请求，请刷新或稍后重试。")
+        return {"ok": True}
+
+    @app.post("/api/approvals/respond")
+    async def respond(p: Decision):
+        t = await approval_target(p)
+        inbox = inboxes.get((t["id"], p.turn))
+        if not inbox:
+            raise HTTPException(409, "请求已结束，请刷新会话。")
+        await inbox.respond(str(p.token), p.decision, p.answers)
+        return {"ok": True}
+
+    @app.post("/api/stop")
+    async def stop(p: Stop):
+        if not cfg.write:
+            raise HTTPException(403, "只读模式")
+        tid = str(p.id)
+        async with bridge.connect() as rpc:
+            await bridge.inspect_thread(rpc, tid, cfg.projects, all_chats=cfg.all_chats)
+            turn = await bridge.latest(rpc, tid)
+            if not turn or turn["status"] != "inProgress" or turn["id"] != p.turn:
+                raise HTTPException(409, "目标轮次已经结束或发生变化")
+            await rpc.call("turn/interrupt", threadId=tid, turnId=p.turn)
+        return {"requested": True}
+
+    @app.websocket("/api/live/{thread}")
+    async def live(ws: WebSocket, thread: UUID):
+        tid = str(thread)
+        expiry = await cfg.authorize(ws)
+        if not expiry:
+            await ws.close(code=1008)
+            return
+        try:
+            async with bridge.connect() as rpc:
+                await bridge.inspect_thread(
+                    rpc, tid, cfg.projects, all_chats=cfg.all_chats
+                )
+        except (HTTPException, *RPC_ERRORS):
+            await ws.close(code=1008)
+            return
+        await ws.accept()
+        last = None
+        try:
+            while time.time() < expiry:
+                run = active.get(tid)
+                msg = run.message if run else None
+                if msg is not last:
+                    await ws.send_json(msg)
+                    last = msg
+                try:
+                    if (await asyncio.wait_for(ws.receive(), 0.12))[
+                        "type"
+                    ] == "websocket.disconnect":
+                        return
+                except TimeoutError:
+                    pass
+            await ws.close(code=1008)
+        except (WebSocketDisconnect, OSError):
+            pass
+
+    app.mount("/", StaticFiles(directory=ROOT / "dist", html=True))
+    return app
+
+
+if __name__ == "__main__":
+    import argparse
+
+    import uvicorn
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("projects", nargs="*", type=Path)
+    parser.add_argument(
+        "--codex-project",
+        nargs=3,
+        action="append",
+        default=[],
+        metavar=("DIRECTORY", "NAME", "ID"),
+    )
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--write", action="store_true")
+    parser.add_argument(
+        "--all-chats",
+        action="store_true",
+        help="按当前账号访问所有目录的普通会话，写入由 --write 控制",
+    )
+    parser.add_argument("--serve-socket", type=Path)
+    parser.add_argument("--serve-login", default="")
+    parser.add_argument("--serve-ip", action="append", default=[])
+    args = parser.parse_args()
+    ids = {name: pid for _, name, pid in args.codex_project}
+    dirs = {
+        name: Path(path).resolve(strict=True) for path, name, _ in args.codex_project
+    }
+    dirs.update({p.resolve().name: p.resolve(strict=True) for p in args.projects})
+    if (
+        not dirs
+        or "" in dirs
+        or len(dirs) != len(args.projects) + len(args.codex_project)
+        or len(set(dirs.values())) != len(dirs)
+    ):
+        parser.error("项目目录名需唯一且非空")
+    settings = Settings(
+        os.getenv("WEB_ORIGIN", f"http://127.0.0.1:{args.port}"),
+        dirs,
+        args.write,
+        os.getenv("ACCESS_TEAM", ""),
+        os.getenv("ACCESS_AUD", ""),
+        os.getenv("ACCESS_EMAIL", ""),
+        serve_socket=args.serve_socket,
+        serve_login=args.serve_login,
+        serve_ips=tuple(args.serve_ip),
+        project_ids=ids,
+        all_chats=args.all_chats,
+    )
+    uvicorn.run(
+        create_app(settings),
+        host="127.0.0.1",
+        port=args.port,
+        uds=str(settings.serve_socket) if settings.serve_socket else None,
+        proxy_headers=False,
+        access_log=False,
+    )

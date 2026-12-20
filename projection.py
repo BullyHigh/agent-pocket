@@ -1,0 +1,674 @@
+"""Project Codex app-server v2 thread items into compact display records.
+
+History and live events only carry summaries. A separate, explicit request
+can retrieve selected fields from one command, with best-effort redaction.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import tomllib
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "agent_text",
+    "child_task",
+    "cli_detail",
+    "command_detail",
+    "project_item",
+    "terminal_task",
+]
+
+_MAX_DETAIL = 120
+
+_ACTIVITY_LABELS = {
+    "commandExecution": "执行命令",
+    "fileChange": "修改文件",
+    "webSearch": "网页搜索",
+    "mcpToolCall": "调用工具",
+    "dynamicToolCall": "调用工具",
+    "collabAgentToolCall": "调用工具",
+    "imageView": "查看图片",
+    "imageGeneration": "生成图片",
+    "subAgentActivity": "子代理活动",
+    "sleep": "等待",
+}
+
+_BEARER = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+")
+_KEY_ASSIGNMENT = re.compile(
+    r"(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*)=(\S+)"
+)
+_TOKEN_PREFIX = re.compile(
+    r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{8,}"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{8,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_PRIVATE_KEY = re.compile(
+    r"(?s)-----BEGIN [^-\n]*PRIVATE KEY-----.*?(?:-----END [^-\n]*PRIVATE KEY-----|\Z)"
+)
+_SECRET_LINE = re.compile(
+    r"(?im)(?:\b(?:authorization|cookie|set-cookie|x-api-key)\s*:"
+    r"|(?:密码|密钥)\s*[：:=]|(?:^|[ \t\"'?&-])[\w-]{0,80}(?:token|secret|passw(?:or)?d|api[_-]?key|private[_-]?key|access[_-]?key)[\w-]{0,40}[\"']?\s*[:=]"
+    r"|--(?:password|token|secret|api-key|access-token)\s+)[^\r\n]*"
+)
+
+
+def _command_text(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = _ANSI.sub("", value)
+    text = _PRIVATE_KEY.sub("***", text)
+    text = _SECRET_LINE.sub(" [敏感内容已隐藏]", text)
+    text = re.sub(r"(://[^\s/:@]+:)[^\s/@]+@", r"\1***@", text)
+    return _redact(text)
+
+
+def _script(command: str) -> str:
+    # Unwrap only simple shell invocations, without evaluating shell syntax.
+    if re.match(r"^(?:\S*/)?(?:ba|z|da)?sh\s+-l?c\s+", command):
+        try:
+            parts = shlex.split(command)
+            if len(parts) == 3:
+                return parts[2]
+        except ValueError:
+            pass
+    return command
+
+
+def _invocations(script: str):
+    """Recognize simple commands without running the shell or parsing stdin."""
+    # Keep a separator after each line even when shlex consumes a comment
+    # and its newline. Inside a quoted argument the separator stays literal.
+    script = script[:16384].replace("\\\n", "").replace("\n", "\n;")
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=";&|()<>")
+    lexer.whitespace_split = True
+    words = []
+    try:
+        for word in lexer:
+            if word.startswith("<<"):
+                break  # A here-document can contain arbitrary examples or code.
+            if re.fullmatch(r"[;&|()]+", word):
+                if words:
+                    yield words
+                words = []
+            elif not words and (
+                word in {"exec", "env", "-i", "time", "nohup", "then", "do"}
+                or re.match(r"^[A-Za-z_]\w*=", word)
+            ):
+                continue
+            else:
+                words.append(word)
+    except ValueError:
+        pass  # An unfinished quote may occur at the preview limit.
+    if words:
+        yield words
+
+
+@lru_cache(maxsize=4)
+def _read_defaults(path, mtime_ns):
+    # Only cache display fields, never the provider credentials.
+    with path.open("rb") as stream:
+        config = tomllib.load(stream)
+    return {
+        key: config[key]
+        for key in ("model", "model_reasoning_effort")
+        if isinstance(config.get(key), str)
+    }
+
+
+def _configured_defaults(path):
+    try:
+        return _read_defaults(path, path.stat().st_mtime_ns)
+    except (OSError, ValueError):
+        return {}
+
+
+def _effort(value):
+    # A CLI argument can contain arbitrary text. Only expose known levels.
+    if isinstance(value, str) and value.lower() in {
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    }:
+        return value.lower()
+    return None
+
+
+# Don't let command text select a file on the host.
+_PROFILE_FILES = {"": "config.toml", "deepseek": "deepseek.config.toml"}
+_CLI_FLAGS = frozenset(
+    [
+        "--ephemeral",
+        "--json",
+        "--skip-git-repo-check",
+        "--trust",
+        "--ignore-rules",
+        "--strict-config",
+        "--ignore-user-config",
+        "--worktree",
+    ]
+)
+_CLI_OPTIONS = frozenset(
+    [
+        "-p",
+        "--profile",
+        "-m",
+        "--model",
+        "-s",
+        "--sandbox",
+        "-c",
+        "--config",
+        "-o",
+        "--output-last-message",
+        "-C",
+        "--cd",
+        "-i",
+        "--image",
+        "--add-dir",
+        "--color",
+        "--output-schema",
+        "--enable",
+        "--disable",
+    ]
+)
+
+
+def _preview(text):
+    # Redact before clipping. Keep only the first line, never an attached script.
+    lines = _command_text(text).strip().splitlines()
+    if not lines:
+        return ""
+    line = re.sub(r"(?<![\w.])(?:~?/[^/\s]+)+/([^/\s]+)", r"…/\1", lines[0])
+    return _clean_detail(line + ("…" if len(lines) > 1 else "")) or ""
+
+
+def _cli_details(args):
+    # Only accept a positional prompt after options we can parse unambiguously.
+    values = {}
+    ignore_config = False
+    prompt = ""
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            prompt = next(words, "")
+            break
+        if word.startswith(("<", ">")) or word in {"-", "resume", "fork", "review"}:
+            break
+        if not word.startswith("-"):
+            prompt = word
+            break
+        flag, sep, value = word.partition("=")
+        if flag in _CLI_FLAGS:
+            if flag == "--ignore-user-config":
+                ignore_config = True
+            continue
+        if flag not in _CLI_OPTIONS:
+            # Remaining arguments may include model overrides or option values.
+            return {"name": "Codex CLI", "info": "", "preview": ""}, ""
+        value = value if sep else next(words, "")
+        if flag in ("-c", "--config"):
+            key, eq, setting = value.partition("=")
+            if eq and key.strip() in ("model", "model_reasoning_effort"):
+                values[key.strip()] = setting.strip().strip("\"'")
+        elif flag in ("-p", "--profile", "-m", "--model", "-s", "--sandbox"):
+            values[flag] = value
+    profile = values.get("-p") or values.get("--profile", "")
+    defaults = {}
+    if profile in _PROFILE_FILES and not ignore_config:
+        home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+        defaults.update(_configured_defaults(home / _PROFILE_FILES[""]))
+        if profile:
+            defaults.update(_configured_defaults(home / _PROFILE_FILES[profile]))
+    model = (
+        values.get("-m")
+        or values.get("--model")
+        or values.get("model")
+        or defaults.get("model", "")
+    )
+    if not re.fullmatch(r"[\w.-]{1,60}", model):
+        model = ""
+    mode = {
+        "read-only": "只读",
+        "workspace-write": "工作区写入",
+        "danger-full-access": "全机访问",
+    }.get(values.get("-s") or values.get("--sandbox"))
+    name = _command_text(model) or (
+        "DeepSeek" if profile.startswith("deepseek") else "Codex CLI"
+    )
+    info = [] if name == "Codex CLI" else ["Codex CLI"]
+    if mode:
+        info.append(mode)
+    # _invocations inserts a separator after each newline, including quoted ones.
+    prompt = prompt.replace("\n;", "\n")
+    agent = {"name": name, "info": " · ".join(info), "preview": _preview(prompt)}
+    key = "model_reasoning_effort"
+    if effort := _effort(values.get(key, defaults.get(key))):
+        agent["effort"] = effort
+        if key not in values:
+            agent["effortFromConfig"] = True
+    return agent, prompt
+
+
+_PREVIEW_PROGRAMS = frozenset(
+    [
+        "git",
+        "npm",
+        "pnpm",
+        "yarn",
+        "uv",
+        "cargo",
+        "pytest",
+        "ruff",
+        "vitest",
+        "node",
+        "npx",
+        "tsc",
+        "go",
+        "make",
+        "cat",
+        "head",
+        "tail",
+        "ls",
+        "find",
+        "grep",
+        "rg",
+        "wc",
+        "sed",
+        "diff",
+        "sort",
+        "cut",
+        "stat",
+        "file",
+        "sleep",
+    ]
+)
+
+
+def _bash_preview(binary, args):
+    # Avoid dumping arbitrary payloads, network requests and inline programs.
+    if binary not in _PREVIEW_PROGRAMS and not binary.startswith("python"):
+        return binary + (" …" if args else "")
+    parts = [binary]
+    for word in args:
+        if word in {
+            "-c",
+            "-e",
+            "-lc",
+            "--eval",
+            "--exec",
+            "-p",
+            "-H",
+            "--header",
+        } or word.startswith(("<", ">")):
+            parts.append("…")
+            break
+        if (
+            word in _OPERATIONS
+            or re.fullmatch(r"--?[\w-]+|\d{1,5}", word)
+            or re.fullmatch(r"[\w./-]+(?:/[\w.-]+|\.\w{1,8})(?:::[\w:]+)?", word)
+        ):
+            parts.append(word)
+        elif parts[-1] != "…":
+            # An opaque search term can still be followed by a useful filename.
+            parts.append("…")
+    return _preview(" ".join(parts))
+
+
+_OPERATIONS = frozenset(
+    [
+        "run",
+        "build",
+        "test",
+        "check",
+        "install",
+        "lint",
+        "dev",
+        "status",
+        "diff",
+        "log",
+        "fetch",
+        "pull",
+        "push",
+        "commit",
+        "pytest",
+        "unittest",
+        "ruff",
+        "format",
+    ]
+)
+
+
+def _operation(binary, args):
+    if binary in {"git", "npm", "pnpm", "yarn", "uv", "cargo"}:
+        for word in args[:2]:
+            if word not in _OPERATIONS:
+                break
+            binary += " " + word
+    elif binary.startswith("python") and args[:2] in (
+        ["-m", "pytest"],
+        ["-m", "unittest"],
+    ):
+        binary += " -m " + args[1]
+    return _command_text(binary)
+
+
+def terminal_task(row: dict) -> dict:
+    # Both live items and the background terminal list use the same item ID.
+    task = {"id": row.get("itemId") or row["id"], "agent": False}
+    if type(row.get("startedAtMs")) is int:
+        task["startedAtMs"] = row["startedAtMs"]
+    summary = _preview(row.get("summary"))
+    commands = []
+    previews = []
+    for words in _invocations(_script(row.get("command") or "")):
+        binary = words[0].rsplit("/", 1)[-1]
+        if binary == "codex" and words[1:2] == ["exec"]:
+            agent, _ = _cli_details(words[2:])
+            if summary:
+                agent["preview"] = summary
+            return dict(task, agent=True, **agent)
+        if len(commands) >= 4 or binary in {"set", "cd", "export"}:
+            continue
+        if re.fullmatch(r"[A-Za-z0-9_.+][A-Za-z0-9_.+-]{0,39}", binary):
+            commands.append(_operation(binary, words[1:3]))
+            previews.append(_bash_preview(binary, words[1:]))
+    task["name"] = " → ".join(commands) or "Shell 脚本"
+    task["preview"] = summary or _preview(" → ".join(previews))
+    return task
+
+
+def child_task(child: dict) -> dict:
+    name = (
+        child.get("model")
+        or child.get("agentNickname")
+        or child.get("agentRole")
+        or "Codex"
+    )
+    info = ["Codex 内置"]
+    for field in ("agentNickname", "agentRole"):
+        value = child.get(field)
+        if value and value != name:
+            info.append(_command_text(value))
+    task = {
+        "id": "agent/" + child["id"],
+        "agent": True,
+        "name": _command_text(name)[:80],
+        "info": " · ".join(info)[:120],
+        "preview": _preview(child.get("name") or child.get("preview")),
+    }
+    if effort := _effort(child.get("reasoningEffort")):
+        task["effort"] = effort
+    return task
+
+
+def _command_output(item, command):
+    output = item.get("aggregatedOutput")
+    if re.search(
+        r"\.codex/(auth\.json|secrets/)|\.sudo-pass|(?:^|[\s;|&(])(?:/[^\s]*/)?"
+        r"(?:printenv\b|env\b(?:[ \t]+(?:-0|--null|--))*[ \t]*(?:$|[\n;|&)]))",
+        command,
+    ):
+        output = "可能包含敏感信息，已隐藏输出"
+    return output if isinstance(output, str) else ""
+
+
+def command_detail(item: dict) -> dict:
+    command = item.get("command")
+    command = _script(command) if isinstance(command, str) else ""
+    output = _command_output(item, command)
+    result = {"command": _command_text(command), "output": _command_text(output)}
+    for key in ("exitCode", "durationMs"):
+        if type(item.get(key)) is int:
+            result[key] = item[key]
+    return result
+
+
+def agent_text(text):
+    text = _command_text(text).replace("\r\n", "\n")
+    if "\r" in text:
+        text = "\n".join(line.rsplit("\r", 1)[-1] for line in text.split("\n"))
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\ufeff]", "", text)
+    return re.sub(r"\n{4,}", "\n\n\n", text).strip()
+
+
+def _cli_output(raw):
+    """Pick the assistant response, not the tool transcript or usage footer."""
+    text = _ANSI.sub("", raw or "").strip()
+    messages = []
+    events = False
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind in (
+            "item.completed",
+            "item.started",
+            "turn.started",
+            "turn.completed",
+            "thread.started",
+        ):
+            events = True
+        if kind == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                messages.append(agent_text(item.get("text")))
+    if events:
+        return "\n\n".join(dict.fromkeys(messages))
+    text = agent_text(text)
+    if re.search(r"(?m)^codex *$", text):
+        text = re.split(r"(?m)^codex *$", text)[-1]
+        text = re.split(r"(?m)^(?:tokens used|exec|thinking) *$", text)[0]
+    elif re.search(r"(?m)^(?:OpenAI Codex v|session id: |tokens used$)", text):
+        # A truncated diagnostic log can lack the assistant marker.
+        return ""
+    return re.sub(
+        r"(?m)^(?:warning: |WARNING: |\d{4}-\d\d-\d\dT\S+\s+(?:WARN|INFO|ERROR) ).*\n?",
+        "",
+        text,
+    ).strip()
+
+
+def cli_detail(item):
+    command = _script(item.get("command") or "")
+    for words in _invocations(command):
+        if words[0].rsplit("/", 1)[-1] != "codex" or words[1:2] != ["exec"]:
+            continue
+        agent, prompt = _cli_details(words[2:])
+        if not prompt or prompt == "-":
+            # Only literal here-documents are recoverable without evaluating a shell.
+            literal = re.search(
+                r"""(?m)\bcodex\s+exec\b[^\n]*?<<\s*(['"])(\w+)\1[ \t]*\n([\s\S]*?)^\2[ \t]*$""",
+                command,
+            )
+            prompt = literal[3] if literal else ""
+        status = item.get("status", "inProgress")
+        output = _command_output(item, command)
+        # A recorded CLI header takes precedence over today's profile defaults.
+        header = _ANSI.sub("", output[:4096]).split("\n--------\n", 2)
+        if len(header) >= 2 and "OpenAI Codex v" in header[0]:
+            match = re.search(r"(?m)^reasoning effort: (\w+)$", header[1])
+            if match and (effort := _effort(match[1])):
+                agent["effort"] = effort
+                agent.pop("effortFromConfig", None)
+        agent.pop("preview", None)
+        return {
+            **agent,
+            "input": agent_text(prompt),
+            "output": _cli_output(output),
+            "status": status,
+        }
+    return None
+
+
+def project_item(item: dict) -> dict | None:
+    """Project one Codex app-server v2 thread item, or return ``None``."""
+    if not isinstance(item, dict):
+        return None
+
+    item_id = item.get("id")
+    if not isinstance(item_id, str) or not item_id:
+        return None
+
+    kind = item.get("type")
+    if not isinstance(kind, str):
+        return None
+    if kind == "userMessage":
+        message = {"id": item_id, "role": "user", "text": _user_text(item)}
+        if isinstance(item.get("clientId"), str) and item["clientId"]:
+            message["clientId"] = item["clientId"]
+        return message
+    if kind == "agentMessage":
+        return _agent_message(item_id, item)
+    if kind in _ACTIVITY_LABELS:
+        return _activity(item_id, kind, item)
+    return None
+
+
+def _user_text(item: dict) -> str:
+    content = item.get("content")
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "text":
+            text = part.get("text")
+            if isinstance(text, str) and text:
+                parts.append(text)
+    return "\n".join(parts)
+
+
+def _agent_message(item_id: str, item: dict) -> dict:
+    text = item.get("text")
+    result: dict[str, Any] = {
+        "id": item_id,
+        "role": "assistant",
+        "text": text if isinstance(text, str) else "",
+    }
+    phase = item.get("phase")
+    if isinstance(phase, str) and phase:
+        result["phase"] = phase
+    return result
+
+
+def _activity(item_id: str, kind: str, item: dict) -> dict:
+    result: dict[str, Any] = {
+        "id": item_id,
+        "role": "activity",
+        "text": _ACTIVITY_LABELS[kind],
+    }
+    detail = _activity_detail(kind, item)
+    if detail:
+        result["detail"] = detail
+    if kind == "commandExecution":
+        result["hasCommand"] = True
+        running = item.get("status") == "inProgress"
+        if running or "codex" in (item.get("command") or ""):
+            task = terminal_task(item)
+            if running:
+                result["task"] = task
+            if task["agent"]:
+                result.update(agentId=item_id, text="子Agent", detail=task["name"])
+    if kind == "collabAgentToolCall" and item.get("tool") == "spawnAgent":
+        targets = item.get("receiverThreadIds") or []
+        if len(targets) == 1 and isinstance(targets[0], str):
+            result.update(
+                agentId="agent/" + targets[0],
+                text="子Agent",
+                detail=_clean_detail(item.get("model")) or "Codex 内置",
+            )
+    status = item.get("status")
+    if status in ("inProgress", "completed", "failed", "declined"):
+        result["status"] = status
+    return result
+
+
+def _activity_detail(kind: str, item: dict) -> str | None:
+    if kind == "commandExecution":
+        # Omit arguments entirely. They may contain credentials, scripts or prompts.
+        command = item.get("command")
+        if isinstance(command, str) and (parts := _script(command).split(maxsplit=1)):
+            binary = parts[0].rsplit("/", 1)[-1]
+            if re.fullmatch(r"[A-Za-z0-9_.+-]{1,40}", binary):
+                return _clean_detail(binary)
+        return None
+    if kind == "fileChange":
+        return _file_names(item)
+    if kind == "webSearch":
+        return None
+    if kind in ("mcpToolCall", "dynamicToolCall"):
+        return _tool_name(item)
+    if kind == "collabAgentToolCall":
+        return _clean_detail(item.get("tool"))
+    if kind == "imageView":
+        return _file_name(item.get("path"))
+    if kind == "imageGeneration":
+        return _file_name(item.get("savedPath"))
+    if kind == "subAgentActivity":
+        return _clean_detail(item.get("kind"))
+    return None
+
+
+def _tool_name(item: dict) -> str | None:
+    parts = [
+        value
+        for value in (item.get("server"), item.get("namespace"), item.get("tool"))
+        if isinstance(value, str) and value
+    ]
+    return _clean_detail(".".join(parts))
+
+
+def _file_names(item: dict) -> str | None:
+    changes = item.get("changes")
+    if not isinstance(changes, list):
+        return None
+    names = []
+    for change in changes:
+        if isinstance(change, dict):
+            name = _file_name(change.get("path"))
+            if name:
+                names.append(name)
+    return _clean_detail(", ".join(names))
+
+
+def _file_name(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return _clean_detail(value.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1])
+
+
+def _clean_detail(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())
+    if not text:
+        return None
+    text = _redact(text)
+    if len(text) > _MAX_DETAIL:
+        text = text[: _MAX_DETAIL - 1].rstrip() + "…"
+    return text
+
+
+def _redact(text: str) -> str:
+    text = _BEARER.sub(r"\1***", text)
+    text = _KEY_ASSIGNMENT.sub(r"\1=***", text)
+    text = _TOKEN_PREFIX.sub("***", text)
+    return text

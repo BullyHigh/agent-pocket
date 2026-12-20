@@ -1,0 +1,1621 @@
+<script setup lang="ts">
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
+import {
+  Plus,
+  Search,
+  ArrowUp,
+  Square,
+  ChevronDown,
+  ChevronUp,
+  Folder,
+  Check,
+  ArrowDown,
+  RefreshCw,
+  Settings,
+  ShieldCheck,
+  ShieldAlert,
+  ShieldQuestion,
+  Shield,
+  Paperclip,
+  Clock3,
+  X,
+} from 'lucide-vue-next'
+import BottomSheet from './BottomSheet.vue'
+import ModelSheet from './ModelSheet.vue'
+import HistorySheet from './HistorySheet.vue'
+import QueueSheet from './QueueSheet.vue'
+import RunningTasks from './RunningTasks.vue'
+import ApprovalSheet from './ApprovalSheet.vue'
+import AgentPage from './AgentPage.vue'
+import SyncStatus from './SyncStatus.vue'
+import ActivityGroup from './ActivityGroup.vue'
+import Attachments from './Attachments.vue'
+import SettingsSheet from './SettingsSheet.vue'
+import {
+  defaultChoice,
+  type ModelChoice,
+  client,
+  demo,
+  ApiError,
+  type Client,
+  type Config,
+  type Thread,
+  type Message,
+  type Page,
+  type Insertion,
+  type QueueAction,
+  type SendMode,
+  type Picked,
+} from './api'
+import { cacheFor } from './cache'
+import { renderMarkdown } from './markdown'
+import { pinReadingPosition, useScrollback } from './scrollback'
+let api: Client,
+  closeLive = () => {},
+  generation = 0,
+  listVersion = 0,
+  readVersion = 0
+const usage = cacheFor(() => api.usage(), 5 * 60_000)
+const models = cacheFor(() => api.models(), 30 * 60_000)
+async function resetQuota() {
+  usage.clear()
+  try {
+    return await api.resetQuota()
+  } finally {
+    usage.clear()
+  }
+}
+let listCheckedAt = 0
+let configCheckAt = 0
+const config = ref<Config>({ projects: [], writable: false, scope: '' })
+const id = ref(''),
+  current = ref<Thread>(),
+  rows = ref<Thread[]>([]),
+  items = ref<Message[]>([]),
+  live = ref<Message>()
+const query = ref(''),
+  project = ref(''),
+  next = ref(''),
+  older = ref(''),
+  chosen = ref('')
+const error = ref(''),
+  warning = ref(''),
+  online = ref(false),
+  busy = ref(false),
+  loading = ref(true)
+const feed = ref<HTMLElement>(),
+  footer = ref<HTMLElement>(),
+  footerHeight = ref(0),
+  list = ref<HTMLElement>(),
+  input = ref<HTMLTextAreaElement>()
+const { heights, row: vRow, clear: clearRows } = useScrollback(feed)
+const drafts = ref<Record<string, string>>({}),
+  detached = ref(false)
+type Panel =
+  'history' | 'threads' | 'model' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval'
+const sheet = ref<Panel>()
+const savedFont = Number(localStorage.getItem('chat.font'))
+const font = ref([13, 14, 16, 18].includes(savedFont) ? savedFont : 14)
+const expand = ref(localStorage.getItem('chat.expand') === 'true')
+watch(font, (v) => localStorage.setItem('chat.font', String(v)))
+watch(expand, (v) => localStorage.setItem('chat.expand', String(v)))
+function records() {
+  history.replaceState({ panel: 'history' }, '', location.href)
+  sheet.value = 'history'
+}
+const hasUpdates = ref(false)
+const firstQueued = computed(() => current.value?.queue?.items?.[0])
+const pending = ref<Page>()
+// Pending inserts are not history. Keep them out of snapshots, scrollback
+// cursors and search, and never match identical messages by their text.
+type PendingInsert = Insertion & { thread: string; turn: string }
+const inserting = ref<PendingInsert[]>([])
+const waiting = computed(() =>
+  inserting.value.filter((m) => m.thread === id.value),
+)
+function dismissInsert(thread: string, clientId: string) {
+  inserting.value = inserting.value.filter(
+    (m) => m.thread !== thread || m.clientId !== clientId,
+  )
+}
+function reconcileInserts(page: Page, more: boolean) {
+  const { id: thread, turn, latest, inserts } = page.thread
+  if (!more && turn && inserts) {
+    for (const m of inserts) {
+      if (!waiting.value.some((entry) => entry.clientId === m.clientId))
+        inserting.value.push({ ...m, thread, turn })
+    }
+  }
+  if (!waiting.value.length) return
+  const confirmed = new Set(
+    page.items.filter((m) => m.role === 'user').map((m) => m.clientId),
+  )
+  inserting.value = inserting.value.filter(
+    (m) =>
+      m.thread !== thread ||
+      (!confirmed.has(m.clientId) && (more || !latest || m.turn === latest)),
+  )
+}
+async function changeQueue(action: QueueAction) {
+  const item = current.value?.queue?.items.find((m) => m.id === action.item)
+  if (action.action !== 'steer' || !item || !action.turn)
+    return api.changeQueue(action)
+  const clientId = item.clientId || item.id
+  inserting.value.push({
+    thread: action.id,
+    turn: action.turn,
+    clientId,
+    text: item.text,
+    files: item.files,
+  })
+  nextTick(bottom)
+  try {
+    await api.changeQueue(action)
+  } catch (e) {
+    dismissInsert(action.id, clientId)
+    throw e
+  }
+}
+// Only exact server pages can be bases, never merged scrollback or live text.
+const snapshots = new Map<string, Page>()
+function remember(page: Page) {
+  if (!page.version) return
+  snapshots.delete(page.thread.id)
+  snapshots.set(page.thread.id, page)
+  if (snapshots.size > 8) snapshots.delete(snapshots.keys().next().value!)
+}
+const choices = ref<Record<string, ModelChoice>>({})
+const choice = computed(() => choices.value[id.value])
+const configured = computed(() =>
+  newChat.value ? defaultChoice : current.value,
+)
+const modelName = computed(() =>
+  (choice.value?.model || configured.value?.model || '沿用会话模型')
+    .replace(/^gpt-/, 'GPT-')
+    .replace(
+      /-(astra|terra|sol|luna)$/,
+      (_, name: string) => '-' + name[0].toUpperCase() + name.slice(1),
+    ),
+)
+const effortName = computed(
+  () => choice.value?.effort || configured.value?.effort,
+)
+let jumpTo = ''
+const selectedAgent = ref<{ task: string; turn: string }>()
+function showAgent(task: string, turn = current.value?.turn || current.value?.latest || '') {
+  selectedAgent.value = { task, turn }
+  history.pushState({ panel: 'agent', agent: { task, turn } }, '', location.href)
+  sheet.value = 'agent'
+}
+const joining = ref(false)
+async function review() {
+  const t = current.value
+  if (!t?.turn || joining.value) return
+  const g = generation
+  warning.value = ''
+  if (!t.approvals?.length) {
+    joining.value = true
+    try {
+      await api.connectApprovals(t.id, t.turn)
+    } catch (e) {
+      if (g !== generation) return
+      if (denied(e)) return problem(e)
+      warning.value = e instanceof ApiError ? e.message : '未能读取请求，请重试'
+    } finally {
+      joining.value = false
+    }
+    if (g !== generation) return
+    await sync()
+    if (g !== generation || sheet.value || !current.value?.approvals?.length) return
+    warning.value = ''
+  }
+  showSheet('approval')
+}
+function showSheet(panel: Panel) {
+  history.pushState({ panel }, '', location.href)
+  sheet.value = panel
+}
+function closeSheet(message = '') {
+  jumpTo = message
+  history.back()
+}
+function chooseDirectory(name: string) {
+  chosen.value = name
+  closeSheet()
+}
+function applyChoice(value?: ModelChoice) {
+  if (value) choices.value[id.value] = value
+  else delete choices.value[id.value]
+  closeSheet()
+}
+async function locate(message: string) {
+  const el = document.getElementById('message-' + message)
+  if (!el || !feed.value) return
+  heights.delete(el.id)
+  await nextTick()
+  if (!el.isConnected || !feed.value) return
+  feed.value.scrollTop +=
+    el.getBoundingClientRect().top - feed.value.getBoundingClientRect().top - 14
+  scroll()
+  el.animate(
+    [{ outline: '2px solid #77a6ea' }, { outline: '2px solid transparent' }],
+    { duration: 1700 },
+  )
+}
+const draft = computed({
+  get: () => drafts.value[id.value] || '',
+  set: (v) => {
+    drafts.value[id.value] = v
+  },
+})
+const picker = ref<HTMLInputElement>()
+const fileDrafts = ref<Record<string, Picked[]>>({})
+const files = computed(() => fileDrafts.value[id.value] || [])
+const hasInput = computed(() => !!draft.value.trim() || files.value.length > 0)
+function pick(list: FileList | null) {
+  if (!list?.length || busy.value) return
+  if (files.value.length + list.length > 8) {
+    warning.value = '每次最多发送 8 个附件'
+    return
+  }
+  if (Array.from(list).some((file) => file.size > 25 * 1024 * 1024)) {
+    warning.value = '单个附件不能超过 25 MiB'
+    return
+  }
+  const target = (fileDrafts.value[id.value] ||= [])
+  for (const file of Array.from(list)) {
+    const preview = /^image\/(png|jpeg|gif|webp)$/i.test(file.type)
+      ? URL.createObjectURL(file)
+      : undefined
+    target.push({ file, preview })
+  }
+  nextTick(resize)
+}
+function selectedFiles() {
+  if (!picker.value) return
+  pick(picker.value.files)
+  picker.value.value = ''
+}
+function paste(e: ClipboardEvent) {
+  if (e.clipboardData?.files.length) {
+    e.preventDefault()
+    pick(e.clipboardData.files)
+  }
+}
+function releaseFiles(target: string) {
+  for (const f of fileDrafts.value[target] || [])
+    if (f.preview) URL.revokeObjectURL(f.preview)
+  delete fileDrafts.value[target]
+}
+function removeFile(i: number) {
+  const [f] = files.value.splice(i, 1)
+  if (f.preview) URL.revokeObjectURL(f.preview)
+  nextTick(resize)
+}
+const newChat = computed(() => id.value === 'new')
+const active = computed(
+  () =>
+    current.value?.state === 'active' || current.value?.state === 'attention',
+)
+// The server sends growing snapshots. A delayed frame may belong to an older turn.
+const visible = computed(() => {
+  const partial = live.value
+  if (!partial || !active.value || pending.value) return items.value
+  if (
+    !demo &&
+    current.value?.turn &&
+    !partial.id.startsWith(current.value.turn + '/')
+  )
+    return items.value
+  const index = items.value.findIndex((item) => item.id === partial.id)
+  if (index < 0) return [...items.value, partial]
+  const saved = items.value[index]
+  if (partial.role === 'activity') {
+    if (saved.attachments || (saved.status && saved.status !== 'inProgress'))
+      return items.value
+    return items.value.map((item) => (item.id === partial.id ? partial : item))
+  }
+  if (saved.attachments || saved.text.length >= partial.text.length)
+    return items.value
+  return items.value.map((item) => (item.id === partial.id ? partial : item))
+})
+// The terminal list also includes long-lived commands outside the latest page.
+// Count an in-flight command only once when it appears in both feeds.
+const runningTasks = computed(() => {
+  const thread = current.value
+  if (!thread || !online.value || loading.value) return []
+  const tasks = new Map((thread.tasks || []).map((task) => [task.id, task]))
+  if (!thread.turn || !active.value) return [...tasks.values()]
+  const prefix = thread.turn + '/'
+  const latest = snapshots.get(thread.id)?.items ?? items.value
+  const commands = new Map(
+    latest.filter((m) => m.hasCommand).map((m) => [m.id, m]),
+  )
+  const event = live.value
+  if (
+    event?.hasCommand &&
+    (!commands.has(event.id) || commands.get(event.id)?.status === 'inProgress')
+  )
+    commands.set(event.id, event)
+  for (const m of commands.values()) {
+    if (m.status !== 'inProgress' || !m.id.startsWith(prefix)) continue
+    const key = m.id.slice(prefix.length)
+    const terminal = tasks.get(key)
+    if (m.task) {
+      // A live item may have a start timestamp absent from the terminal list.
+      const task = m.task.agent && !terminal?.agent ? m.task : terminal || m.task
+      tasks.set(key, { ...m.task, ...task, id: key })
+    } else if (!terminal) {
+      tasks.set(key, { id: key, name: m.detail || '终端', agent: false })
+    }
+  }
+  return [...tasks.values()]
+})
+const sandboxLabels: Record<string, string> = {
+  readOnly: '只读',
+  workspaceWrite: '工作区写入',
+  dangerFullAccess: '全机访问',
+}
+// Only the last opened thread's display mode is kept across app restarts.
+// Never send the hint back to Codex or apply it to another thread.
+const lastMode = ref('')
+const sentMode = ref('')
+function modeKey() {
+  return 'sandbox.' + config.value.scope
+}
+function cacheMode(mode?: string) {
+  if (!mode || !Object.hasOwn(sandboxLabels, mode) || mode === lastMode.value) return
+  lastMode.value = mode
+  try {
+    if (!demo) localStorage.setItem(modeKey(), id.value + '/' + mode)
+  } catch {
+    // A full browser store must not turn a successful send into a failure.
+  }
+}
+function previousMode(target: string) {
+  if (demo || !config.value.scope) return ''
+  const [thread, mode] = (localStorage.getItem(modeKey()) || '').split('/')
+  return thread === target && Object.hasOwn(sandboxLabels, mode) ? mode : ''
+}
+const confirmedMode = computed(() => {
+  if (newChat.value) return 'workspaceWrite'
+  if (sentMode.value) return sentMode.value
+  return loading.value ? '' : current.value?.sandbox || ''
+})
+const permission = computed(() => confirmedMode.value || lastMode.value)
+const permissionLabel = computed(() => {
+  if (confirmedMode.value) return sandboxLabels[confirmedMode.value]
+  if (lastMode.value) return '上次 · ' + sandboxLabels[lastMode.value]
+  return loading.value ? '正在核对权限' : '发送时核实权限'
+})
+const canFollow = computed(
+  () =>
+    !loading.value &&
+    !!current.value?.turn &&
+    !busy.value &&
+    online.value &&
+    !pending.value,
+)
+const states: Record<string, string> = {
+  active: '运行中',
+  attention: '等待处理',
+  idle: '空闲',
+  failed: '失败',
+  interrupted: '已停止',
+  completed: '已完成',
+}
+function turnOf(id: string) {
+  return id.slice(0, id.indexOf('/') + 1)
+}
+const blocks = computed(() => {
+  const rows: (Message & { calls?: Message[] })[] = []
+  for (const m of visible.value) {
+    const previous = rows.at(-1)
+    if (m.role !== 'activity') rows.push(m)
+    else if (
+      previous?.calls &&
+      !previous.agentId &&
+      !m.agentId &&
+      turnOf(previous.id) === turnOf(m.id)
+    )
+      previous.calls.push(m)
+    else rows.push({ ...m, calls: [m] })
+  }
+  return rows
+})
+function when(t: number) {
+  const dt = new Date(t * 1000)
+  return dt.toDateString() === new Date().toDateString()
+    ? dt.toTimeString().slice(0, 5)
+    : dt.getMonth() + 1 + '月' + dt.getDate() + '日'
+}
+function denied(e: unknown) {
+  return e instanceof ApiError && [401, 403].includes(e.code)
+}
+function problem(e: unknown) {
+  online.value = false
+  syncedAt.value = 0
+  error.value =
+    e instanceof ApiError ? e.message : '连接中断，请检查网络或重新登录'
+  if (e instanceof ApiError && [401, 403, 404].includes(e.code)) {
+    readVersion++
+    listVersion++
+    if (denied(e)) inserting.value = []
+    else inserting.value = inserting.value.filter((m) => m.thread !== id.value)
+    snapshots.clear()
+    resetHistory()
+    paging.value = loading.value = false
+    closeLive()
+    pending.value = undefined
+    live.value = undefined
+    current.value = undefined
+    rows.value = []
+    next.value = ''
+    listY = 0
+    listPaged = false
+    localStorage.removeItem(key())
+    localStorage.removeItem(modeKey())
+    lastMode.value = sentMode.value = ''
+    if (denied(e)) {
+      models.clear()
+      usage.clear()
+      // Leave the URL intact so a successful retry also reopens the socket.
+      generation++
+      clearTimeout(search)
+      history.replaceState({}, '', location.href)
+      sheet.value = undefined
+      id.value = ''
+      warning.value = ''
+      config.value = { projects: [], writable: false, scope: '' }
+    }
+    if (e.code === 404 && id.value) {
+      const stale = id.value
+      history.replaceState({}, '', '#/')
+      open('')
+      void initialChat(stale).catch(problem)
+    }
+  }
+}
+function ok() {
+  online.value = true
+  error.value = ''
+}
+function key() {
+  return 'last.' + config.value.scope
+}
+function merge(a: Message[], b: Message[]) {
+  return [...new Map([...a, ...b].map((m) => [m.id, m])).values()]
+}
+let listPaged = false
+const listLoading = ref(false)
+const listError = ref('')
+async function loadList(more = false) {
+  listLoading.value = true
+  listError.value = ''
+  const v = ++listVersion
+  listing = v
+  listCheckedAt = Date.now()
+  try {
+    const page = await api.list(
+      query.value.trim(),
+      project.value,
+      more ? next.value : '',
+    )
+    if (v !== listVersion || sheet.value !== 'threads') return
+    listPaged = more
+    rows.value = more
+      ? [
+          ...new Map(
+            [...rows.value, ...page.threads].map((t) => [t.id, t]),
+          ).values(),
+        ]
+      : page.threads
+    next.value = page.next || ''
+    ok()
+  } catch (e) {
+    if (v === listVersion && sheet.value === 'threads') {
+      listError.value = '会话列表读取失败，请刷新重试'
+      if (denied(e)) problem(e)
+    }
+  } finally {
+    if (v === listing) listing = 0
+    if (v === listVersion) listLoading.value = false
+  }
+}
+// Each cursor reads the page immediately before its saved message ID.
+// Map order goes from the newest boundary to the oldest.
+const cursors = new Map<string, string>()
+let releaseTimer = 0
+function resetHistory(page?: Page) {
+  clearTimeout(releaseTimer)
+  releaseTimer = 0
+  cursors.clear()
+  older.value = page?.next || ''
+  items.value = page?.items || []
+}
+function releaseHistory() {
+  releaseTimer = 0
+  if (
+    sheet.value ||
+    paging.value ||
+    detached.value ||
+    pending.value ||
+    !online.value ||
+    !feed.value ||
+    !cursors.size
+  )
+    return
+  // Cut only at a known page boundary outside the two-screen buffer.
+  const limit =
+    feed.value.getBoundingClientRect().top - 2 * feed.value.clientHeight
+  let cut = -1
+  for (const [cursor, first] of cursors) {
+    if (cut < 0) {
+      const start = document.getElementById('message-' + first)
+      if (!start || start.getBoundingClientRect().top > limit) continue
+      cut = items.value.findIndex((m) => m.id === first)
+      if (cut <= 0) return
+      older.value = cursor
+    }
+    cursors.delete(cursor)
+  }
+  if (cut > 0) {
+    const restore = pinReadingPosition(feed.value)
+    items.value = items.value.slice(cut)
+    nextTick(restore)
+  }
+}
+function bottom() {
+  if (pending.value) {
+    resetHistory(pending.value)
+    pending.value = undefined
+    nextTick(bottom)
+    return
+  }
+  if (feed.value) {
+    feed.value.scrollTop = feed.value.scrollHeight
+  }
+  detached.value = false
+  hasUpdates.value = false
+}
+function scroll() {
+  const node = feed.value
+  if (!node) return
+  detached.value = node.scrollHeight - node.scrollTop - node.clientHeight > 65
+  if (!detached.value && !pending.value) hasUpdates.value = false
+  if (detached.value || pending.value) {
+    clearTimeout(releaseTimer)
+    releaseTimer = 0
+  } else if (!releaseTimer && cursors.size > 3) {
+    releaseTimer = window.setTimeout(releaseHistory, 30000)
+  }
+  checkEarlier()
+}
+function checkEarlier() {
+  const node = feed.value
+  if (
+    !node ||
+    sheet.value ||
+    document.hidden ||
+    !online.value ||
+    !older.value ||
+    loading.value ||
+    fetching.value
+  )
+    return
+  if (
+    node.scrollHeight <= node.clientHeight + 65 ||
+    (detached.value && node.scrollTop <= node.clientHeight * 0.65)
+  )
+    void sync(true)
+}
+const syncedAt = ref(0)
+const paging = ref(false)
+const fetching = ref(0)
+let refreshAfterPaging = false
+async function sync(more = false, firstRead?: Promise<Page>, checkPermission = false) {
+  if (paging.value) {
+    if (!more) refreshAfterPaging = true
+    return
+  }
+  if (
+    (more && (fetching.value || loading.value || !older.value)) ||
+    !id.value ||
+    newChat.value
+  )
+    return
+  const v = ++readVersion,
+    g = generation
+  fetching.value = v
+  if (more) paging.value = true
+  try {
+    const base = more ? undefined : snapshots.get(id.value)
+    const cursor = more ? older.value : ''
+    const p = await (firstRead ?? api.read(id.value, cursor, base, checkPermission))
+    if (g !== generation || v !== readVersion) return
+    reconcileInserts(p, more)
+    if (!more) {
+      // An unchanged (204) response also confirms the current thread is fresh.
+      syncedAt.value = Date.now()
+      remember(p)
+      if (p !== base || !sentMode.value) {
+        sentMode.value = ''
+        cacheMode(p.thread.sandbox || p.thread.lastSandbox)
+      }
+      if (p === base && current.value) {
+        ok()
+        return
+      }
+    }
+    const restore = more && feed.value && pinReadingPosition(feed.value)
+    const first = !current.value
+    if (more) {
+      cursors.set(cursor, items.value[0]?.id || '')
+      items.value = merge(p.items, items.value)
+      older.value = p.next && !cursors.has(p.next) ? p.next : ''
+    } else {
+      if (
+        !first &&
+        detached.value &&
+        p.items.length &&
+        p.items.at(-1)?.id !== items.value.at(-1)?.id
+      )
+        hasUpdates.value = true
+      if (first || !p.next || !items.value.length) {
+        pending.value = undefined
+        resetHistory(p)
+      } else if (p.items.some((m) => items.value.some((x) => x.id === m.id))) {
+        pending.value = undefined
+        const start = items.value.findIndex((x) => x.id === p.items[0]?.id)
+        items.value =
+          start < 0
+            ? merge(items.value, p.items)
+            : [...items.value.slice(0, start), ...p.items]
+      } else if (detached.value || sheet.value || pending.value) {
+        // The latest page no longer overlaps our reading position. Keep the
+        // two pages separate so we never imply that the gap is empty.
+        pending.value = p
+        hasUpdates.value = true
+      } else {
+        resetHistory(p)
+      }
+      current.value = p.thread
+      if (
+        !active.value ||
+        (live.value &&
+          !demo &&
+          p.thread.turn &&
+          !live.value.id.startsWith(p.thread.turn + '/'))
+      )
+        live.value = undefined
+    }
+    ok()
+    loading.value = false
+    await nextTick()
+    if (g !== generation) return
+    if (more) {
+      if (restore) restore()
+      scroll()
+    } else if (first || (!detached.value && !pending.value)) bottom()
+  } catch (e) {
+    if (g === generation && v === readVersion) problem(e)
+  } finally {
+    if (v === fetching.value) fetching.value = 0
+    if (g === generation && v === readVersion) {
+      paging.value = false
+      loading.value = false
+      if (refreshAfterPaging) {
+        refreshAfterPaging = false
+        void sync()
+      } else requestAnimationFrame(checkEarlier)
+    }
+  }
+}
+let listY = 0,
+  listing = 0
+function go(target: string) {
+  if (target === id.value) return closeSheet()
+  history.replaceState({}, '', '#/' + target)
+  open(target)
+  if (target === 'new') nextTick(() => input.value?.focus())
+}
+watch(sheet, (panel, previous) => {
+  if (!panel) nextTick(checkEarlier)
+  if (previous === 'threads') {
+    listY = list.value?.scrollTop || 0
+    clearTimeout(search)
+    listVersion++
+  }
+  if (panel === 'settings' && current.value?.latest && !confirmedMode.value && !fetching.value)
+    void sync(false, undefined, true)
+  if (panel === 'directory' || panel === 'threads') void refreshProjects()
+  if (panel === 'threads') {
+    if (!rows.value.length || !listY) void loadList()
+    nextTick(() => {
+      if (list.value) list.value.scrollTop = listY
+    })
+  }
+})
+function route() {
+  const t = location.hash.slice(2)
+  if (t === 'new' && config.value.writable) return t
+  if (demo && /^\d+$/.test(t)) return t
+  return /^[a-f0-9-]{36}$/i.test(t) ? t : ''
+}
+function open(target: string, firstRead?: Promise<Page>, sandbox = '') {
+  // Keep deltas during review, but never restore approval buttons on a return visit.
+  if (current.value?.approvals?.length) snapshots.delete(current.value.id)
+  const previousProject = current.value?.configuredProject === false
+    ? ''
+    : current.value?.project
+  closeLive()
+  const g = ++generation
+  sheet.value = history.state?.panel
+  selectedAgent.value = history.state?.agent
+  jumpTo = ''
+  paging.value = false
+  refreshAfterPaging = false
+  warning.value = ''
+  clearRows()
+  resetHistory()
+  syncedAt.value = 0
+  current.value = live.value = undefined
+  detached.value = false
+  hasUpdates.value = false
+  pending.value = undefined
+  id.value = target
+  lastMode.value = previousMode(target)
+  sentMode.value = sandbox
+  cacheMode(sandbox)
+  loading.value = true
+  if (!target) {
+    loading.value = false
+  } else if (newChat.value) {
+    if (!chosen.value || !hasInput.value)
+      chosen.value =
+        project.value || previousProject || config.value.projects[0]
+    loading.value = false
+  } else {
+    if (!demo) localStorage.setItem(key(), target)
+    const cached = snapshots.get(target)
+    if (cached && online.value) {
+      resetHistory(cached)
+      current.value = cached.thread
+      cacheMode(cached.thread.sandbox || cached.thread.lastSandbox)
+      nextTick(bottom)
+    }
+    closeLive = api.listen(target, (msg) => {
+      if (g !== generation) return
+      if (!msg) {
+        if (!document.hidden) void sync()
+        return
+      }
+      if (!live.value && !active.value && !document.hidden && !fetching.value)
+        void sync()
+      live.value = msg
+      if (!detached.value && !pending.value) nextTick(bottom)
+      else hasUpdates.value = true
+    })
+    void sync(false, firstRead, !cached?.thread.sandbox)
+  }
+  nextTick(resize)
+}
+async function submit(mode: SendMode = 'start') {
+  if (
+    !config.value.writable ||
+    busy.value ||
+    loading.value ||
+    !online.value ||
+    !hasInput.value ||
+    (mode === 'start' ? active.value : !canFollow.value) ||
+    (!newChat.value && !current.value)
+  )
+    return
+  if (newChat.value && !chosen.value) return showSheet('directory')
+  const origin = id.value,
+    g = generation
+  const text = draft.value
+  busy.value = true
+  warning.value = ''
+  const request = crypto.randomUUID()
+  const selected = files.value
+  if (mode === 'steer') {
+    inserting.value.push({
+      thread: origin,
+      turn: current.value!.turn!,
+      clientId: request,
+      text,
+      files: selected.map(({ file }) => file.name),
+    })
+    delete drafts.value[origin]
+    delete fileDrafts.value[origin]
+    nextTick(() => {
+      resize()
+      bottom()
+    })
+  }
+  try {
+    const r = await api.send({
+      files: selected,
+      mode,
+      turn: mode === 'start' ? undefined : current.value?.turn,
+      id: newChat.value ? undefined : origin,
+      project: newChat.value ? chosen.value : current.value!.project,
+      title:
+        newChat.value && !text.trim()
+          ? files.value[0].file.name.slice(0, 80)
+          : '',
+      text,
+      request,
+      choice: mode === 'start' ? choice.value : undefined,
+    })
+    if (mode === 'start') delete choices.value[origin]
+    if (mode === 'steer') {
+      for (const f of selected) if (f.preview) URL.revokeObjectURL(f.preview)
+    } else releaseFiles(origin)
+    if ((drafts.value[origin] || '') === text) {
+      delete drafts.value[origin]
+      if (origin === 'new' && g === generation) chosen.value = ''
+    }
+    if (g !== generation) return
+    if (newChat.value) {
+      history.replaceState({}, '', '#/' + r.id)
+      open(r.id, undefined, r.sandbox)
+    } else {
+      if (mode === 'start') {
+        sentMode.value = r.sandbox || ''
+        cacheMode(r.sandbox)
+        bottom()
+      }
+      await sync()
+    }
+  } catch (e) {
+    if (mode === 'steer') {
+      dismissInsert(origin, request)
+      drafts.value[origin] = text
+      fileDrafts.value[origin] = selected
+    }
+    if (g !== generation) return
+    if (denied(e)) return problem(e)
+    if (e instanceof ApiError && e.thread && newChat.value) {
+      if (choices.value.new) {
+        choices.value[e.thread] = choices.value.new
+        delete choices.value.new
+      }
+      drafts.value[e.thread] = text
+      if (fileDrafts.value.new) {
+        fileDrafts.value[e.thread] = fileDrafts.value.new
+        delete fileDrafts.value.new
+      }
+      delete drafts.value.new
+      chosen.value = ''
+      history.replaceState({}, '', '#/' + e.thread)
+      open(e.thread)
+    }
+    warning.value =
+      e instanceof ApiError
+        ? e.message
+        : '发送结果未确认，请核对会话记录，避免重复发送。'
+    void sync()
+  } finally {
+    busy.value = false
+    nextTick(resize)
+  }
+}
+async function stop() {
+  const g = generation,
+    turn = current.value?.turn
+  if (
+    !config.value.writable ||
+    !turn ||
+    loading.value ||
+    busy.value ||
+    pending.value ||
+    !confirm('停止当前轮次？已完成的修改会保留。')
+  )
+    return
+  busy.value = true
+  try {
+    await api.stop(id.value, turn)
+    if (g === generation) {
+      live.value = undefined
+      await sync()
+    }
+  } catch (e) {
+    if (g !== generation) return
+    if (denied(e)) return problem(e)
+    warning.value = '停止状态未确认，请刷新查看。'
+  } finally {
+    busy.value = false
+  }
+}
+// Measure the gap before Vue changes the feed's bottom padding. Even a small
+// upward scroll should survive a line wrap in the composer.
+const footerObserver = new ResizeObserver(([entry]) => {
+  const height = entry.borderBoxSize[0].blockSize
+  if (height === footerHeight.value) return
+  const node = feed.value
+  const pinned = node && node.scrollHeight - node.clientHeight - node.scrollTop <= 1
+  footerHeight.value = height
+  if (pinned) nextTick(followLatest)
+})
+function followLatest() {
+  if (!detached.value && !pending.value && feed.value)
+    feed.value.scrollTop = feed.value.scrollHeight
+}
+// With interactive-widget=resizes-content the keyboard shrinks the window.
+// Android Back can dismiss it without blurring the field.
+const keyboardOpen = ref(false)
+let fullHeight = window.innerHeight
+let viewportWidth = window.innerWidth
+function viewportChanged() {
+  const { innerWidth, innerHeight } = window
+  const editing = document.activeElement?.matches(
+    'textarea, input[type="search"]',
+  )
+  if (innerWidth !== viewportWidth || (!editing && !keyboardOpen.value)) {
+    viewportWidth = innerWidth
+    fullHeight = innerHeight
+  }
+  fullHeight = Math.max(fullHeight, innerHeight)
+  // Ignore the smaller changes caused by Chrome's address bar.
+  keyboardOpen.value =
+    navigator.maxTouchPoints > 0 && fullHeight - innerHeight > 120
+  resize()
+  followLatest()
+}
+function resize() {
+  const el = input.value
+  if (el) {
+    el.style.height = 'auto'
+    el.style.height = el.scrollHeight + 'px'
+  }
+}
+async function copyCode(e: MouseEvent) {
+  const btn = (e.target as Element).closest('button[data-copy]')
+  if (!btn) return
+  try {
+    await navigator.clipboard.writeText(
+      btn.parentElement?.querySelector('code')?.textContent || '',
+    )
+    btn.textContent = '已复制'
+    setTimeout(() => (btn.textContent = '复制'), 1400)
+  } catch {
+    warning.value = '复制受限，请长按选择文字'
+  }
+}
+let refresh = 0,
+  search = 0
+watch([query, project], () => {
+  listVersion++
+  rows.value = []
+  next.value = ''
+  listError.value = ''
+  listLoading.value = true
+  listY = 0
+  listPaged = false
+  clearTimeout(search)
+  if (sheet.value === 'threads')
+    search = window.setTimeout(() => loadList(), 240)
+})
+async function refreshProjects() {
+  if (document.hidden || !config.value.scope || Date.now() < configCheckAt) return
+  const previous = config.value
+  configCheckAt = Date.now() + 5 * 60_000
+  try {
+    const updated = await api.config()
+    if (previous !== config.value) return
+    if (updated.scope !== previous.scope) {
+      problem(new ApiError('登录身份已更改，请重新连接', undefined, 403))
+      return
+    }
+    config.value = updated
+    if (project.value && !updated.projects.includes(project.value))
+      project.value = ''
+    if (chosen.value && !updated.projects.includes(chosen.value))
+      chosen.value = hasInput.value ? '' : updated.projects[0]
+  } catch (e) {
+    if (previous !== config.value) return
+    configCheckAt = Date.now() + 30_000
+    if (denied(e)) problem(e)
+  }
+}
+function resume(event?: Event) {
+  if (document.hidden || busy.value) return
+  if (!config.value.scope) return void init()
+  void refreshProjects()
+  if (
+    sheet.value === 'threads' &&
+    (event || Date.now() - listCheckedAt >= 30_000) &&
+    !listing &&
+    !listPaged &&
+    (!list.value?.scrollTop || !online.value)
+  )
+    void loadList()
+  if (!id.value || newChat.value) {
+    if (!online.value) void init()
+  } else if (
+    (!fetching.value || event || paging.value) &&
+    (event ||
+      !online.value ||
+      active.value ||
+      live.value ||
+      current.value?.queue?.count ||
+      current.value?.tasks?.length ||
+      Date.now() - syncedAt.value >= 30_000)
+  )
+    void sync()
+}
+async function initialChat(stale = '') {
+  const g = generation
+  const page = await api.list('', '', '')
+  if (g !== generation) return
+  const target =
+    page.threads.find((t) => t.id !== stale)?.id ||
+    (config.value.writable ? 'new' : '')
+  ok()
+  history.replaceState({}, '', '#/' + target)
+  open(target)
+}
+// The thread endpoint authorizes each read independently. Do not display the
+// result until config confirms the current identity's last thread.
+function startupTarget() {
+  if (demo || id.value) return ''
+  if (location.hash) return route()
+  const keys = Object.keys(localStorage).filter((k) => k.startsWith('last.'))
+  return keys.length === 1 ? localStorage.getItem(keys[0]) : ''
+}
+let initializing = false
+async function init() {
+  if (initializing) return
+  initializing = true
+  try {
+    api = await client()
+    const target = startupTarget()
+    const configRequest = api.config()
+    const firstRead =
+      target && /^[a-f0-9-]{36}$/i.test(target) ? api.read(target) : undefined
+    // A rejected early read may be discarded if config fails or the target changes.
+    firstRead?.catch(() => {})
+    config.value = await configRequest
+    configCheckAt = Date.now() + 5 * 60_000
+    ok()
+    if (!id.value) {
+      const start =
+        route() || (!location.hash && !demo && localStorage.getItem(key()))
+      if (start) {
+        history.replaceState(history.state, '', '#/' + start)
+        open(start, start === target ? firstRead : undefined)
+      } else await initialChat()
+    }
+  } catch (e) {
+    problem(e)
+    loading.value = false
+  } finally {
+    initializing = false
+  }
+}
+function pop() {
+  if (!config.value.scope) return
+  const target = route()
+  if (id.value === target) {
+    sheet.value = history.state?.panel
+    selectedAgent.value = history.state?.agent
+    if (jumpTo) {
+      const message = jumpTo
+      jumpTo = ''
+      nextTick(() => locate(message))
+    }
+    return
+  }
+  open(target)
+}
+function lost() {
+  if (!demo) problem(new Error('offline'))
+}
+onMounted(async () => {
+  footerObserver.observe(footer.value!, { box: 'border-box' })
+  window.addEventListener('resize', viewportChanged)
+  await init()
+  refresh = window.setInterval(resume, 3000)
+  window.addEventListener('popstate', pop)
+  window.addEventListener('online', resume)
+  window.addEventListener('offline', lost)
+  document.addEventListener('visibilitychange', resume)
+})
+onBeforeUnmount(() => {
+  footerObserver.disconnect()
+  clearTimeout(releaseTimer)
+  Object.keys(fileDrafts.value).forEach(releaseFiles)
+  closeLive()
+  clearInterval(refresh)
+  window.removeEventListener('popstate', pop)
+  window.removeEventListener('resize', viewportChanged)
+  window.removeEventListener('online', resume)
+  window.removeEventListener('offline', lost)
+  document.removeEventListener('visibilitychange', resume)
+})
+</script>
+<template>
+  <main>
+    <aside v-if="demo" class="banner">
+      模拟数据 · 不调用 Codex，刷新后清空
+    </aside>
+    <aside v-if="error" class="error">
+      {{ error }} <button @click="resume">重试</button>
+    </aside>
+    <BottomSheet
+      v-if="sheet === 'threads'"
+      class="threads"
+      title="切换会话"
+      @close="closeSheet()"
+    >
+      <template #actions>
+        <button class="icon" title="刷新" aria-label="刷新" @click="loadList()">
+          <RefreshCw :size="18" />
+        </button>
+        <button
+          class="primary"
+          @click="go('new')"
+          :disabled="!config.writable || !online"
+        >
+          <Plus />{{
+            drafts.new || fileDrafts.new?.length ? '继续新建' : '新建'
+          }}
+        </button>
+      </template>
+      <div class="filters">
+        <label
+          ><Search /><input
+            v-model="query"
+            placeholder="搜索会话"
+            type="search"
+            aria-label="搜索会话"
+        /></label>
+        <label class="projects"
+          ><Folder /><span class="project-name">{{
+            project || '全部项目'
+          }}</span
+          ><ChevronDown /><select aria-label="项目筛选" v-model="project">
+            <option value="">全部项目</option>
+            <option v-for="p in config.projects" :key="p">{{ p }}</option>
+          </select></label
+        >
+      </div>
+      <section class="list" ref="list">
+        <p class="hint" v-if="!config.writable && online">当前为只读模式</p>
+        <p class="hint" v-if="listError">{{ listError }}</p>
+        <p class="hint" v-else-if="listLoading && !rows.length">
+          正在读取会话…
+        </p>
+        <p class="hint" v-else-if="!rows.length && !error">
+          {{ query ? '没有匹配的会话' : '这里还没有会话' }}
+        </p>
+        <button
+          v-for="t in rows"
+          class="row"
+          :aria-current="t.id === id"
+          :key="t.id"
+          @click="go(t.id)"
+        >
+          <div>
+            <strong>{{ t.title }}</strong>
+          </div>
+          <div>
+            <span class="project-name">{{ t.project }}</span>
+            <small v-if="drafts[t.id] || fileDrafts[t.id]?.length" class="draft"
+              >草稿</small
+            >
+            <small
+              v-if="
+                t.state === 'active' ||
+                t.state === 'attention' ||
+                t.state === 'failed'
+              "
+              >{{ states[t.state] }}</small
+            >
+          </div>
+          <time>{{ when(t.updated) }}</time>
+        </button>
+        <button v-if="next" class="more" @click="loadList(true)">
+          加载更多会话
+        </button>
+      </section>
+    </BottomSheet>
+    <BottomSheet
+      v-if="sheet === 'directory' && newChat"
+      title="选择工作目录"
+      @close="closeSheet()"
+    >
+      <section class="directory-options">
+        <button
+          v-for="p in config.projects"
+          :key="p"
+          :aria-current="p === chosen"
+          @click="chooseDirectory(p)"
+        >
+          <Folder /><span>{{ p }}</span
+          ><Check v-if="p === chosen" />
+        </button>
+      </section>
+    </BottomSheet>
+    <ModelSheet
+      v-if="sheet === 'model'"
+      :load="models.get"
+      :model="configured?.model"
+      :effort="configured?.effort"
+      :override="choice"
+      @close="closeSheet()"
+      @denied="problem"
+      @apply="applyChoice"
+    />
+    <SettingsSheet
+      v-if="sheet === 'settings'"
+      :load="usage.get"
+      :cached="usage.peek()"
+      :reset-quota="config.writable ? resetQuota : undefined"
+      :history="!!current"
+      :permission="permissionLabel"
+      v-model:font="font"
+      v-model:expand="expand"
+      @denied="problem"
+      @close="closeSheet()"
+      @records="records"
+    />
+    <section
+      :key="id"
+      ref="feed"
+      class="feed"
+      :style="{ fontSize: font + 'px', '--footer-height': footerHeight + 'px' }"
+      @scroll.passive="scroll"
+      @click="copyCode"
+    >
+      <div v-if="paging && !sheet" class="reading" role="status">
+        正在加载更早消息…
+      </div>
+      <p class="hint" v-if="loading && !current">正在读取消息…</p>
+      <p class="hint" v-else-if="!id && online">暂无会话，点击底部切换项目</p>
+      <div
+        v-for="m in blocks"
+        :key="m.id"
+        v-row
+        class="chat-row"
+        :class="{ 'tool-row': m.calls }"
+        :id="'message-' + m.id"
+        :style="
+          heights.has('message-' + m.id)
+            ? { height: heights.get('message-' + m.id) + 'px' }
+            : undefined
+        "
+      >
+        <template v-if="!heights.has('message-' + m.id)">
+          <div v-if="m.role === 'user'" class="user">
+            {{ m.text }}
+            <Attachments
+              v-if="m.attachments?.length"
+              :message="m"
+              :thread="id"
+            />
+          </div>
+          <ActivityGroup
+            v-else-if="m.calls"
+            :calls="m.calls"
+            :expand="expand"
+            :thread="id"
+            :load="api.command"
+            @agent="showAgent"
+            @denied="problem"
+          />
+          <article v-else>
+            <div
+              class="markdown"
+              v-memo="[m.text]"
+              v-html="renderMarkdown(m.text)"
+            ></div>
+            <Attachments
+              v-if="m.attachments?.length"
+              :message="m"
+              :thread="id"
+            />
+          </article>
+        </template>
+      </div>
+      <div v-for="m in waiting" :key="m.clientId" class="chat-row inserting">
+        <div class="user">
+          {{ m.text }}
+          <small v-if="m.files.length">
+            <Paperclip :size="13" />{{ m.files.join('、') }}
+          </small>
+        </div>
+        <small role="status" v-if="!current || current.turn === m.turn">
+          <Clock3 :size="13" />等待插入
+        </small>
+        <small role="status" v-else>
+          本轮已结束，插入未确认
+          <button @click="dismissInsert(m.thread, m.clientId)">收起</button>
+        </small>
+      </div>
+      <div v-if="active" class="working">
+        <SyncStatus
+          :attention="current?.state === 'attention'"
+          :started-at="current?.turnStartedAt"
+          :synced-at="syncedAt"
+          :replying="live?.role === 'assistant'"
+          :online="online"
+        />
+      </div>
+    </section>
+    <ApprovalSheet
+      v-if="sheet === 'approval' && current && config.writable"
+      :key="id"
+      :thread="current"
+      :respond="api.respond"
+      :disabled="loading || !online"
+      @denied="problem"
+      @refresh="sync()"
+      @close="closeSheet()"
+    />
+    <AgentPage
+      v-if="sheet === 'agent' && selectedAgent && current"
+      :key="id + '/' + selectedAgent.task"
+      :thread="id"
+      :task="selectedAgent.task"
+      :turn="selectedAgent.turn"
+      :load="api.agent"
+      :font="font"
+      @close="closeSheet()"
+      @denied="problem"
+      @click="copyCode"
+    />
+    <HistorySheet
+      v-if="sheet === 'history' && current"
+      :thread="current.id"
+      :messages="visible"
+      :loading="!!fetching || loading"
+      :more="!!older"
+      :error="error"
+      @close="closeSheet()"
+      @select="closeSheet"
+      @earlier="sync(true)"
+    />
+    <QueueSheet
+      v-if="sheet === 'queue' && current && config.writable"
+      :thread="current"
+      :disabled="busy || loading || !online || !!pending"
+      :change="changeQueue"
+      :refresh="sync"
+      @denied="problem"
+      @close="closeSheet()"
+    />
+    <footer ref="footer" :class="{ 'keyboard-open': keyboardOpen }">
+      <button
+        class="down icon"
+        :class="{ updated: hasUpdates }"
+        aria-label="回到最新"
+        v-if="(detached || pending) && !newChat"
+        @click="bottom"
+        :disabled="paging"
+      >
+        <ArrowDown /><span v-if="hasUpdates">{{
+          pending ? '有新消息 · 回到最新' : '有新消息'
+        }}</span>
+      </button>
+      <aside v-if="warning" class="error">
+        {{ warning
+        }}<button aria-label="关闭提示" @click="warning = ''"><X /></button>
+      </aside>
+      <button
+        v-if="config.writable && current?.state === 'attention' && current.turn"
+        class="queued review"
+        :disabled="joining || loading || !online"
+        @click="review"
+      >
+        <ShieldAlert />
+        {{ joining ? '正在读取请求…' : current.approvals?.[0]?.questions ? '等待回复' : '待审批' }}
+        <template v-if="(current.approvals?.length || 0) > 1">{{ current.approvals?.length }} 项</template>
+        <span>{{ current.approvals?.[0]?.title || '查看待处理请求' }}</span>
+        <ChevronUp />
+      </button>
+      <RunningTasks
+        :key="id"
+        :tasks="runningTasks"
+        :synced-at="syncedAt"
+        @agent="showAgent"
+      />
+      <button
+        v-if="firstQueued"
+        class="queued"
+        @click="showSheet('queue')"
+        aria-label="查看排队消息"
+      >
+        已排队 {{ current?.queue?.count }} 条
+        <span>{{ firstQueued.text || firstQueued.files.join('、') }}</span>
+        <ChevronDown />
+      </button>
+      <button
+        v-else-if="current?.queue === null && active"
+        class="queued"
+        @click="sync()"
+      >
+        队列暂时不可用 · 点此重试
+      </button>
+      <div v-if="config.writable && files.length" class="picked">
+        <div v-for="(f, i) in files" :key="i">
+          <img v-if="f.preview" :src="f.preview" alt="" />
+          <span :title="f.file.name">{{ f.file.name }}</span>
+          <button
+            :disabled="busy"
+            :aria-label="'移除 ' + f.file.name"
+            @click="removeFile(i)"
+          >
+            <X />
+          </button>
+        </div>
+      </div>
+      <button
+        v-if="newChat"
+        class="directory-trigger"
+        :disabled="busy"
+        aria-label="工作目录"
+        aria-describedby="directory-value"
+        aria-haspopup="dialog"
+        :aria-expanded="sheet === 'directory'"
+        @click="showSheet('directory')"
+      >
+        <Folder /><span id="directory-value">{{ chosen || '选择项目' }}</span
+        ><ChevronDown />
+      </button>
+      <div class="composer" v-if="config.writable && id">
+        <!-- 独立的点击区域，避免手机浏览器把边框上的轻触转给相邻按钮。 -->
+        <div
+          class="composer-pad"
+          aria-hidden="true"
+          @mousedown.prevent
+          @click="!busy && input?.focus()"
+        ></div>
+        <div class="input-line">
+          <input
+            type="file"
+            ref="picker"
+            hidden
+            multiple
+            @change="selectedFiles"
+          />
+          <button
+            class="attach"
+            aria-label="添加文件或图片"
+            :disabled="busy"
+            @click="picker?.click()"
+          >
+            <Paperclip />
+          </button>
+          <textarea
+            @paste="paste"
+            rows="1"
+            @input="resize"
+            ref="input"
+            :readonly="busy"
+            aria-label="消息"
+            :placeholder="
+              active ? '输入消息，排队或插入本轮…' : '给 Codex 发消息…'
+            "
+            v-model="draft"
+          ></textarea>
+        </div>
+        <div class="cli-tools">
+          <svg
+            viewBox="0 0 24 24"
+            class="cli-mark"
+            role="img"
+            aria-label="Codex CLI"
+          >
+            <title>Codex CLI</title>
+            <path
+              fill="currentColor"
+              d="M8 3a7 7 0 0 1 8-.4c2.8-.1 5 1.8 5.4 4.5a7.2 7.2 0 0 1 .5 8.8c-.3 3.3-3 5.6-6 5.5-2.6 1.7-6 1.7-8.4-.1-3.1 0-5.5-2.3-5.6-5.4a7 7 0 0 1 .2-8.3C2.5 4.9 5 3 8 3Z"
+            />
+            <path
+              stroke="white"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              fill="none"
+              d="m7 9 3 3-3 3m6 0h4"
+            />
+          </svg>
+          <button
+            class="permission"
+            :class="[permission, { cached: permission && !confirmedMode }]"
+            :aria-label="'本机权限 · ' + permissionLabel"
+            :title="permissionLabel"
+            @click="showSheet('settings')"
+          >
+            <ShieldAlert v-if="permission === 'dangerFullAccess'" />
+            <ShieldCheck v-else-if="permission === 'workspaceWrite'" />
+            <Shield v-else-if="permission === 'readOnly'" />
+            <ShieldQuestion v-else />
+            <Clock3 v-if="permission && !confirmedMode" :size="12" class="last-mode" />
+          </button>
+          <button
+            aria-label="模型与推理强度"
+            class="model-trigger"
+            :disabled="busy || !online || (!newChat && !current)"
+            @click="showSheet('model')"
+          >
+            <span>{{ modelName }}</span>
+            <b v-if="effortName">· {{ effortName }}</b>
+          </button>
+        </div>
+        <div v-if="active" class="running-actions">
+          <template v-if="hasInput">
+            <button
+              :disabled="!canFollow || current?.queue === null"
+              @click="submit('queue')"
+              title="本轮结束后发送"
+            >
+              排队
+            </button>
+            <button
+              :disabled="!canFollow"
+              @click="submit('steer')"
+              title="插入当前轮"
+            >
+              插入
+            </button>
+          </template>
+          <button
+            class="icon send"
+            :disabled="!canFollow"
+            aria-label="停止"
+            @click="stop"
+          >
+            <Square :size="15" fill="currentColor" />
+          </button>
+        </div>
+        <button
+          v-else
+          class="icon send"
+          :disabled="
+            loading || busy || !online || !hasInput || (!newChat && !current)
+          "
+          aria-label="发送"
+          @click="submit()"
+        >
+          <ArrowUp :size="22" />
+        </button>
+      </div>
+      <small v-if="busy">{{
+        files.length ? '正在发送附件…' : '正在处理…'
+      }}</small>
+      <small v-else-if="!config.writable && online">只读模式</small>
+      <nav class="chat-bar" aria-label="会话导航">
+        <button
+          aria-label="切换会话"
+          class="switcher"
+          :disabled="!config.scope"
+          @click="showSheet('threads')"
+        >
+          <span v-if="current" class="project-name">{{ current.project }}</span>
+          <span v-if="current">/</span>
+          <strong>{{
+            newChat
+              ? '新建会话'
+              : current?.title || (loading ? 'Agent Pocket' : '选择会话')
+          }}</strong>
+          <ChevronUp />
+        </button>
+        <small v-if="current">{{
+          loading ? '同步中' : states[current.state] || current.state
+        }}</small>
+        <button
+          class="icon"
+          aria-label="设置"
+          :disabled="!config.scope"
+          @click="showSheet('settings')"
+        >
+          <Settings />
+        </button>
+      </nav>
+    </footer>
+  </main>
+</template>

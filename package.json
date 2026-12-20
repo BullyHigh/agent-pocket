@@ -1,0 +1,26 @@
+{
+  "name": "agent-pocket",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vue-tsc --noEmit && vite build",
+    "test": "vitest run",
+    "e2e": "node tests/browser.mjs",
+    "build:demo": "vue-tsc --noEmit && vite build --mode demo"
+  },
+  "dependencies": {
+    "highlight.js": "^11",
+    "lucide-vue-next": "^0.577.0",
+    "markdown-it": "^14",
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@types/markdown-it": "^14",
+    "@vitejs/plugin-vue": "^6",
+    "playwright": "^1.58",
+    "typescript": "^5.9",
+    "vite": "^7",
+    "vitest": "^4",
+    "vue-tsc": "^3"
+  }
+}
