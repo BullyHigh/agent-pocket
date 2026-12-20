@@ -18,8 +18,8 @@ ID = str(uuid4())
 HEADERS = {"origin": ORIGIN}
 
 
-def client(write=True, **kwargs):
-    cfg = Settings(ORIGIN, {"web": ROOT}, write=write, **kwargs)
+def client(write=True, *, project_root=ROOT, **kwargs):
+    cfg = Settings(ORIGIN, {"web": project_root}, write=write, **kwargs)
     return TestClient(create_app(cfg), base_url=cfg.origin, client=("127.0.0.1", 11211))
 
 
@@ -220,7 +220,6 @@ def fake(tmp_path, monkeypatch):
                 }
             if method == "turn/start":
                 state["turn_params"] = params
-                assert params["input"][0]["text"] == "第一行\n第二行"
                 state["busy"] = True
                 result = {"turn": {"id": "turn"}}
                 # Events may arrive even before the reply to turn/start.
@@ -517,6 +516,7 @@ def test_stream_then_interrupt_only_the_original_turn(fake, new):
             return c.post("/api/send", json=data, headers=HEADERS)
 
         assert send().json() == {"id": ID, "turn": "turn", "sandbox": fake["sandbox"]}
+        assert fake["turn_params"]["input"][0]["text"] == data["text"]
         if new:
             assert fake["turn_params"]["effort"] == "high"
         else:
@@ -1738,7 +1738,8 @@ def test_builtin_agent_scopes_and_filters_messages(fake):
 
 def test_create_native_project_and_reopen(fake, tmp_path, monkeypatch):
     parent = tmp_path / "projects"
-    monkeypatch.setattr(projects, "PARENT", parent)
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    parent.mkdir()
     name = "口袋 App"
     path = parent / name
     with client(all_chats=True) as c:
@@ -1762,7 +1763,7 @@ def test_create_native_project_and_reopen(fake, tmp_path, monkeypatch):
 
 
 def test_create_project_boundaries(fake, tmp_path, monkeypatch):
-    monkeypatch.setattr(projects, "PARENT", tmp_path)
+    monkeypatch.setattr(projects, "HOME", tmp_path)
     with client(all_chats=True) as c:
         (tmp_path / "exists").mkdir()
         (tmp_path / "link").symlink_to(tmp_path / "exists")
@@ -1775,19 +1776,175 @@ def test_create_project_boundaries(fake, tmp_path, monkeypatch):
             "exists",
             "link",
         ]:
-            r = c.post("/api/projects", headers=HEADERS, json={"name": name})
+            r = c.post(
+                "/api/projects", headers=HEADERS, json={"path": "~", "name": name}
+            )
             assert r.status_code in (400, 409)
     for options in [{"write": False, "all_chats": True}, {"all_chats": False}]:
         with client(**options) as c:
             assert not c.get("/api/config").json()["canCreateProject"]
             assert (
                 c.post(
-                    "/api/projects", headers=HEADERS, json={"name": "new"}
+                    "/api/projects", headers=HEADERS, json={"path": "~", "name": "new"}
                 ).status_code
                 == 403
             )
     assert "project/create" not in fake["calls"]
     assert not (tmp_path / "new").exists()
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_open_existing_folder(fake, tmp_path, monkeypatch, registered):
+    import attachments
+
+    parent = tmp_path / "projects"
+    path = parent / "已有 项目" / "src"
+    path.mkdir(parents=True)
+    (parent / ".hidden").mkdir()
+    (parent / "link").symlink_to(tmp_path)
+    (parent / "file").touch()
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    monkeypatch.setattr(attachments, "STORE", tmp_path / "store")
+    fake["cwd"] = str(path)
+    fake["projects"] = [
+        {"id": "unrelated", "name": "other", "roots": [{"path": str(parent)}]}
+    ]
+    if registered:
+        fake["projects"].append(
+            {"id": "original", "name": "app", "roots": [{"path": str(path)}]}
+        )
+    with client(all_chats=True) as c:
+        root = c.post("/api/directories", json={}, headers=HEADERS).json()
+        assert root["directories"] == ["已有 项目"]
+        label = root["path"] + "/已有 项目/src"
+        data = c.post("/api/directories", json={"path": label}, headers=HEADERS).json()
+        assert data["directories"] == []
+        assert "project/create" not in fake["calls"]
+        for _ in range(2):
+            response = c.post("/api/projects", json={"path": label}, headers=HEADERS)
+            assert response.status_code == 200
+            assert response.json()["name"] == ("app" if registered else "src")
+        name = response.json()["name"]
+        assert fake["calls"].count("project/create") == (0 if registered else 1)
+        assert list(path.iterdir()) == []
+    with client(all_chats=True) as c:
+        assert name in c.get("/api/config").json()["projects"]
+        upload = c.post(
+            "/api/uploads",
+            params={"project": name, "name": "x.txt"},
+            content=b"hello",
+            headers=HEADERS,
+        )
+        message = dict(payload(attachments=[upload.json()["id"]]), project=name)
+        assert c.post("/api/send", json=message, headers=HEADERS).status_code == 200
+        assert fake["start_params"]["cwd"] == str(path)
+        assert (
+            str(attachments.upload_dir(path)) in fake["turn_params"]["input"][0]["text"]
+        )
+        expected = next(
+            p for p in fake["projects"] if p["roots"] == [{"path": str(path)}]
+        )
+        assert fake["start_params"]["projectId"] == expected["id"]
+        c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+
+
+def test_open_configured_folder_reuses_alias_after_restart(fake, tmp_path, monkeypatch):
+    folder = tmp_path / "code"
+    folder.mkdir()
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    fake["cwd"] = str(folder)
+    with client(all_chats=True, project_root=folder) as c:
+        assert c.get("/api/config").json()["unregistered"] == {"web": "~/code"}
+        result = c.post("/api/projects", json={"path": "~/code"}, headers=HEADERS)
+        assert result.json() == {"name": "web"}
+    with client(all_chats=True, project_root=folder) as c:
+        config = c.get("/api/config").json()
+        assert config["projects"] == ["web"]
+        assert not config["unregistered"]
+        assert c.post("/api/send", json=payload(), headers=HEADERS).is_success
+        assert fake["start_params"]["projectId"] == fake["projects"][0]["id"]
+        c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+
+
+def test_register_existing_directory_does_not_serve_files(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    path = tmp_path / "projects" / "docs"
+    path.mkdir(parents=True)
+    (path / "test.txt").write_text("test")
+    fake["cwd"] = str(path)
+    fake["items"] = [
+        {
+            "turnId": "turn",
+            "item": {
+                "type": "agentMessage",
+                "id": "answer",
+                "text": "[file](test.txt)",
+            },
+        }
+    ]
+    with client(all_chats=True) as c:
+        assert c.post(
+            "/api/projects", json={"path": "~/projects/docs"}, headers=HEADERS
+        ).is_success
+        url = f"/api/threads/{ID}"
+        assert not c.get(url).json()["items"][0].get("attachments")
+        assert c.get(url + "/media?item=turn/answer&index=0").status_code == 404
+
+
+def test_browser_scope_and_replaced_directory(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    label = "~/folder"
+    for options in [{"write": False, "all_chats": True}, {"all_chats": False}]:
+        with client(**options) as c:
+            assert (
+                c.post("/api/directories", json={}, headers=HEADERS).status_code == 403
+            )
+            assert (
+                c.post(
+                    "/api/projects", json={"path": label}, headers=HEADERS
+                ).status_code
+                == 403
+            )
+    with client(all_chats=True) as c:
+        assert c.post(
+            "/api/directories", json={"path": label}, headers=HEADERS
+        ).is_success
+        opened = c.post("/api/projects", json={"path": label}, headers=HEADERS).json()
+        folder.rename(tmp_path / ".hidden")
+        folder.symlink_to(tmp_path / ".hidden")
+        for name in [label, "~/.hidden", "~/../", "/tmp"]:
+            r = c.post("/api/directories", json={"path": name}, headers=HEADERS)
+            assert r.status_code in (400, 409)
+            r = c.post("/api/projects", json={"path": name}, headers=HEADERS)
+            assert r.status_code in (400, 409)
+        msg = dict(payload(), project=opened["name"])
+        assert c.post("/api/send", json=msg, headers=HEADERS).status_code == 409
+        assert "thread/start" not in fake["calls"]
+
+
+def test_folder_creation_in_place_and_same_basename(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    first = tmp_path / "a" / "src"
+    first.mkdir(parents=True)
+    (tmp_path / "b").mkdir()
+    with client(all_chats=True) as c:
+
+        def select(**args):
+            return c.post("/api/projects", json=args, headers=HEADERS)
+
+        assert select(path="~/a/src").json()["name"] == "src"
+        other = select(path="~/b", name="src").json()["name"]
+        assert other != "src"
+        assert (tmp_path / "b/src").is_dir()
+        assert select(path="~/b", name="src").status_code == 409
+        assert select(path="~/b/src").json()["name"] == other
+        assert fake["calls"].count("project/create") == 2
+    with client(all_chats=True) as c:
+        for path, name in [("~/a/src", "src"), ("~/b/src", other)]:
+            r = c.post("/api/directories", json={"path": path}, headers=HEADERS)
+            assert r.json()["project"] == name
 
 
 def test_parallel_cli_terminal_and_history_use_same_ids(fake):

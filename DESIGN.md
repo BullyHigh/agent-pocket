@@ -93,7 +93,7 @@ Codex app-server  ◀── CLI 及其他客户端
 | --- | --- |
 | 列表和搜索 | 用 `thread/list` 按 `recency_at` 分页，显示 `recencyAt`，缺失时显示创建时间。核对来源过滤条件，确保能找到 CLI 和助手创建的会话 |
 | 打开会话 | 用 `thread/read` 读取运行状态，`thread/turns/list` 和 `thread/items/list` 分页读取历史。旧会话不支持按条分页时验证按轮次加载完整内容的回退方式 |
-| 新建项目 | 仅限 `--all-chats --write`，通过实验性 `project/create` 注册新目录，启动和刷新时通过 `project/list` 恢复带本应用标记、名称匹配且位于 `~/projects/` 下的单目录项目 |
+| 打开目录 | 仅限 `--all-chats --write`。按需列出主目录下的可见子目录，逐级拒绝符号链接。右上角可在当前目录创建文件夹。确认选择时通过 `project/list` 按完整路径匹配，未注册时调用 `project/create`，同名不同目录自动区分。启动和刷新时恢复有效目录和 ID，已有目录的注册不扩大文件下载范围。 |
 | 新建 | 带项目 ID 的新会话启用实验性协议。`thread/start` 返回后核对目录、模型和权限，按需使用 `thread/name/set`，再用 `turn/start` 发送首条消息 |
 | 续聊 | 需要加载会话时用 `thread/resume`，保留原配置。确认会话空闲后用 `turn/start`，以服务端实际响应为准 |
 | 附件 | 已有会话按会话 ID 核对实际工作目录，新会话按所选项目上传。发送时提交附件 ID。后端解析出本机文件路径，图片另以 `localImage` 交给 Codex。会话历史中只返回附件名和是否为图片 |

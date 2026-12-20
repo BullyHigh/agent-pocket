@@ -1,8 +1,14 @@
 export interface Config {
   projects: string[]
-  canCreateProject?: boolean
+  canBrowse?: boolean
+  unregistered?: Record<string, string>
   writable: boolean
   scope: string
+}
+export interface Directory {
+  path: string
+  directories: string[]
+  project: string | null
 }
 export interface ModelOption {
   id: string
@@ -165,7 +171,8 @@ export interface Client {
   usage(): Promise<UsageReport>
   resetQuota(): Promise<{ outcome: ResetOutcome }>
   config(): Promise<Config>
-  createProject(name: string): Promise<{ name: string }>
+  openProject(path: string, name?: string): Promise<{ name: string }>
+  browse(path?: string): Promise<Directory>
   models(): Promise<ModelOption[]>
   list(
     search: string,
@@ -257,7 +264,8 @@ const real: Client = {
     return result
   },
   config: () => get('config'),
-  createProject: (name) => get('projects', { name }),
+  openProject: (path, name) => get('projects', { path, name }),
+  browse: (path) => get('directories', { path }),
   models: () => get('models'),
   list: (search, project, cursor) =>
     get('threads?' + new URLSearchParams({ search, project, cursor })),

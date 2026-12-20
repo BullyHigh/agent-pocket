@@ -1,6 +1,12 @@
 import { ApiError, defaultChoice } from './api'
 import type { Message, Thread, Client, Submit } from './api'
 const projects = ['weather-app', 'notebook', 'photo-tools']
+const demoFolders: Record<string, string[]> = {
+  '~': ['projects', '文档'],
+  '~/projects': [...projects, '示例'],
+  '~/projects/示例': ['笔记本'],
+}
+const projectPaths = new Map(projects.map(name => ['~/projects/' + name, name]))
 const rows = [
   [
     '优化城市搜索体验',
@@ -222,10 +228,24 @@ export const preview: Client = {
     )
   },
   async config() {
-    return { projects: [...projects], writable: true, scope: 'demo', canCreateProject: true }
+    return { projects: [...projects], writable: true, scope: 'demo', canBrowse: true }
   },
-  async createProject(name) {
-    if (projects.includes(name)) throw new ApiError('项目已存在，请换个名称。', undefined, 409)
+  async browse(path = '~/projects') {
+    return { path, directories: demoFolders[path] || [], project: projectPaths.get(path) ?? null }
+  },
+  async openProject(path, folder) {
+    if (folder) {
+      const names = demoFolders[path] ??= []
+      if (names.includes(folder)) throw new ApiError('同名目录或文件已存在，请换个名称。', undefined, 409)
+      names.push(folder)
+      path += '/' + folder
+    }
+    const existing = projectPaths.get(path)
+    if (existing) return { name: existing }
+    const base = path.slice(path.lastIndexOf('/') + 1)
+    let name = base
+    for (let i = 2; projects.includes(name); i++) name = base + ' (' + i + ')'
+    projectPaths.set(path, name)
     projects.push(name)
     return { name }
   },

@@ -167,8 +167,13 @@ class QuotaReset(BaseModel):
     confirmed: StrictBool
 
 
-class NewProject(BaseModel):
-    name: str = Field(max_length=80)
+class OpenProject(BaseModel):
+    path: str | None = None
+    name: str | None = Field(default=None, max_length=80)
+
+
+class DirectoryQuery(BaseModel):
+    path: str | None = None
 
 
 class ModelChoice(BaseModel):
@@ -266,7 +271,7 @@ class PageVersions:
 
 
 def create_app(cfg: Settings):
-    fixed_projects, fixed_ids = cfg.projects.copy(), cfg.project_ids.copy()
+    catalog = projects.Catalog(cfg)
     project_lock = asyncio.Lock()
     can_create = cfg.write and cfg.all_chats
     checked_at = None
@@ -284,8 +289,7 @@ def create_app(cfg: Settings):
                 bridge.connect(experimental=True) as rpc,
             ):
                 entries = await projects.registered(rpc)
-                cfg.projects, cfg.project_ids = fixed_projects.copy(), fixed_ids.copy()
-                projects.restore(cfg, entries)
+                catalog.restore(entries)
                 checked_at = time.monotonic()
         except RPC_ERRORS:
             LOG.warning("Codex project list unavailable")
@@ -359,12 +363,21 @@ def create_app(cfg: Settings):
             "writable": cfg.write,
             "scope": scope,
             "canCreateProject": can_create,
+            "canBrowse": can_create,
+            "unregistered": catalog.unregistered() if can_create else {},
         }
 
+    @app.post("/api/directories")
+    def directories(query: DirectoryQuery):
+        return projects.browse(cfg, query.path)
+
     @app.post("/api/projects")
-    async def create_project(p: NewProject):
+    async def open_project(p: OpenProject):
+        if p.path is None and p.name is None:
+            raise HTTPException(400, "请选择目录。")
         async with project_lock:
-            return {"name": await projects.create(cfg, p.name)}
+            path = p.path if p.path is not None else "~/projects"
+            return {"name": await catalog.open(path, p.name)}
 
     @app.get("/api/models")
     async def models():
@@ -441,7 +454,7 @@ def create_app(cfg: Settings):
             turn = await bridge.latest(rpc, tid)
             summary = bridge.describe(t, cfg.projects, turn)
             root = Path(t["cwd"])
-            data = await bridge.history(rpc, tid, cursor, root, cfg.projects)
+            data = await bridge.history(rpc, tid, cursor, root, catalog.downloads)
             if not cursor:
                 if cfg.write:
                     summary["queue"] = await bridge.queued(rpc, tid, root)
@@ -497,10 +510,8 @@ def create_app(cfg: Settings):
                     rpc, str(thread), cfg.projects, all_chats=cfg.all_chats
                 )
             root = Path(t["cwd"])
-        elif project in cfg.projects:
-            root = cfg.projects[project]
         else:
-            raise HTTPException(403, "项目不可写")
+            root = catalog.selected(project)
         body = bytearray()
         async for chunk in request.stream():
             if len(body) + len(chunk) > attachments.MAX_FILE:
@@ -516,7 +527,7 @@ def create_app(cfg: Settings):
                 rpc, tid, cfg.projects, all_chats=cfg.all_chats
             )
             root = Path(t["cwd"])
-            asset = await bridge.media(rpc, tid, item, index, root, cfg.projects)
+            asset = await bridge.media(rpc, tid, item, index, root, catalog.downloads)
         data, mime = await asyncio.to_thread(asset.read)
         disposition = "attachment" if download or not asset.image else "inline"
         return Response(
@@ -533,7 +544,7 @@ def create_app(cfg: Settings):
         tid = None
         try:
             # Codex gates thread/start's projectId behind the experimental API.
-            catalog = cfg.projects
+            paths = cfg.projects
             project_id = cfg.project_ids.get(p.project) if not p.id else None
             async with bridge.connect(
                 experimental=p.mode == "queue" or project_id is not None
@@ -548,10 +559,12 @@ def create_app(cfg: Settings):
                         return
                     if str(p.id) in active:
                         raise HTTPException(409, "仍有任务运行，请核对进度。")
+                    if not p.id and catalog.selected(p.project) != paths.get(p.project):
+                        raise HTTPException(409, "项目已变化，请重新选择目录。")
                     tid, turn, sandbox, cwd = await bridge.begin(
                         rpc,
                         p,
-                        catalog,
+                        paths,
                         created,
                         project_id,
                         all_chats=cfg.all_chats,
@@ -592,8 +605,10 @@ def create_app(cfg: Settings):
 
     @app.post("/api/send")
     async def send(p: Submit):
-        if not cfg.write or (not p.id and p.project not in cfg.projects):
+        if not cfg.write:
             raise HTTPException(403, "项目不可写")
+        if not p.id:
+            catalog.selected(p.project)
         if not p.text.strip() and not p.attachments:
             raise HTTPException(400, "消息不能为空")
         if p.mode != "start" and (not p.id or not p.turn or p.choice):

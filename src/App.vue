@@ -224,11 +224,18 @@ function chooseDirectory(name: string) {
   chosen.value = name
   closeSheet()
 }
-async function createProject(name: string) {
+async function openProject(path: string, name?: string) {
   const scope = config.value.scope
-  const result = await api.createProject(name)
-  if (config.value.scope === scope && !config.value.projects.includes(result.name)) {
-    config.value = { ...config.value, projects: [...config.value.projects, result.name] }
+  const result = await api.openProject(path, name)
+  if (config.value.scope === scope) {
+    const { projects } = config.value
+    const unregistered = { ...config.value.unregistered }
+    delete unregistered[result.name]
+    config.value = {
+      ...config.value,
+      projects: projects.includes(result.name) ? projects : [...projects, result.name],
+      unregistered,
+    }
   }
   return result
 }
@@ -1255,9 +1262,10 @@ onBeforeUnmount(() => {
       v-if="sheet === 'directory' && newChat"
       :projects="config.projects"
       :chosen="chosen"
-      :create="config.canCreateProject && online ? createProject : undefined"
+      :unregistered="config.unregistered"
+      :open-project="config.canBrowse && online ? openProject : undefined"
+      :browse="config.canBrowse && online ? api.browse : undefined"
       @select="chooseDirectory"
-      @created="chooseDirectory"
       @denied="problem"
       @close="closeSheet()"
     />
