@@ -604,13 +604,16 @@ def test_select_permissions(fake, new):
             assert params["sandboxPolicy"] == {"type": "readOnly"}
         assert params["approvalPolicy"] == "on-request"
         assert params["approvalsReviewer"] == "user"
+        # Stop first so a busy thread cannot mask a request ID conflict.
+        # A retry with a changed reviewer must not reuse the prior result.
+        c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
         assert (
             c.post(
                 "/api/send", json=dict(data, approval="auto"), headers=HEADERS
             ).status_code
             == 409
         )
-        c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+        assert fake["calls"].count("turn/start") == 1
     with client() as c:
         thread = c.get("/api/threads/" + ID).json()["thread"]
         assert thread["approval"] == "manual"
