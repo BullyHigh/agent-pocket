@@ -228,7 +228,7 @@ export const preview: Client = {
     )
   },
   async config() {
-    return { projects: [...projects], writable: true, scope: 'demo', canBrowse: true }
+    return { projects: [...projects], writable: true, scope: 'demo', canBrowse: true, canSetPermissions: true }
   },
   async browse(path = '~/projects') {
     return { path, directories: demoFolders[path] || [], project: projectPaths.get(path) ?? null }
@@ -308,7 +308,8 @@ export const preview: Client = {
       turnStartedAt: now(),
       state: 'active',
       updated: now(),
-      sandbox: 'workspaceWrite',
+      sandbox: p.sandbox ?? t.sandbox ?? 'workspaceWrite',
+      approval: p.approval ?? t.approval ?? 'onRequest',
     })
     messages[id].push({ id: turn, role: 'user', text: p.text, attachments })
     const msg: Message = { role: 'assistant', text: '', id: turn + 'reply' }
@@ -337,7 +338,7 @@ export const preview: Client = {
         listeners.get(id)?.(null)
       }
     }, 65)
-    return { id, turn }
+    return { id, turn, sandbox: t.sandbox }
   },
   async changeQueue(p) {
     const t = threads.find((t) => t.id === p.id)

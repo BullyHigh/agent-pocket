@@ -3,6 +3,8 @@ export interface Config {
   canBrowse?: boolean
   unregistered?: Record<string, string>
   writable: boolean
+  canSetPermissions?: boolean
+  hasCliIcon?: boolean
   scope: string
 }
 export interface Directory {
@@ -19,6 +21,22 @@ export interface ModelOption {
 export interface ModelChoice {
   model: string
   effort: string
+}
+export const sandboxLabels = {
+  readOnly: '只读',
+  workspaceWrite: '工作区写入',
+  dangerFullAccess: '全机访问',
+}
+export const approvalLabels = {
+  manual: '手动审批',
+  auto: '自动审核',
+  never: '不请求审批',
+  onRequest: '按需审批',
+  custom: '自定义',
+}
+export interface PermissionChoice {
+  sandbox?: keyof typeof sandboxLabels
+  approval?: 'manual' | 'auto' | 'never'
 }
 export const defaultChoice = { model: 'gpt-6.3-astra', effort: 'high' }
 export interface RunningTask {
@@ -70,6 +88,7 @@ export interface Thread {
   tasks?: RunningTask[]
   inserts?: Insertion[]
   sandbox?: string
+  approval?: keyof typeof approvalLabels
   lastSandbox?: string
   queue?: { count: number; items: QueueItem[] } | null
 }
@@ -156,7 +175,7 @@ type Patch = Omit<Page, 'items'> & {
   base: string
   patch: (number | Message)[]
 }
-export interface Submit {
+export interface Submit extends PermissionChoice {
   files?: Picked[]
   mode: SendMode
   turn?: string

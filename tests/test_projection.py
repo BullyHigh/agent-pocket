@@ -213,6 +213,84 @@ def test_bash_task_masks_secrets_and_does_not_count_examples(command):
     assert "private" not in str(task)
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls -a ~/.codex; codex exec --help | grep profile; find .",
+        "codex exec -h; python3 - <<'PY'\nprint('other')\nPY",
+        "codex exec -p deepseek resume --help",
+        "codex exec --version",
+        "codex exec help review",
+    ],
+)
+def test_cli_help_is_a_command_everywhere(command):
+    item = {"id": "c", "type": "commandExecution", "command": command}
+    assert not terminal_task(item)["agent"]
+    assert "agentId" not in project_item(dict(item, status="completed"))
+    assert cli_detail(item) is None
+
+
+def test_cli_skips_help_but_keeps_real_invocations_and_literal_prompts():
+    cmd = "codex exec --help; codex exec -m sample -- --help"
+    task = terminal_task({"id": "a", "command": cmd})
+    assert task["agent"] and task["name"] == "sample"
+    assert cli_detail({"command": cmd})["input"] == "--help"
+    assert (
+        cli_detail({"command": "codex exec 'explain --help'"})["input"]
+        == "explain --help"
+    )
+
+
+def test_python_subprocess_agent_in_history_terminal_and_detail(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "deepseek.config.toml").write_text('model = "DeepSeek-Flash"')
+    command = """python3 - <<'PY'
+import tempfile, subprocess
+with tempfile.TemporaryDirectory() as h:
+    result = subprocess.run(['codex','exec','-p','deepseek','-s','read-only',
+        '检查窗口 TOKEN=private'], cwd=h, capture_output=True)
+    print(result.returncode)
+PY"""
+    item = {"id": "c", "type": "commandExecution", "command": command}
+    task = terminal_task(item)
+    assert task["agent"] and task["name"] == "DeepSeek-Flash"
+    assert task["preview"] == "检查窗口 [敏感内容已隐藏]"
+    assert project_item(dict(item, status="inProgress"))["task"] == task
+    item.update(status="completed", aggregatedOutput="0\nunrelated diagnostics")
+    row = project_item(item)
+    assert row["agentId"] == "c" and "检查窗口" not in str(row)
+    detail = cli_detail(item)
+    assert detail["input"] == task["preview"] and not detail["output"]
+    item["aggregatedOutput"] += (
+        '\n{"type":"item.completed","item":{"type":"agent_message","text":"完成"}}'
+    )
+    assert cli_detail(item)["output"] == "完成"
+
+
+def test_inline_python_literal_command():
+    cmd = """python -c 'import subprocess; subprocess.run(("/bin/codex", "exec", "-m", "demo", "review files"))'"""
+    detail = cli_detail({"command": cmd})
+    assert detail["name"] == "demo" and detail["input"] == "review files"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "print(['codex', 'exec', 'example'])",
+        "subprocess.run(['codex', 'exec', '--help'])",
+        "subprocess.run(['codex', 'exec', 'unused'], shell=True)",
+        "subprocess.run(['codex', 'exec', *params, 'example'])",
+        "if False:\n    subprocess.run(['codex', 'exec', 'unused'])",
+        "subprocess.run(['codex', 'exec', 'bad syntax'",
+        "subprocess.run(['codex', 'exec', 'first'])\nsubprocess.run(['codex','exec','second'])",
+    ],
+)
+def test_python_examples_and_ambiguous_calls_remain_commands(body):
+    item = {"id": "c", "command": f"python3 - <<'PY'\nimport subprocess\n{body}\nPY"}
+    assert not terminal_task(item)["agent"]
+    assert cli_detail(item) is None
+
+
 def test_cli_preview_uses_profile_and_skips_options_and_redirects(
     tmp_path, monkeypatch
 ):

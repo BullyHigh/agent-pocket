@@ -6,6 +6,7 @@ can retrieve selected fields from one command, with best-effort redaction.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -198,8 +199,13 @@ def _preview(text):
     return _clean_detail(line + ("…" if len(lines) > 1 else "")) or ""
 
 
-def _cli_details(args, *, loop_variable=None):
+def _cli_details(args, *, loop_variable=None, python=False):
     # Only accept a positional prompt after options we can parse unambiguously.
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in {"-h", "--help", "-V", "--version"}:
+            return None
     values = {}
     ignore_config = False
     prompt = ""
@@ -210,6 +216,8 @@ def _cli_details(args, *, loop_variable=None):
             break
         if word.startswith(("<", ">")) or word in {"-", "resume", "fork", "review"}:
             break
+        if word == "help":
+            return None
         if not word.startswith("-"):
             prompt = word
             break
@@ -252,14 +260,16 @@ def _cli_details(args, *, loop_variable=None):
         "DeepSeek" if profile.startswith("deepseek") else "Codex CLI"
     )
     info = [] if name == "Codex CLI" else ["Codex CLI"]
+    if python:
+        info.append("经 Python 调用")
     if mode:
         info.append(mode)
     # _invocations inserts a separator after each newline, including quoted ones.
-    prompt = prompt.replace("\n;", "\n")
-    if prompt != loop_variable and re.fullmatch(r"\$(?:\w+|\{\w+\})", prompt):
-        # There is no shell environment in a saved command. Don't show a
-        # variable name as if it were the prompt received by the agent.
-        prompt = ""
+    if not python:
+        prompt = prompt.replace("\n;", "\n")
+        if prompt != loop_variable and re.fullmatch(r"\$(?:\w+|\{\w+\})", prompt):
+            # There is no shell environment in a saved command.
+            prompt = ""
     agent = {"name": name, "info": " · ".join(info), "preview": _preview(prompt)}
     key = "model_reasoning_effort"
     if effort := _effort(values.get(key, defaults.get(key))):
@@ -267,6 +277,91 @@ def _cli_details(args, *, loop_variable=None):
         if key not in values:
             agent["effortFromConfig"] = True
     return agent, prompt
+
+
+_PYTHON = re.compile(r"^\s*(?:[\w./-]+/)?python(?:3(?:\.\d+)?)?[ \t]+")
+
+
+def _python_argv(script):
+    """Read a single literal subprocess call. Never run or import the script."""
+    if len(script) > 16384 or "subprocess" not in script:
+        return
+    start = _PYTHON.match(script)
+    if not start:
+        return
+    args = script[start.end() :].strip()
+    header, _, body = args.partition("\n")
+    doc = re.fullmatch(r"""(?:-[ \t]+)?<<\s*(['"])(\w+)\1[ \t]*""", header)
+    if doc:
+        source, _, end = body.rpartition("\n")
+        if end != doc[2] or end in source.splitlines():
+            return
+    elif re.fullmatch(r"""-c[ \t]+(?:'[^']*'|"[^"$`\\]*")""", args):
+        source = shlex.split(args)[1]
+    else:
+        return
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return
+
+    def statements(block):
+        for node in block:
+            if isinstance(node, ast.With):
+                yield from statements(node.body)
+            elif isinstance(node, (ast.Expr, ast.Assign, ast.AnnAssign)):
+                yield node.value
+
+    # Avoid examples in strings, function definitions, branches and loops.
+    found = None
+    for call in statements(tree.body):
+        match call:
+            case ast.Call(
+                func=ast.Attribute(value=ast.Name(id="subprocess"), attr=method),
+                args=[ast.List(elts=argv) | ast.Tuple(elts=argv), *_],
+            ) if method in {"run", "Popen", "check_output", "check_call", "call"}:
+                pass
+            case _:
+                continue
+        if any(
+            kw.arg == "shell"
+            and not (isinstance(kw.value, ast.Constant) and kw.value.value is False)
+            for kw in call.keywords
+        ):
+            continue
+        if not all(
+            isinstance(a, ast.Constant) and isinstance(a.value, str) for a in argv
+        ):
+            continue
+        words = [a.value for a in argv]
+        if (
+            len(words) < 2
+            or words[0].rsplit("/", 1)[-1] != "codex"
+            or words[1] != "exec"
+        ):
+            continue
+        if found is not None:
+            return
+        found = words[2:]
+    return found
+
+
+def _cli_call(script):
+    """Use the same recognition for the task list, history and detail view."""
+    if "codex" not in script:
+        return
+    args = _python_argv(script)
+    if args is not None:
+        if details := _cli_details(args, python=True):
+            return *details, True
+        return
+    for words in _invocations(script):
+        if (
+            words[0].rsplit("/", 1)[-1] == "codex"
+            and words[1:2] == ["exec"]
+            and (details := _cli_details(words[2:]))
+        ):
+            return *details, False
 
 
 _PREVIEW_PROGRAMS = frozenset(
@@ -375,11 +470,9 @@ def _operation(binary, args):
 def _batch(script):
     loop = parse_loop(script)
     if loop:
-        agent, prompt = _cli_details(
-            [*loop.args, loop.variable], loop_variable=loop.variable
-        )
-        if prompt == loop.variable:
-            return loop, agent
+        details = _cli_details([*loop.args, loop.variable], loop_variable=loop.variable)
+        if details and details[1] == loop.variable:
+            return loop, details[0]
     return None
 
 
@@ -411,15 +504,16 @@ def _single_task(row: dict) -> dict:
     if type(row.get("startedAtMs")) is int:
         task["startedAtMs"] = row["startedAtMs"]
     summary = _preview(row.get("summary"))
+    script = _script(row.get("command") or "")
+    if call := _cli_call(script):
+        agent, _, _ = call
+        if summary:
+            agent["preview"] = summary
+        return dict(task, agent=True, **agent)
     commands = []
     previews = []
-    for words in _invocations(_script(row.get("command") or "")):
+    for words in _invocations(script):
         binary = words[0].rsplit("/", 1)[-1]
-        if binary == "codex" and words[1:2] == ["exec"]:
-            agent, _ = _cli_details(words[2:])
-            if summary:
-                agent["preview"] = summary
-            return dict(task, agent=True, **agent)
         if len(commands) >= 4 or binary in {"set", "cd", "export"}:
             continue
         if re.fullmatch(r"[A-Za-z0-9_.+][A-Za-z0-9_.+-]{0,39}", binary):
@@ -484,7 +578,7 @@ def agent_text(text):
     return re.sub(r"\n{4,}", "\n\n\n", text).strip()
 
 
-def _cli_output(raw):
+def _cli_output(raw, *, structured_only=False):
     """Pick the assistant response, not the tool transcript or usage footer."""
     text = _ANSI.sub("", raw or "").strip()
     messages = []
@@ -511,7 +605,7 @@ def _cli_output(raw):
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message":
                 messages.append(agent_text(item.get("text")))
-    if events:
+    if events or structured_only:
         return "\n\n".join(dict.fromkeys(messages))
     text = agent_text(text)
     if re.search(r"(?m)^codex *$", text):
@@ -552,14 +646,12 @@ def cli_detail(item, index=None):
         }
     if index is not None:
         return None
-    for words in _invocations(command):
-        if words[0].rsplit("/", 1)[-1] != "codex" or words[1:2] != ["exec"]:
-            continue
-        agent, prompt = _cli_details(words[2:])
-        if not prompt or prompt == "-":
+    if call := _cli_call(command):
+        agent, prompt, python = call
+        if not python and (not prompt or prompt == "-"):
             # Only literal here-documents are recoverable without evaluating a shell.
             literal = re.search(
-                r"""(?m)\bcodex\s+exec\b[^\n]*?<<\s*(['"])(\w+)\1[ \t]*\n([\s\S]*?)^\2[ \t]*$""",
+                r"""(?m)\bcodex\s+exec\b[^\n;|&<>]*?<<\s*(['"])(\w+)\1[ \t]*\n([\s\S]*?)^\2[ \t]*$""",
                 command,
             )
             prompt = literal[3] if literal else ""
@@ -576,7 +668,8 @@ def cli_detail(item, index=None):
         return {
             **agent,
             "input": agent_text(prompt),
-            "output": _cli_output(output),
+            # Python can capture stdout and print unrelated diagnostics.
+            "output": _cli_output(output, structured_only=python),
             "status": status,
         }
     return None

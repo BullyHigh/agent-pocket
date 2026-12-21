@@ -2,9 +2,12 @@
 import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import {
   Plus,
+  Check,
+  Copy,
   Search,
   ArrowUp,
   Square,
+  SquareTerminal,
   ChevronDown,
   ChevronUp,
   Folder,
@@ -23,7 +26,7 @@ import BottomSheet from './BottomSheet.vue'
 import PocketLogo from './PocketLogo.vue'
 import ProjectSheet from './ProjectSheet.vue'
 import ModelSheet from './ModelSheet.vue'
-import HistorySheet from './HistorySheet.vue'
+import HistoryResults from './HistoryResults.vue'
 import QueueSheet from './QueueSheet.vue'
 import RunningTasks from './RunningTasks.vue'
 import ApprovalSheet from './ApprovalSheet.vue'
@@ -32,8 +35,13 @@ import SyncStatus from './SyncStatus.vue'
 import ActivityGroup from './ActivityGroup.vue'
 import Attachments from './Attachments.vue'
 import SettingsSheet from './SettingsSheet.vue'
+import PermissionSheet from './PermissionSheet.vue'
+import { presetName } from './permissions'
 import {
   defaultChoice,
+  sandboxLabels,
+  approvalLabels,
+  type PermissionChoice,
   type ModelChoice,
   client,
   demo,
@@ -69,6 +77,7 @@ async function resetQuota() {
 let listCheckedAt = 0
 let configCheckAt = 0
 const config = ref<Config>({ projects: [], writable: false, scope: '' })
+const iconFailed = ref(false)
 const id = ref(''),
   current = ref<Thread>(),
   rows = ref<Thread[]>([]),
@@ -93,17 +102,13 @@ const { heights, row: vRow, clear: clearRows } = useScrollback(feed)
 const drafts = ref<Record<string, string>>({}),
   detached = ref(false)
 type Panel =
-  'history' | 'threads' | 'model' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval'
+  'threads' | 'model' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval' | 'permissions'
 const sheet = ref<Panel>()
 const savedFont = Number(localStorage.getItem('chat.font'))
 const font = ref([13, 14, 16, 18].includes(savedFont) ? savedFont : 14)
 const expand = ref(localStorage.getItem('chat.expand') === 'true')
 watch(font, (v) => localStorage.setItem('chat.font', String(v)))
 watch(expand, (v) => localStorage.setItem('chat.expand', String(v)))
-function records() {
-  history.replaceState({ panel: 'history' }, '', location.href)
-  sheet.value = 'history'
-}
 const hasUpdates = ref(false)
 const firstQueued = computed(() => current.value?.queue?.items?.[0])
 const pending = ref<Page>()
@@ -166,9 +171,13 @@ function remember(page: Page) {
   if (snapshots.size > 8) snapshots.delete(snapshots.keys().next().value!)
 }
 const choices = ref<Record<string, ModelChoice>>({})
+const newModel = ref<ModelChoice>()
+const newPermissions = ref<PermissionChoice>({})
+const newOverrides = ref<PermissionChoice>({})
+let fullAccessProject = ''
 const choice = computed(() => choices.value[id.value])
 const configured = computed(() =>
-  newChat.value ? defaultChoice : current.value,
+  newChat.value ? newModel.value ?? defaultChoice : current.value,
 )
 const modelName = computed(() =>
   (choice.value?.model || configured.value?.model || '沿用会话模型')
@@ -373,10 +382,40 @@ const runningTasks = computed(() => {
   }
   return [...tasks.values()]
 })
-const sandboxLabels: Record<string, string> = {
-  readOnly: '只读',
-  workspaceWrite: '工作区写入',
-  dangerFullAccess: '全机访问',
+const threadAccess = ref<PermissionChoice>({})
+const access = computed({
+  get: () => newChat.value ? newOverrides.value : threadAccess.value,
+  set(value: PermissionChoice) {
+    if (!newChat.value) threadAccess.value = value
+    else {
+      if (newOverrides.value.sandbox !== value.sandbox)
+        fullAccessProject = value.sandbox === 'dangerFullAccess' ? chosen.value : ''
+      newOverrides.value = value
+    }
+  },
+})
+const canSetPermissions = computed(() => config.value.writable && config.value.canSetPermissions)
+const nextAccess = computed(() => presetName(access.value.sandbox, access.value.approval) || [
+  access.value.sandbox && sandboxLabels[access.value.sandbox],
+  access.value.approval && approvalLabels[access.value.approval],
+].filter(Boolean).join(' · '))
+// Snapshot the source before open() clears it. Display-only sandbox hints
+// (including lastSandbox from an earlier turn) must never grant permissions.
+function inheritSettings(source?: Thread) {
+  delete choices.value.new
+  newOverrides.value = {}
+  fullAccessProject = ''
+  newModel.value = choice.value ?? (source?.model || source?.effort
+    ? { model: source.model || defaultChoice.model, effort: source.effort || defaultChoice.effort }
+    : undefined)
+  const sandbox = threadAccess.value.sandbox ?? source?.sandbox
+  const approval = threadAccess.value.approval ?? source?.approval
+  newPermissions.value = canSetPermissions.value ? {
+    sandbox: sandbox && Object.hasOwn(sandboxLabels, sandbox)
+      ? sandbox as PermissionChoice['sandbox'] : undefined,
+    approval: approval === 'auto' || approval === 'manual' || approval === 'never'
+      ? approval : undefined,
+  } : {}
 }
 // Only the last opened thread's display mode is kept across app restarts.
 // Never send the hint back to Codex or apply it to another thread.
@@ -400,16 +439,32 @@ function previousMode(target: string) {
   return thread === target && Object.hasOwn(sandboxLabels, mode) ? mode : ''
 }
 const confirmedMode = computed(() => {
-  if (newChat.value) return 'workspaceWrite'
+  if (newChat.value) return newPermissions.value.sandbox ?? 'workspaceWrite'
   if (sentMode.value) return sentMode.value
   return loading.value ? '' : current.value?.sandbox || ''
 })
-const permission = computed(() => confirmedMode.value || lastMode.value)
-const permissionLabel = computed(() => {
-  if (confirmedMode.value) return sandboxLabels[confirmedMode.value]
-  if (lastMode.value) return '上次 · ' + sandboxLabels[lastMode.value]
+const permission = computed(() => access.value.sandbox || confirmedMode.value || lastMode.value)
+const scopeLabel = computed(() => {
+  const labels: Record<string, string> = sandboxLabels
+  if (confirmedMode.value) return labels[confirmedMode.value]
+  if (lastMode.value) return '上次 · ' + labels[lastMode.value]
   return loading.value ? '正在核对权限' : '发送时核实权限'
 })
+// A send response only confirms the sandbox. Wait for the new turn before
+// combining it with a reviewer, which may have changed since the last turn.
+const confirmedApproval = computed(() => newChat.value ? newPermissions.value.approval ?? 'onRequest'
+  : !sentMode.value && !loading.value ? current.value?.approval : undefined)
+const currentPreset = computed(() => presetName(confirmedMode.value, confirmedApproval.value))
+const approvalLabel = computed(() => confirmedApproval.value
+  ? approvalLabels[confirmedApproval.value] : '沿用会话')
+const currentAccess = computed(() => {
+  if (currentPreset.value) return currentPreset.value
+  if (confirmedMode.value && confirmedApproval.value)
+    return scopeLabel.value + ' · ' + approvalLabel.value
+  return scopeLabel.value
+})
+const permissionLabel = computed(() => nextAccess.value
+  ? '下次 · ' + nextAccess.value : currentAccess.value)
 const canFollow = computed(
   () =>
     !loading.value &&
@@ -429,6 +484,28 @@ const states: Record<string, string> = {
 function turnOf(id: string) {
   return id.slice(0, id.indexOf('/') + 1)
 }
+// Use stored messages, never streaming deltas. For older transcripts without
+// phases, only the last item of a finished turn can be the answer.
+const finalReplies = computed(() => {
+  const replies = new Set<string>()
+  const messages = items.value
+  let answer: Message | undefined
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    const turn = turnOf(m.id)
+    const next = messages[i + 1]
+    const end = !next || (turn ? turn !== turnOf(next.id) : next.role === 'user')
+    if (m.role === 'assistant' && m.text.trim() &&
+        (m.phase === 'final_answer' || (!m.phase && end && !answer)))
+      answer = m
+    if (!end) continue
+    const running = active.value && (turn && current.value?.turn
+      ? turn === current.value.turn + '/' : !next)
+    if (answer && !running) replies.add(answer.id)
+    answer = undefined
+  }
+  return replies
+})
 const blocks = computed(() => {
   const rows: (Message & { calls?: Message[] })[] = []
   for (const m of visible.value) {
@@ -492,11 +569,17 @@ function problem(e: unknown) {
     localStorage.removeItem(key())
     localStorage.removeItem(modeKey())
     lastMode.value = sentMode.value = ''
+    access.value = {}
     if (denied(e)) {
+      choices.value = {}
+      newModel.value = undefined
+      newPermissions.value = newOverrides.value = {}
+      fullAccessProject = ''
       models.clear()
       usage.clear()
       // Leave the URL intact so a successful retry also reopens the socket.
       generation++
+      indexing = undefined
       clearTimeout(search)
       history.replaceState({}, '', location.href)
       sheet.value = undefined
@@ -523,6 +606,9 @@ function merge(a: Message[], b: Message[]) {
   return [...new Map([...a, ...b].map((m) => [m.id, m])).values()]
 }
 let listPaged = false
+const searchCurrent = computed(() =>
+  current.value && (!project.value || project.value === current.value.project),
+)
 const listLoading = ref(false)
 const listError = ref('')
 async function loadList(more = false) {
@@ -614,10 +700,15 @@ function bottom() {
   detached.value = false
   hasUpdates.value = false
 }
+function bottomGap(node: HTMLElement) {
+  return node.scrollHeight - node.clientHeight - node.scrollTop
+}
 function scroll() {
   const node = feed.value
   if (!node) return
-  detached.value = node.scrollHeight - node.scrollTop - node.clientHeight > 65
+  // While composing, even a short scroll up is a deliberate reading position.
+  const tolerance = document.activeElement === input.value ? 1 : 65
+  detached.value = bottomGap(node) > tolerance
   if (!detached.value && !pending.value) hasUpdates.value = false
   if (detached.value || pending.value) {
     clearTimeout(releaseTimer)
@@ -649,6 +740,7 @@ const syncedAt = ref(0)
 const paging = ref(false)
 const fetching = ref(0)
 let refreshAfterPaging = false
+let indexing: { id: string; delays: number[] } | undefined
 async function sync(more = false, firstRead?: Promise<Page>, checkPermission = false) {
   if (paging.value) {
     if (!more) refreshAfterPaging = true
@@ -669,6 +761,10 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
     const cursor = more ? older.value : ''
     const p = await (firstRead ?? api.read(id.value, cursor, base, checkPermission))
     if (g !== generation || v !== readVersion) return
+    if (indexing?.id === id.value) {
+      indexing = undefined
+      listen(id.value)
+    }
     reconcileInserts(p, more)
     if (!more) {
       // An unchanged (204) response also confirms the current thread is fresh.
@@ -734,7 +830,18 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
       scroll()
     } else if (first || (!detached.value && !pending.value)) bottom()
   } catch (e) {
-    if (g === generation && v === readVersion) problem(e)
+    if (g !== generation || v !== readVersion) return
+    // turn/start can finish before Codex lists the new thread for this account.
+    // Retry only the read, without treating the new URL as a stale bookmark.
+    if (indexing?.id === id.value && e instanceof ApiError && e.code === 404) {
+      const delay = indexing.delays.shift()
+      if (delay !== undefined) {
+        await new Promise((resolve) => setTimeout(resolve, delay))
+        if (g === generation && v === readVersion) void sync()
+      } else {
+        problem(new ApiError('新会话暂时无法读取，请稍后重试。'))
+      }
+    } else problem(e)
   } finally {
     if (v === fetching.value) fetching.value = 0
     if (g === generation && v === readVersion) {
@@ -756,13 +863,19 @@ function go(target: string) {
   if (target === 'new') nextTick(() => input.value?.focus())
 }
 watch(sheet, (panel, previous) => {
+  if (panel === 'permissions' && !canSetPermissions.value) {
+    // A tab can outlive a backend upgrade. Retry now instead of waiting for
+    // the normal five-minute refresh or opening unrelated settings.
+    configCheckAt = 0
+    void refreshProjects()
+  }
   if (!panel) nextTick(checkEarlier)
   if (previous === 'threads') {
     listY = list.value?.scrollTop || 0
     clearTimeout(search)
     listVersion++
   }
-  if (panel === 'settings' && current.value?.latest && !confirmedMode.value && !fetching.value)
+  if ((panel === 'settings' || panel === 'permissions') && current.value?.latest && !confirmedMode.value && !fetching.value)
     void sync(false, undefined, true)
   if (panel === 'directory' || panel === 'threads') void refreshProjects()
   if (panel === 'threads') {
@@ -778,14 +891,36 @@ function route() {
   if (demo && /^\d+$/.test(t)) return t
   return /^[a-f0-9-]{36}$/i.test(t) ? t : ''
 }
-function open(target: string, firstRead?: Promise<Page>, sandbox = '') {
+function listen(target: string) {
+  const g = generation
+  closeLive = api.listen(target, (msg) => {
+    if (g !== generation) return
+    if (!msg) {
+      if (!document.hidden) void sync()
+      return
+    }
+    if (!live.value && !active.value && !document.hidden && !fetching.value)
+      void sync()
+    live.value = msg
+    if (!detached.value && !pending.value) nextTick(bottom)
+    else hasUpdates.value = true
+  })
+}
+function open(target: string, options: {
+  firstRead?: Promise<Page>
+  sandbox?: string
+  previous?: Thread
+} = {}) {
+  const { firstRead, sandbox = '', previous } = options
+  if (target === 'new' && !drafts.value.new && !fileDrafts.value.new?.length)
+    inheritSettings(previous ?? (loading.value ? undefined : current.value))
   // Keep deltas during review, but never restore approval buttons on a return visit.
   if (current.value?.approvals?.length) snapshots.delete(current.value.id)
   const previousProject = current.value?.configuredProject === false
     ? ''
     : current.value?.project
   closeLive()
-  const g = ++generation
+  generation++
   sheet.value = history.state?.panel
   selectedAgent.value = history.state?.agent
   jumpTo = ''
@@ -800,6 +935,7 @@ function open(target: string, firstRead?: Promise<Page>, sandbox = '') {
   hasUpdates.value = false
   pending.value = undefined
   id.value = target
+  threadAccess.value = {}
   lastMode.value = previousMode(target)
   sentMode.value = sandbox
   cacheMode(sandbox)
@@ -820,21 +956,15 @@ function open(target: string, firstRead?: Promise<Page>, sandbox = '') {
       cacheMode(cached.thread.sandbox || cached.thread.lastSandbox)
       nextTick(bottom)
     }
-    closeLive = api.listen(target, (msg) => {
-      if (g !== generation) return
-      if (!msg) {
-        if (!document.hidden) void sync()
-        return
-      }
-      if (!live.value && !active.value && !document.hidden && !fetching.value)
-        void sync()
-      live.value = msg
-      if (!detached.value && !pending.value) nextTick(bottom)
-      else hasUpdates.value = true
-    })
+    if (indexing?.id !== target) listen(target)
     void sync(false, firstRead, !cached?.thread.sandbox)
   }
   nextTick(resize)
+}
+function openCreated(target: string, sandbox?: string) {
+  indexing = { id: target, delays: [100, 300, 900] }
+  history.replaceState({}, '', '#/' + target)
+  open(target, { sandbox })
 }
 async function submit(mode: SendMode = 'start') {
   if (
@@ -848,6 +978,19 @@ async function submit(mode: SendMode = 'start') {
   )
     return
   if (newChat.value && !chosen.value) return showSheet('directory')
+  const permissions = newChat.value ? {
+    sandbox: access.value.sandbox ?? newPermissions.value.sandbox,
+    approval: access.value.approval ?? newPermissions.value.approval,
+  } : access.value
+  if (mode === 'start' && (permissions.sandbox || permissions.approval) && !canSetPermissions.value) {
+    warning.value = '权限设置暂不可用，消息未发送。请点盾牌重新核对。'
+    return
+  }
+  if (newChat.value && permissions.sandbox === 'dangerFullAccess' &&
+      fullAccessProject !== chosen.value && !confirm(
+        '新对话将沿用全机访问权限，Codex 可修改「' + chosen.value + '」之外的文件并联网。确认发送？',
+      )) return
+  const model = choice.value ?? (newChat.value ? newModel.value : undefined)
   const origin = id.value,
     g = generation
   const text = draft.value
@@ -883,7 +1026,8 @@ async function submit(mode: SendMode = 'start') {
           : '',
       text,
       request,
-      choice: mode === 'start' ? choice.value : undefined,
+      choice: mode === 'start' ? model : undefined,
+      ...(mode === 'start' && canSetPermissions.value ? permissions : {}),
     })
     if (mode === 'start') delete choices.value[origin]
     if (mode === 'steer') {
@@ -894,9 +1038,9 @@ async function submit(mode: SendMode = 'start') {
       if (origin === 'new' && g === generation) chosen.value = ''
     }
     if (g !== generation) return
+    if (mode === 'start') access.value = {}
     if (newChat.value) {
-      history.replaceState({}, '', '#/' + r.id)
-      open(r.id, undefined, r.sandbox)
+      openCreated(r.id, r.sandbox)
     } else {
       if (mode === 'start') {
         sentMode.value = r.sandbox || ''
@@ -914,10 +1058,8 @@ async function submit(mode: SendMode = 'start') {
     if (g !== generation) return
     if (denied(e)) return problem(e)
     if (e instanceof ApiError && e.thread && newChat.value) {
-      if (choices.value.new) {
-        choices.value[e.thread] = choices.value.new
-        delete choices.value.new
-      }
+      if (model) choices.value[e.thread] = model
+      delete choices.value.new
       drafts.value[e.thread] = text
       if (fileDrafts.value.new) {
         fileDrafts.value[e.thread] = fileDrafts.value.new
@@ -925,8 +1067,7 @@ async function submit(mode: SendMode = 'start') {
       }
       delete drafts.value.new
       chosen.value = ''
-      history.replaceState({}, '', '#/' + e.thread)
-      open(e.thread)
+      openCreated(e.thread)
     }
     warning.value =
       e instanceof ApiError
@@ -971,21 +1112,28 @@ const footerObserver = new ResizeObserver(([entry]) => {
   const height = entry.borderBoxSize[0].blockSize
   if (height === footerHeight.value) return
   const node = feed.value
-  const pinned = node && node.scrollHeight - node.clientHeight - node.scrollTop <= 1
+  const pinned = node && bottomGap(node) <= 1
   footerHeight.value = height
   if (pinned) nextTick(followLatest)
 })
 function followLatest() {
-  if (!detached.value && !pending.value && feed.value)
-    feed.value.scrollTop = feed.value.scrollHeight
+  const node = feed.value
+  if (node && !detached.value && !pending.value && bottomGap(node) > 1)
+    node.scrollTop = node.scrollHeight
 }
 // With interactive-widget=resizes-content the keyboard shrinks the window.
 // Android Back can dismiss it without blurring the field.
 const keyboardOpen = ref(false)
 let fullHeight = window.innerHeight
 let viewportWidth = window.innerWidth
+let viewportHeight = window.innerHeight
 function viewportChanged() {
   const { innerWidth, innerHeight } = window
+  // The feed has already resized when Chrome sends this event. Account for
+  // that change before deciding whether the reader was following the end.
+  const node = feed.value
+  const pinned = node && bottomGap(node) <= viewportHeight - innerHeight + 1
+  viewportHeight = innerHeight
   const editing = document.activeElement?.matches(
     'textarea, input[type="search"], input[type="text"]',
   )
@@ -998,13 +1146,32 @@ function viewportChanged() {
   keyboardOpen.value =
     navigator.maxTouchPoints > 0 && fullHeight - innerHeight > 120
   resize()
-  followLatest()
+  if (pinned || !editing) followLatest()
 }
+const nativeSizing = CSS.supports('field-sizing', 'content')
 function resize() {
   const el = input.value
-  if (el) {
-    el.style.height = 'auto'
-    el.style.height = el.scrollHeight + 'px'
+  if (!el || nativeSizing) return
+  // Older engines need a measurement. Never collapse the focused textarea
+  // around its caret, even briefly during composition or deletion.
+  const measure = el.cloneNode(false) as HTMLTextAreaElement
+  measure.style.cssText = `position:absolute;visibility:hidden;height:0;width:${el.clientWidth}px`
+  measure.value = el.value
+  el.after(measure)
+  const height = measure.scrollHeight
+  measure.remove()
+  el.style.height = height + 'px'
+}
+const copiedReply = ref('')
+let copyTimer = 0
+async function copyReply(message: Message) {
+  try {
+    await navigator.clipboard.writeText(message.text)
+    clearTimeout(copyTimer)
+    copiedReply.value = message.id
+    copyTimer = window.setTimeout(() => (copiedReply.value = ''), 1400)
+  } catch {
+    warning.value = '复制受限，请长按选择文字'
   }
 }
 async function copyCode(e: MouseEvent) {
@@ -1029,6 +1196,7 @@ watch([query, project], () => {
   listError.value = ''
   listLoading.value = true
   listY = 0
+  if (list.value) list.value.scrollTop = 0
   listPaged = false
   clearTimeout(search)
   if (sheet.value === 'threads')
@@ -1120,8 +1288,22 @@ async function init() {
       const start =
         route() || (!location.hash && !demo && localStorage.getItem(key()))
       if (start) {
+        // A reload on #/new has no source thread in memory. Recheck the
+        // previous thread under the current identity instead of trusting hints.
+        let previous: Thread | undefined
+        if (start === 'new' && !demo) {
+          const last = localStorage.getItem(key())
+          if (last && /^[a-f0-9-]{36}$/i.test(last)) {
+            try {
+              previous = (await api.read(last)).thread
+            } catch (e) {
+              if (denied(e)) throw e
+            }
+            if (route() !== start || id.value) return
+          }
+        }
         history.replaceState(history.state, '', '#/' + start)
-        open(start, start === target ? firstRead : undefined)
+        open(start, { firstRead: start === target ? firstRead : undefined, previous })
       } else await initialChat()
     }
   } catch (e) {
@@ -1160,7 +1342,9 @@ onMounted(async () => {
   document.addEventListener('visibilitychange', resume)
 })
 onBeforeUnmount(() => {
+  generation++
   footerObserver.disconnect()
+  clearTimeout(copyTimer)
   clearTimeout(releaseTimer)
   Object.keys(fileDrafts.value).forEach(releaseFiles)
   closeLive()
@@ -1204,9 +1388,9 @@ onBeforeUnmount(() => {
         <label
           ><Search /><input
             v-model="query"
-            placeholder="搜索会话"
+            :placeholder="searchCurrent ? '搜索会话或消息' : '搜索会话'"
             type="search"
-            aria-label="搜索会话"
+            :aria-label="searchCurrent ? '搜索会话或消息' : '搜索会话'"
         /></label>
         <label class="projects"
           ><Folder /><span class="project-name">{{
@@ -1220,12 +1404,25 @@ onBeforeUnmount(() => {
       </div>
       <section class="list" ref="list">
         <p class="hint" v-if="!config.writable && online">当前为只读模式</p>
+        <HistoryResults
+          v-if="current && searchCurrent"
+          :key="current.id"
+          :thread="current.id"
+          :query="query.trim()"
+          :messages="visible"
+          :loading="!!fetching || loading"
+          :more="!!older"
+          :error="error"
+          @select="closeSheet"
+          @earlier="sync(true)"
+        />
+        <h3 v-if="searchCurrent && query.trim()" class="list-heading">会话标题</h3>
         <p class="hint" v-if="listError">{{ listError }}</p>
         <p class="hint" v-else-if="listLoading && !rows.length">
           正在读取会话…
         </p>
         <p class="hint" v-else-if="!rows.length && !error">
-          {{ query ? '没有匹配的会话' : '这里还没有会话' }}
+          {{ query.trim() ? '没有匹配的会话' : '这里还没有会话' }}
         </p>
         <button
           v-for="t in rows"
@@ -1279,18 +1476,31 @@ onBeforeUnmount(() => {
       @denied="problem"
       @apply="applyChoice"
     />
+    <PermissionSheet
+      v-if="sheet === 'permissions' && config.writable"
+      :permission="scopeLabel"
+      :approval="approvalLabel"
+      :current-preset="currentPreset"
+      :new-chat="newChat"
+      :summary="newChat ? '默认 · ' + currentAccess : confirmedMode ? '当前 · ' + currentAccess : currentAccess"
+      :choice="access"
+      :available="!!canSetPermissions"
+      :disabled="busy || loading || !online || (!newChat && !current)"
+      @change="access = $event"
+      @close="closeSheet()"
+    />
     <SettingsSheet
       v-if="sheet === 'settings'"
       :load="usage.get"
       :cached="usage.peek()"
       :reset-quota="config.writable ? resetQuota : undefined"
-      :history="!!current"
       :permission="permissionLabel"
+      :can-set-permissions="config.writable"
+      @permissions="showSheet('permissions')"
       v-model:font="font"
       v-model:expand="expand"
       @denied="problem"
       @close="closeSheet()"
-      @records="records"
     />
     <section
       :key="id"
@@ -1338,11 +1548,23 @@ onBeforeUnmount(() => {
             @denied="problem"
           />
           <article v-else>
-            <div
-              class="markdown"
-              v-memo="[m.text]"
-              v-html="renderMarkdown(m.text)"
-            ></div>
+            <div class="reply-body">
+              <div
+                class="markdown"
+                v-memo="[m.text]"
+                v-html="renderMarkdown(m.text)"
+              ></div>
+              <button
+                v-if="finalReplies.has(m.id)"
+                class="reply-copy"
+                :aria-label="copiedReply === m.id ? '已复制回复' : '复制回复'"
+                title="复制完整回复"
+                @click="copyReply(m)"
+              >
+                <Check v-if="copiedReply === m.id" />
+                <Copy v-else />
+              </button>
+            </div>
             <Attachments
               v-if="m.attachments?.length"
               :message="m"
@@ -1397,17 +1619,6 @@ onBeforeUnmount(() => {
       @close="closeSheet()"
       @denied="problem"
       @click="copyCode"
-    />
-    <HistorySheet
-      v-if="sheet === 'history' && current"
-      :thread="current.id"
-      :messages="visible"
-      :loading="!!fetching || loading"
-      :more="!!older"
-      :error="error"
-      @close="closeSheet()"
-      @select="closeSheet"
-      @earlier="sync(true)"
     />
     <QueueSheet
       v-if="sheet === 'queue' && current && config.writable"
@@ -1524,6 +1735,7 @@ onBeforeUnmount(() => {
           <textarea
             @paste="paste"
             rows="1"
+            @focus="scroll"
             @input="resize"
             ref="input"
             :readonly="busy"
@@ -1535,38 +1747,28 @@ onBeforeUnmount(() => {
           ></textarea>
         </div>
         <div class="cli-tools">
-          <svg
-            viewBox="0 0 24 24"
+          <img
+            v-if="config.hasCliIcon && !iconFailed"
             class="cli-mark"
-            role="img"
-            aria-label="Codex CLI"
-          >
-            <title>Codex CLI</title>
-            <path
-              fill="currentColor"
-              d="M8 3a7 7 0 0 1 8-.4c2.8-.1 5 1.8 5.4 4.5a7.2 7.2 0 0 1 .5 8.8c-.3 3.3-3 5.6-6 5.5-2.6 1.7-6 1.7-8.4-.1-3.1 0-5.5-2.3-5.6-5.4a7 7 0 0 1 .2-8.3C2.5 4.9 5 3 8 3Z"
-            />
-            <path
-              stroke="white"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              fill="none"
-              d="m7 9 3 3-3 3m6 0h4"
-            />
-          </svg>
+            :src="'/api/cli-icon'"
+            alt="Codex CLI"
+            title="Codex CLI"
+            @error="iconFailed = true"
+          />
+          <SquareTerminal v-else class="cli-mark" role="img" aria-label="Codex CLI" />
           <button
             class="permission"
-            :class="[permission, { cached: permission && !confirmedMode }]"
+            :class="[permission, { cached: !nextAccess && permission && !confirmedMode, staged: !!nextAccess }]"
             :aria-label="'本机权限 · ' + permissionLabel"
             :title="permissionLabel"
-            @click="showSheet('settings')"
+            aria-haspopup="dialog"
+            @click="showSheet('permissions')"
           >
             <ShieldAlert v-if="permission === 'dangerFullAccess'" />
             <ShieldCheck v-else-if="permission === 'workspaceWrite'" />
             <Shield v-else-if="permission === 'readOnly'" />
             <ShieldQuestion v-else />
-            <Clock3 v-if="permission && !confirmedMode" :size="12" class="last-mode" />
+            <Clock3 v-if="!nextAccess && permission && !confirmedMode" :size="12" class="last-mode" />
           </button>
           <button
             aria-label="模型与推理强度"

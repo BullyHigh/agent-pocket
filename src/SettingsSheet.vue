@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, onMounted } from 'vue'
-import { ChevronRight, RefreshCw, Search, Shield } from 'lucide-vue-next'
+import { ChevronRight, RefreshCw, Shield } from 'lucide-vue-next'
 import BottomSheet from './BottomSheet.vue'
 import { ApiError, type ResetOutcome, type UsageReport, type Client } from './api'
 
@@ -8,14 +8,14 @@ const props = defineProps<{
   load: (force?: boolean) => Promise<UsageReport>
   cached?: UsageReport
   resetQuota?: Client['resetQuota']
-  history: boolean
   permission: string
+  canSetPermissions?: boolean
   font: number
   expand: boolean
 }>()
 const emit = defineEmits<{
   close: []
-  records: []
+  permissions: []
   denied: [error: ApiError]
   'update:font': [value: number]
   'update:expand': [value: boolean]
@@ -152,7 +152,10 @@ onMounted(() => refresh())
         </button>
       </div>
       <p v-if="notice" role="status">{{ notice }}</p>
-      <div class="line setting">
+      <button v-if="canSetPermissions" class="line setting" @click="emit('permissions')">
+        <span><Shield /> 权限模式</span><span>{{ permission }}<ChevronRight /></span>
+      </button>
+      <div v-else class="line setting">
         <span><Shield /> 本机权限</span><span>{{ permission }}</span>
       </div>
       <div class="line setting">
@@ -174,14 +177,6 @@ onMounted(() => refresh())
           :checked="!expand"
           @change="emit('update:expand', !expand)"
       /></label>
-      <button
-        v-if="history"
-        class="line setting"
-        aria-label="会话记录"
-        @click="emit('records')"
-      >
-        <span><Search /> 搜索本次会话记录</span><ChevronRight />
-      </button>
     </section>
   </BottomSheet>
 </template>

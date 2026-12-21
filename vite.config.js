@@ -34,5 +34,8 @@ function appShell() {
 export default defineConfig(({ mode }) => ({
   plugins: [vue(), mode === 'production' && appShell()],
   base: mode === 'demo' ? '/demo/' : '/',
-  build: { outDir: mode === 'demo' ? 'dist-demo' : 'dist' },
+  build: {
+    outDir: mode === 'demo' ? 'dist-demo' : 'dist',
+    license: { fileName: 'THIRD_PARTY_NOTICES.txt' },
+  },
 }))
