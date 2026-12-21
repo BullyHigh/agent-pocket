@@ -1,4 +1,4 @@
-"""Display-only sandbox facts. Never resume a thread or use these to grant access."""
+"""Display-only permission facts. Never resume a thread or grant access here."""
 
 import hashlib
 import json
@@ -14,18 +14,31 @@ MODES = {
     "read-only": "readOnly",
     "danger-full-access": "dangerFullAccess",
 }
+APPROVALS = {"manual", "auto", "never", "onRequest", "custom"}
+
+
+def approval_mode(policy, reviewer):
+    if policy == "never":
+        return "never"
+    if policy == "on-request":
+        if reviewer == "user":
+            return "manual"
+        if reviewer in ("auto_review", "guardian_subagent"):
+            return "auto"
+        return "onRequest"
+    return "custom" if policy else None
 
 
 def _recent_context(path, tid, turn, cwd):
     if not path:
-        return None, None
+        return None, None, None
     file = Path(path).resolve(strict=True)
     if (
         not file.is_relative_to(SESSIONS.resolve(strict=True))
         or not file.match(f"rollout-*-{tid}.jsonl")
         or not file.is_file()
     ):
-        return None, None
+        return None, None, None
     previous = None
     # Scan backwards through at most 16 MiB. Ignore incomplete and oversized rows
     # (in particular embedded images) without assembling them in memory.
@@ -63,13 +76,20 @@ def _recent_context(path, tid, turn, cwd):
                 )
                 if ctx["turn_id"] == turn:
                     if ctx.get("cwd") == cwd:
-                        return mode, previous
+                        return (
+                            mode,
+                            previous,
+                            approval_mode(
+                                ctx.get("approval_policy"),
+                                ctx.get("approvals_reviewer"),
+                            ),
+                        )
                     # A project move can leave the last turn under the old cwd.
                     # It only describes the previous environment.
-                    return None, mode if ctx.get("cwd") else None
+                    return None, mode if ctx.get("cwd") else None, None
                 if not previous and ctx.get("cwd") == cwd:
                     previous = mode
-    return None, previous
+    return None, previous, None
 
 
 def _key(tid, turn, cwd):
@@ -78,12 +98,13 @@ def _key(tid, turn, cwd):
 
 def _read(key):
     try:
-        mode = (STORE / key).read_text()
+        # Pre-existing entries contain just the sandbox.
+        mode, _, approval = (STORE / key).read_text().partition(" ")
         if mode in MODES.values():
-            return mode
+            return mode, approval if approval in APPROVALS else None
     except (OSError, UnicodeError):
         pass
-    return None
+    return None, None
 
 
 def _write(key, mode):
@@ -103,13 +124,17 @@ class Permissions:
     def __init__(self):
         self.latest = {}
 
-    def remember(self, tid, turn, cwd, mode):
+    def remember(self, tid, turn, cwd, mode, approval=None):
         if mode not in MODES.values():
             return
         key = _key(tid, turn, cwd)
-        self.latest[tid] = (key, {"sandbox": mode}, 0)
-        _write(key, mode)
+        result = {"sandbox": mode}
+        if approval in APPROVALS:
+            result["approval"] = approval
+        self.latest[tid] = (key, result, 0)
+        _write(key, mode + (" " + approval if approval in APPROVALS else ""))
         _write(_key(tid, "", cwd), mode)
+        return result
 
     def lookup(self, thread, turn, refresh=False):
         tid, cwd = thread["id"], thread["cwd"]
@@ -119,28 +144,31 @@ class Permissions:
             "sandbox" in result or (not refresh and time.monotonic() < retry)
         ):
             return result
-        mode = _read(key) if turn else None
+        mode, approval = _read(key) if turn else (None, None)
         previous = None
-        if turn and not mode:
+        if turn and not approval:
             try:
-                mode, previous = _recent_context(thread.get("path"), tid, turn, cwd)
+                observed, previous, approval = _recent_context(
+                    thread.get("path"), tid, turn, cwd
+                )
+                if observed:
+                    return self.remember(tid, turn, cwd, observed, approval)
             except (OSError, ValueError, RuntimeError, TypeError):
                 pass
-            if mode:
-                self.remember(tid, turn, cwd, mode)
-                return {"sandbox": mode}
         if mode:
             # Older installations saved only the per-turn key.
             last_key = _key(tid, "", cwd)
-            if not _read(last_key):
+            if not _read(last_key)[0]:
                 _write(last_key, mode)
             result = {"sandbox": mode}
+            if approval:
+                result["approval"] = approval
             self.latest[tid] = (key, result, 0)
             return result
 
         # A missing context is common just after another client starts a turn.
         # The fallback must never become a confirmation for this turn.
-        last = previous or _read(_key(tid, "", cwd))
+        last = previous or _read(_key(tid, "", cwd))[0]
         result = {"lastSandbox": last} if last else {}
         self.latest[tid] = (key, result, time.monotonic() + 30)
         return result

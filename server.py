@@ -19,7 +19,7 @@ from uuid import UUID
 import jwt
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
 from websockets.exceptions import WebSocketException
@@ -32,6 +32,7 @@ from permissions import Permissions
 
 LOG = logging.getLogger("codexweb")
 ROOT = Path(__file__).resolve().parent
+CLI_ICON = Path.home() / ".config/agent-pocket/codex.png"
 RPC_ERRORS = (
     bridge.RpcError,
     WebSocketException,
@@ -189,6 +190,8 @@ class Submit(BaseModel):
     title: str = Field(default="", max_length=80)
     request: UUID
     choice: ModelChoice | None = None
+    sandbox: Literal["readOnly", "workspaceWrite", "dangerFullAccess"] | None = None
+    approval: Literal["manual", "auto", "never"] | None = None
     mode: Literal["start", "queue", "steer"] = "start"
     turn: str | None = Field(default=None, min_length=1, max_length=128)
 
@@ -361,11 +364,19 @@ def create_app(cfg: Settings):
         return {
             "projects": list(cfg.projects),
             "writable": cfg.write,
+            "canSetPermissions": cfg.write,
+            "hasCliIcon": CLI_ICON.is_file(),
             "scope": scope,
             "canCreateProject": can_create,
             "canBrowse": can_create,
             "unregistered": catalog.unregistered() if can_create else {},
         }
+
+    @app.get("/api/cli-icon")
+    def cli_icon():
+        if not CLI_ICON.is_file():
+            raise HTTPException(404, "未设置图标")
+        return FileResponse(CLI_ICON, media_type="image/png")
 
     @app.post("/api/directories")
     def directories(query: DirectoryQuery):
@@ -400,10 +411,16 @@ def create_app(cfg: Settings):
         try:
             async with reset_lock, bridge.connect() as rpc:
                 result = await rpc.call(
-                    "account/rateLimitResetCredit/consume", idempotencyKey=str(p.request)
+                    "account/rateLimitResetCredit/consume",
+                    idempotencyKey=str(p.request),
                 )
             outcome = result["outcome"]
-            if outcome not in ("reset", "nothingToReset", "noCredit", "alreadyRedeemed"):
+            if outcome not in (
+                "reset",
+                "nothingToReset",
+                "noCredit",
+                "alreadyRedeemed",
+            ):
                 raise ValueError("Unknown reset outcome")
             return {"outcome": outcome}
         except RPC_ERRORS as exc:
@@ -465,7 +482,9 @@ def create_app(cfg: Settings):
         if not cursor:
             refresh = checkPermission or not request.headers.get("x-page-version")
             summary.update(
-                await asyncio.to_thread(permissions.lookup, t, summary["latest"], refresh)
+                await asyncio.to_thread(
+                    permissions.lookup, t, summary["latest"], refresh
+                )
             )
         if not cursor and cfg.write and summary["turn"]:
             inbox = inboxes.get((tid, summary["turn"]))
@@ -561,7 +580,7 @@ def create_app(cfg: Settings):
                         raise HTTPException(409, "仍有任务运行，请核对进度。")
                     if not p.id and catalog.selected(p.project) != paths.get(p.project):
                         raise HTTPException(409, "项目已变化，请重新选择目录。")
-                    tid, turn, sandbox, cwd = await bridge.begin(
+                    tid, turn, sandbox, approval, cwd = await bridge.begin(
                         rpc,
                         p,
                         paths,
@@ -577,6 +596,7 @@ def create_app(cfg: Settings):
                         turn,
                         cwd,
                         sandbox,
+                        approval,
                     )
                     run.ready.set_result(
                         (200, {"id": tid, "turn": turn, "sandbox": sandbox})
@@ -611,8 +631,10 @@ def create_app(cfg: Settings):
             catalog.selected(p.project)
         if not p.text.strip() and not p.attachments:
             raise HTTPException(400, "消息不能为空")
-        if p.mode != "start" and (not p.id or not p.turn or p.choice):
-            raise HTTPException(400, "插入和排队需指定会话与轮次，并沿用其模型。")
+        if p.mode != "start" and (
+            not p.id or not p.turn or p.choice or p.sandbox or p.approval
+        ):
+            raise HTTPException(400, "插入和排队需指定会话与轮次，并沿用模型与权限。")
         if p.mode == "start" and p.turn:
             raise HTTPException(400, "普通发送不接受目标轮次。")
         now = time.monotonic()
@@ -653,7 +675,9 @@ def create_app(cfg: Settings):
             raise HTTPException(403, "只读模式")
         tid = str(p.id)
         async with bridge.connect() as rpc:
-            t = await bridge.inspect_thread(rpc, tid, cfg.projects, all_chats=cfg.all_chats)
+            t = await bridge.inspect_thread(
+                rpc, tid, cfg.projects, all_chats=cfg.all_chats
+            )
             turn = await bridge.latest(rpc, tid)
             if not turn or turn["status"] != "inProgress" or turn["id"] != p.turn:
                 raise HTTPException(409, "轮次已变化，请刷新会话。")
@@ -665,7 +689,9 @@ def create_app(cfg: Settings):
         tid = t["id"]
         try:
             async with bridge.connect() as rpc:
-                result = await rpc.call("thread/resume", threadId=tid, excludeTurns=True)
+                result = await rpc.call(
+                    "thread/resume", threadId=tid, excludeTurns=True
+                )
                 if result["thread"]["id"] != tid or result["cwd"] != t["cwd"]:
                     return
                 turn = await bridge.latest(rpc, tid)

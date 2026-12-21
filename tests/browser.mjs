@@ -7,6 +7,7 @@ const types = {
   html: 'text/html',
   css: 'text/css',
   js: 'application/javascript',
+  txt: 'text/plain; charset=utf-8',
   svg: 'image/svg+xml',
   png: 'image/png',
   webmanifest: 'application/manifest+json',
@@ -79,7 +80,16 @@ try {
       .count(),
     0,
   )
-  assert.equal(await page.locator('article').getByLabel('复制回复').count(), 0)
+  const replyCopies = page.locator('article').getByLabel('复制回复', { exact: true })
+  assert.equal(await replyCopies.count(), 4)
+  assert.equal(await page.locator('article').filter({ hasText: '查到重复的原因了' })
+    .getByLabel('复制回复').count(), 0)
+  await replyCopies.last().tap()
+  await page.getByLabel('已复制回复').waitFor()
+  const replyText = await page.evaluate(() => navigator.clipboard.readText())
+  assert.ok(replyText.startsWith('**8 项测试全部通过**'))
+  assert.ok(replyText.endsWith('```bash\nnpm test -- city-search\n```'))
+  assert.ok(!replyText.includes('再跑一下搜索'))
   await snapshot('home')
   const send = page.getByLabel('发送', { exact: true })
   assert.ok(await send.isDisabled())
@@ -122,16 +132,58 @@ try {
     return el.scrollTop
   })
   await settle()
+  assert.ok(reading > 0)
+  const movement = await chat.evaluateHandle((el) => {
+    const positions = []
+    const record = () => positions.push(el.scrollTop)
+    el.addEventListener('scroll', record)
+    return () => {
+      el.removeEventListener('scroll', record)
+      return positions
+    }
+  })
   for (const text of ['输', '入', '\n', '换行']) {
     await page.keyboard.insertText(text)
     await settle()
-    const position = await chat.evaluate((el) => el.scrollTop)
-    assert.ok(Math.abs(position - reading) <= 1, 'typing moved the conversation')
   }
+  // Keyboards can change the viewport while composing or deleting a word.
+  const ime = await page.context().newCDPSession(page)
+  for (const text of ['p', 'pin', 'pinyin', 'pin']) {
+    await ime.send('Input.imeSetComposition', {
+      text, selectionStart: text.length, selectionEnd: text.length,
+    })
+    await settle()
+  }
+  await ime.send('Input.insertText', { text: '拼' })
+  await ime.detach()
+  await page.setViewportSize({ width: 390, height: 449 })
+  await settle()
+  await page.keyboard.press('Backspace')
+  await page.setViewportSize({ width: 390, height: 450 })
+  await settle()
+  await input.fill('长消息\n'.repeat(8))
+  await input.evaluate((el) => el.setSelectionRange(15, 15))
+  await page.keyboard.type('ab')
+  await page.keyboard.press('Backspace')
+  await page.keyboard.press('Delete')
   await input.fill('test')
   await settle()
+  const positions = await movement.evaluate((stop) => stop())
+  await movement.dispose()
+  positions.push(await chat.evaluate((el) => el.scrollTop))
+  assert.ok(positions.every((y) => Math.abs(y - reading) <= 1),
+    'editing moved the conversation from ' + reading + ' to ' + positions.join(', '))
   await chat.evaluate((el) => { el.scrollTop = el.scrollHeight })
   await settle()
+  const pinnedPosition = await chat.evaluate((el) => el.scrollTop)
+  await page.keyboard.type('x')
+  await page.setViewportSize({ width: 390, height: 449 })
+  await settle()
+  assert.equal(await chat.evaluate((el) => el.scrollTop), pinnedPosition)
+  await page.keyboard.press('Backspace')
+  await page.setViewportSize({ width: 390, height: 450 })
+  await settle()
+  assert.equal(await chat.evaluate((el) => el.scrollTop), pinnedPosition)
   await page.keyboard.insertText('\n第二行')
   await settle()
   assert.ok(await chat.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop <= 1))
@@ -176,6 +228,7 @@ try {
   await page.locator('.children').waitFor({ state: 'attached' })
   await page.getByLabel('默认折叠工具调用').check()
   await snapshot('settings')
+  assert.equal(await page.getByText(/开源许可|Codex CLI 图标/).count(), 0)
   await page.getByLabel('关闭设置').click()
   await page.getByRole('dialog').waitFor({ state: 'hidden' })
   const group = page.locator('.tool-group').filter({ hasText: 'npm' })
@@ -215,19 +268,49 @@ try {
       .locator('.feed')
       .evaluate((el) => el.scrollWidth <= el.clientWidth),
   )
+  // The icon shares the final line even on narrow screens and fenced code.
+  assert.ok(await page.locator('.reply-copy').evaluateAll((buttons) =>
+    buttons.length > 0 && buttons.every((button) => {
+      const icon = button.querySelector('svg').getBoundingClientRect()
+      const last = button.previousElementSibling.lastElementChild.getBoundingClientRect()
+      const center = icon.y + icon.height / 2
+      return center >= last.top && center <= last.bottom &&
+        last.right <= icon.left && icon.right <= innerWidth
+    }),
+  ))
   await page.getByLabel('设置', { exact: true }).click()
-  await page.getByLabel('会话记录', { exact: true }).click()
+  assert.equal(await page.getByText('搜索本次会话记录').count(), 0)
+  await page.getByLabel('关闭设置').click()
+  await switcher.click()
   const records = page.getByRole('dialog')
+  assert.equal(await records.getByRole('searchbox').count(), 1)
+  await records.getByRole('button', { name: '本次对话' }).click()
   await records.getByRole('button', { name: '全部', exact: true }).click()
   await records.getByText(/8 项测试全部通过/).waitFor()
   assert.equal(await records.getByText(/^(进展|结果)$/).count(), 0)
   assert.ok(await records.evaluate((el) => el.scrollWidth <= el.clientWidth))
-  await records.getByLabel('关闭会话记录').click()
+  await records.getByLabel('关闭切换会话').click()
   await records.waitFor({ state: 'hidden' })
   await switcher.click()
   await page.waitForSelector('.row')
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.getByLabel('搜索会话').fill('Markdown')
+  const search = records.getByRole('searchbox')
+  await search.fill('城市')
+  const titles = records.locator('.row')
+  await titles.filter({ hasText: '优化城市搜索体验' }).waitFor()
+  await records.getByText('查看更多').click()
+  assert.ok(await records.locator('.jump').count() > 3)
+  const lastMessage = await records.locator('.jump').last().boundingBox()
+  assert.ok(lastMessage.y + lastMessage.height <= (await titles.first().boundingBox()).y)
+  await records.getByRole('button', { name: '本次对话' }).click()
+  await search.fill('搜索')
+  await titles.filter({ hasText: '搜索结果按修改时间排序' }).waitFor()
+  assert.equal(await records.locator('.jump mark').count(), 3)
+  await records.getByLabel('项目筛选').selectOption('notebook')
+  await titles.filter({ hasText: '搜索结果按修改时间排序' }).waitFor()
+  assert.equal(await records.locator('.jump').count(), 0)
+  await records.getByLabel('项目筛选').selectOption('')
+  await search.fill('Markdown')
   await page.waitForFunction(
     () => document.querySelectorAll('.row').length === 1,
   )
@@ -312,6 +395,10 @@ try {
   await page.getByLabel('推理强度', { exact: true }).selectOption('low')
   await page.getByText('下次发送生效').click()
   await page.getByRole('dialog').waitFor({ state: 'hidden' })
+  await page.getByLabel('本机权限 · 工作区写入').tap()
+  await page.getByRole('button', { name: /只读/ }).tap()
+  await page.getByLabel('关闭权限模式').tap()
+  await page.getByLabel('本机权限 · 下次 · 只读').waitFor()
   await page.goBack()
   await page.locator('[data-copy]').waitFor()
   assert.doesNotMatch(await models.innerText(), /6.2-sol/i)
@@ -319,6 +406,7 @@ try {
   await page.getByLabel('项目筛选').selectOption('notebook')
   await page.getByText('继续新建').click()
   assert.equal(await directory.innerText(), 'photo-tools')
+  await page.getByLabel('本机权限 · 下次 · 只读').waitFor()
   assert.match(await models.innerText(), /6.2-sol.*low/is)
   assert.equal(
     await page.getByLabel('消息', { exact: true }).inputValue(),
@@ -331,7 +419,7 @@ try {
   assert.equal(await directory.count(), 0)
   assert.match(await switcher.innerText(), /photo-tools.*帮我核对一下这个方案/s)
   assert.match(await models.innerText(), /6.2-sol.*low/is)
-  await page.getByLabel('本机权限 · 工作区写入').waitFor()
+  await page.getByLabel('本机权限 · 只读', { exact: true }).waitFor()
   await input.fill('补充信息')
   await snapshot('running')
   await page.getByRole('button', { name: '插入', exact: true }).click()
@@ -366,16 +454,17 @@ try {
     await page.screenshot({ path: process.env.SHOTS + '/chat.png' })
   assert.equal(await page.locator('.user').count(), 4)
   const history = page.getByRole('dialog')
-  await page.getByLabel('设置', { exact: true }).click()
-  await page.getByLabel('会话记录', { exact: true }).click()
-  await history.waitFor()
+  await switcher.click()
+  await history.getByLabel('项目筛选').selectOption('')
+  await history.getByRole('searchbox').fill('')
+  await history.getByRole('button', { name: '本次对话' }).click()
   assert.equal(await history.locator('.jump').count(), 4)
   if (process.env.SHOTS) {
     await history.getByRole('button', { name: '全部', exact: true }).click()
     await page.screenshot({ path: process.env.SHOTS + '/records.png' })
     await history.getByText('发出的消息').click()
   }
-  await history.getByLabel('搜索消息内容').fill('核对')
+  await history.getByRole('searchbox').fill('核对')
   await history.getByText('核对', { exact: true }).waitFor()
   await history.getByLabel('复制消息原文').click()
   assert.equal(
@@ -389,7 +478,7 @@ try {
   )
   await history.getByText('Codex 回复').click()
   await history.getByText(/没有匹配项/).waitFor()
-  await history.getByLabel('搜索消息内容').fill('模拟回复')
+  await history.getByRole('searchbox').fill('模拟回复')
   await history.locator('mark').first().waitFor()
   assert.equal(await history.locator('mark').count(), 2)
   await page.goBack()
@@ -409,6 +498,18 @@ try {
   await page.getByText('继续吧').waitFor()
   await page.reload()
   await page.locator('.markdown table').waitFor()
+  // A pending selection in the source thread takes precedence over its last turn.
+  await models.click()
+  await page.getByText('GPT-6.1-Terra', { exact: true }).click()
+  await page.getByLabel('推理强度', { exact: true }).selectOption('medium')
+  await page.getByText('下次发送生效').click()
+  await page.locator('.permission').click()
+  await page.getByRole('button', { name: /^请求审批/ }).click()
+  await page.getByLabel('关闭权限模式').click()
+  await switcher.click()
+  await page.getByText('新建', { exact: true }).click()
+  await page.getByLabel('本机权限 · 请求审批', { exact: true }).waitFor()
+  assert.match(await models.innerText(), /6.1-terra.*medium/is)
   await page.close()
   const manage = await browser.newPage({
     viewport: { width: 360, height: 760 },
@@ -805,13 +906,20 @@ try {
   const perms = await browser.newPage({ viewport: { width: 360, height: 780 } })
   perms.setDefaultTimeout(5000)
   let identity = 'one'
+  let upgraded = false
   const access = { id: targetId, title: '权限测试', project: 'sample',
     state: 'completed', latest: 'old', sandbox: 'dangerFullAccess' }
   const permission = (name) => perms.getByLabel('本机权限 · ' + name, { exact: true })
   await perms.routeWebSocket('**/api/live/*', () => {})
   await perms.route('**/api/config', (r) => r.fulfill({
-    json: { projects: ['sample'], scope: identity, writable: true },
+    json: {
+      projects: ['sample'], scope: identity, writable: true,
+      ...(upgraded ? { canSetPermissions: true } : {}),
+      hasCliIcon: identity === 'two',
+    },
   }))
+  await perms.route('**/api/cli-icon', (r) =>
+    r.fulfill({ path: 'dist/icon-192.png', contentType: 'image/png' }))
   await perms.route('**/api/usage**', (r) => r.fulfill({ json: { windows: [] } }))
   await perms.route('**/api/send', (r) => r.fulfill({
     json: { id: targetId, turn: 'next', sandbox: 'workspaceWrite' },
@@ -834,25 +942,82 @@ try {
   await perms.waitForFunction(() => !document.querySelector('.composer textarea').readOnly)
   await permission('上次 · 全机访问').waitFor()
   access.sandbox = 'readOnly'
+  // A still-open tab has the old config when the server finishes upgrading.
+  upgraded = true
   const recheck = perms.waitForRequest((r) => r.url().includes('checkPermission=true'))
   await permission('上次 · 全机访问').click()
   await recheck
-  await perms.getByText('只读', { exact: true }).waitFor()
-  await perms.getByLabel('关闭设置').click()
-  await permission('只读').waitFor()
+  const permissionPanel = perms.getByRole('dialog', { name: '权限模式' })
+  await permissionPanel.locator('.current').filter({ hasText: '只读' }).waitFor()
+  const mode = (name) => permissionPanel.getByRole('button', { name: new RegExp('^' + name) })
+  const custom = mode('自定义')
+  assert.equal(await permissionPanel.getByRole('group').count(), 0)
+  const fullAccessButton = mode('完全访问')
+  perms.once('dialog', (dialog) => dialog.dismiss())
+  await fullAccessButton.click()
+  assert.equal(await fullAccessButton.getAttribute('aria-pressed'), 'false')
+  await mode('请求审批').click()
+  await perms.getByLabel('关闭权限模式').click()
+  await permission('下次 · 请求审批').waitFor()
   allowRead = new Promise((resolve) => { finishRead = resolve })
+  const permissionSend = perms.waitForRequest('**/api/send')
   await perms.getByLabel('发送', { exact: true }).click()
+  const permissionPayload = (await permissionSend).postDataJSON()
+  assert.equal(permissionPayload.sandbox, 'workspaceWrite')
+  assert.equal(permissionPayload.approval, 'manual')
   await permission('工作区写入').waitFor()
   access.latest = 'next'
   access.sandbox = 'workspaceWrite'
+  access.approval = 'manual'
   finishRead()
   await perms.waitForFunction(() => !document.querySelector('.composer textarea').readOnly)
+  console.log('Cached permission, late context and send result OK')
+  const terminal = perms.locator('.cli-tools svg.cli-mark')
+  await terminal.waitFor()
+  await perms.getByLabel('设置', { exact: true }).click()
+  await perms.getByRole('button', { name: /权限模式/ }).click()
+  assert.equal(await mode('请求审批').getAttribute('aria-pressed'), 'true')
+  await mode('代我审批').click()
+  await custom.click()
+  const checked = async () => permissionPanel.locator('[role=group] [aria-pressed=true]').allTextContents()
+  assert.deepEqual(await checked(), ['工作区写入', '自动审核'])
+  await permissionPanel.getByRole('button', { name: '自动审核', exact: true }).click()
+  assert.deepEqual(await checked(), ['工作区写入'])
+  await permissionPanel.getByRole('button', { name: '撤销更改' }).click()
+  await perms.getByLabel('关闭权限模式').click()
+  await perms.getByRole('button', { name: /权限模式.*请求审批/ }).waitFor()
+  await perms.getByLabel('关闭设置').click()
+  await perms.getByRole('dialog').waitFor({ state: 'hidden' })
+  for (const [name, sandbox, approval] of [
+    ['代我审批', 'workspaceWrite', 'auto'],
+    ['只读', 'readOnly', 'never'],
+    ['完全访问', 'dangerFullAccess', 'never'],
+  ]) {
+    await permission('请求审批').click()
+    if (name === '完全访问') perms.once('dialog', (dialog) => dialog.accept())
+    await mode(name).click()
+    await perms.getByLabel('关闭权限模式').click()
+    await permission('下次 · ' + name).waitFor()
+    await perms.getByLabel('消息', { exact: true }).fill(name)
+    const sent = perms.waitForRequest('**/api/send')
+    await perms.getByLabel('发送', { exact: true }).click()
+    const payload = (await sent).postDataJSON()
+    assert.equal(payload.sandbox, sandbox)
+    assert.equal(payload.approval, approval)
+  }
+  await permission('请求审批').waitFor()
   identity = 'two'
   delete access.sandbox
+  delete access.approval
   await perms.reload()
   await permission('发送时核实权限').waitFor()
+  await perms.waitForFunction(() => document.querySelector('.cli-tools img.cli-mark')?.naturalWidth > 0)
+  identity = 'one'
+  await perms.reload()
+  await permission('上次 · 工作区写入').waitFor()
+  await terminal.waitFor()
   await perms.close()
-  console.log('Cached permission, late context, send result and identity isolation OK')
+  console.log('Shield menu, permission selection, undo and identity isolation OK')
   const idle = await browser.newPage({ viewport: { width: 360, height: 780 } })
   idle.setDefaultTimeout(5000)
   await idle.clock.install()
@@ -983,6 +1148,7 @@ try {
     if (r.request().method() !== 'GET') posts++
     const url = new URL(r.request().url())
     if (offline) return r.abort('internetdisconnected')
+    if (url.pathname === '/api/threads') return r.fulfill({ json: { threads: [thread] } })
     if (url.pathname.endsWith('/agent')) {
       const task = url.searchParams.get('task')
       if (task === 'batch/1/pair') {
@@ -1245,6 +1411,7 @@ try {
     JSON.stringify({ id: 'turn/m', role: 'assistant', text: '部分回复' }),
   )
   await real.getByText('部分回复').waitFor()
+  assert.equal(await real.getByLabel('复制回复').count(), 0)
   await real.locator('.working').getByText(/正在回复 · 1 小时/).waitFor()
   const draft = real.getByLabel('消息', { exact: true })
   await draft.fill('未发送的草稿')
@@ -1281,6 +1448,8 @@ try {
     }),
   )
   await real.getByText('新轮次部分回复').waitFor()
+  assert.equal(await real.getByLabel('复制回复').count(), 1)
+  await real.locator('article').filter({ hasText: '完整回复' }).getByLabel('复制回复').waitFor()
   await real.locator('.working').getByText(/正在回复 · 1 分/).waitFor()
   assert.equal(await real.getByText('完整回复').count(), 1)
   assert.equal(await real.getByText('迟到的旧回复').count(), 0)
@@ -1305,13 +1474,12 @@ try {
   )
   await real.clock.fastForward(30000)
   await real.getByText('第 23 条历史消息').waitFor()
-  await real.getByLabel('设置', { exact: true }).click()
-  await real.getByLabel('会话记录', { exact: true }).click()
+  await real.getByLabel('切换会话', { exact: true }).click()
   const sheet = real.getByRole('dialog')
   const searchHistory = real.waitForRequest((r) =>
     r.url().includes('cursor=earlier'),
   )
-  await sheet.getByLabel('搜索消息内容').fill('代发')
+  await sheet.getByRole('searchbox').fill('代发')
   await searchHistory
   // A foreground refresh during a slow history read must not be discarded.
   thread.queue = {
@@ -1405,9 +1573,8 @@ try {
     'gap5',
     'gap6',
   ])
-  await real.getByLabel('设置', { exact: true }).click()
-  await real.getByLabel('会话记录', { exact: true }).click()
-  await sheet.getByLabel('搜索消息内容').fill('记录 1-18')
+  await real.getByLabel('切换会话', { exact: true }).click()
+  await sheet.getByRole('searchbox').fill('记录 1-18')
   await sheet.locator('.jump').click()
   await real.waitForFunction(() => {
     const row = document.getElementById('message-past-1/18')
@@ -1459,6 +1626,87 @@ try {
   assert.deepEqual(errors, [])
   console.log('History search, paging, jump, reading position and page gap OK')
   await real.close()
+
+  // A newly started turn can precede its entry in Codex's account list.
+  const fresh = await browser.newPage({
+    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+  })
+  fresh.setDefaultTimeout(5000)
+  fresh.on('pageerror', (e) => errors.push(e.message))
+  const prior = {
+    id: thread.id, project: 'project', state: 'completed', title: '之前的会话',
+    model: 'gpt-6.2-sol', effort: 'low', sandbox: 'workspaceWrite', approval: 'auto',
+  }
+  const created = {
+    ...prior, id: targetId, title: '刚创建的会话',
+    sandbox: 'dangerFullAccess', approval: 'never',
+  }
+  let sends = 0, reads = 0
+  await fresh.routeWebSocket('**/api/live/*', () => {})
+  await fresh.route('**/api/**', (r) => {
+    const path = new URL(r.request().url()).pathname
+    if (path === '/api/config')
+      return r.fulfill({ json: { projects: ['project', 'other'], writable: true, scope: 'fresh', canSetPermissions: true } })
+    if (path === '/api/threads') return r.fulfill({ json: { threads: [prior] } })
+    if (path === '/api/send') {
+      sends++
+      return r.fulfill({ json: { id: created.id, turn: 'first' } })
+    }
+    if (path.endsWith(created.id)) {
+      if (++reads <= 2) return r.fulfill({ status: 404, json: { detail: '当前账号下找不到该会话' } })
+      return r.fulfill({ json: { thread: created, items: [{ id: 'u', role: 'user', text: '第一条消息' }] } })
+    }
+    return r.fulfill({ json: { thread: prior, items: [] } })
+  })
+  await fresh.goto('http://127.0.0.1:' + server.address().port + '/#/' + prior.id)
+  await fresh.getByText(prior.title, { exact: true }).click()
+  await fresh.getByText('新建', { exact: true }).click()
+  const freshModel = fresh.getByLabel('模型与推理强度', { exact: true })
+  const autoMode = fresh.getByLabel('本机权限 · 代我审批', { exact: true })
+  await autoMode.waitFor()
+  assert.match(await freshModel.innerText(), /6.2-sol.*low/is)
+  await fresh.reload()
+  await autoMode.waitFor()
+  await fresh.getByLabel('工作目录', { exact: true }).click()
+  await fresh.getByRole('button', { name: 'other' }).click()
+  await fresh.getByRole('dialog').waitFor({ state: 'hidden' })
+  await autoMode.waitFor()
+  await fresh.getByLabel('消息', { exact: true }).fill('第一条消息')
+  const firstSend = fresh.waitForRequest('**/api/send')
+  await fresh.getByLabel('发送', { exact: true }).click()
+  const firstPayload = (await firstSend).postDataJSON()
+  assert.deepEqual(firstPayload.choice, { model: prior.model, effort: prior.effort })
+  assert.equal(firstPayload.project, 'other')
+  assert.equal(firstPayload.sandbox, prior.sandbox)
+  assert.equal(firstPayload.approval, prior.approval)
+  await fresh.locator('.user').filter({ hasText: '第一条消息' }).waitFor()
+  assert.equal(new URL(fresh.url()).hash, '#/' + created.id)
+  assert.equal(await fresh.evaluate(() => localStorage.getItem('last.fresh')), created.id)
+  await fresh.getByLabel('切换会话', { exact: true }).click()
+  await fresh.getByText('新建', { exact: true }).click()
+  await fresh.getByLabel('本机权限 · 完全访问', { exact: true }).waitFor()
+  const freshInput = fresh.getByLabel('消息', { exact: true })
+  await freshInput.fill('确认前不发送')
+  const confirmAccess = fresh.waitForEvent('dialog')
+  const clickSend = fresh.getByLabel('发送', { exact: true }).click()
+  await (await confirmAccess).dismiss()
+  await clickSend
+  assert.equal(await freshInput.inputValue(), '确认前不发送')
+  assert.equal(sends, 1)
+  // A display-only hint is not a verified choice for another conversation.
+  delete created.sandbox
+  delete created.approval
+  created.lastSandbox = 'dangerFullAccess'
+  await fresh.reload()
+  await fresh.getByLabel('本机权限 · 工作区写入 · 按需审批', { exact: true }).waitFor()
+  await freshInput.fill('使用默认权限')
+  const fallback = fresh.waitForRequest('**/api/send')
+  await fresh.getByLabel('发送', { exact: true }).click()
+  const defaults = (await fallback).postDataJSON()
+  assert.equal(defaults.sandbox, undefined)
+  assert.equal(defaults.approval, undefined)
+  await fresh.close()
+  console.log('New chat stays selected while Codex indexes the first turn OK')
 
   const context = await browser.newContext({
     viewport: { width: 360, height: 780 },
@@ -1548,6 +1796,7 @@ try {
     'http://127.0.0.1:' + server.address().port + '/#/' + known.id,
   )
   await cached.getByText('旧的回复').waitFor()
+  await cached.getByLabel('复制回复').waitFor()
   await cached.getByLabel('消息', { exact: true }).fill('暂存草稿')
   const switchTo = async (title) => {
     await cached.getByLabel('切换会话', { exact: true }).click()
@@ -1740,9 +1989,8 @@ try {
   await files.goto(
     'http://127.0.0.1:' + server.address().port + '/#/' + known.id,
   )
-  await files.getByLabel('设置', { exact: true }).click()
-  await files.getByLabel('会话记录', { exact: true }).click()
-  await files.getByLabel('搜索消息内容').fill('Android_4')
+  await files.getByLabel('切换会话', { exact: true }).click()
+  await files.getByRole('searchbox').fill('Android_4')
   await files.locator('.jump').getByText('Android_4').click()
   await files.getByRole('dialog').waitFor({ state: 'hidden' })
   const gallery = files.locator('.user .attachments')

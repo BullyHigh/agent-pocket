@@ -159,6 +159,13 @@ select {
   padding: 0;
   border-top: 1px solid var(--line);
 }
+.list-heading {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--muted);
+  margin: 0;
+  padding: 8px 6px;
+}
 .row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -375,6 +382,32 @@ aside {
 article {
   display: flow-root;
 }
+.reply-body {
+  position: relative;
+}
+/* Only the final block needs room for the copy target. */
+.reply-body:has(.reply-copy) .markdown > :last-child {
+  margin-inline-end: 28px;
+}
+.reply-copy {
+  position: absolute;
+  right: -5px;
+  bottom: calc(0.5lh - 15px);
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  color: var(--muted);
+  border-radius: 6px;
+}
+.reply-copy svg {
+  width: 16px;
+  height: 16px;
+}
+.reply-copy:active {
+  background: var(--selected);
+}
 .markdown {
   line-height: 1.45;
   overflow-wrap: anywhere;
@@ -507,6 +540,8 @@ footer > small {
   pointer-events: none;
 }
 .composer textarea {
+  field-sizing: content;
+  min-height: 25px;
   font-size: 15px;
   resize: none;
   max-height: calc(clamp(90px, 15svh, 126px) - 40px);
@@ -587,6 +622,8 @@ footer > small {
   min-width: 0;
 }
 .cli-mark {
+  flex: none;
+  object-fit: contain;
   color: #2367cf;
   width: 19px;
   height: 19px;
@@ -612,6 +649,10 @@ footer > small {
 }
 .permission.workspaceWrite {
   color: var(--accent);
+}
+.permission.staged {
+  background: var(--selected);
+  border-radius: 7px;
 }
 .permission.dangerFullAccess {
   color: #ac411e;

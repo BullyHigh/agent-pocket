@@ -106,6 +106,9 @@ def fake(tmp_path, monkeypatch):
                 result = {
                     "thread": thread,
                     "approvalPolicy": params.get("approvalPolicy", state["approval"]),
+                    "approvalsReviewer": state.get(
+                        "reviewer", params.get("approvalsReviewer")
+                    ),
                     "cwd": state["cwd"],
                     "model": params.get("model", bridge.MODEL),
                     "sandbox": {"type": state["sandbox"]},
@@ -487,6 +490,23 @@ def test_page_delta_and_revalidation(fake):
         assert c.get(url, headers=headers).status_code == 404
 
 
+def test_private_cli_icon(tmp_path, monkeypatch):
+    import server
+
+    path = tmp_path / "codex.png"
+    monkeypatch.setattr(server, "CLI_ICON", path)
+    with client() as c:
+        assert not c.get("/api/config").json()["hasCliIcon"]
+        assert c.get("/api/cli-icon").status_code == 404
+        path.write_bytes((ROOT / "public/icon-192.png").read_bytes())
+        assert c.get("/api/config").json()["hasCliIcon"]
+        icon = c.get("/api/cli-icon")
+        assert icon.content == path.read_bytes()
+        assert icon.headers["content-type"] == "image/png"
+        assert icon.headers["cache-control"] == "no-store"
+        assert c.get("/api/cli-icon", headers={"host": "other"}).status_code == 403
+
+
 def test_static_cache_policy(tmp_path, monkeypatch):
     import server
 
@@ -516,6 +536,11 @@ def test_stream_then_interrupt_only_the_original_turn(fake, new):
             return c.post("/api/send", json=data, headers=HEADERS)
 
         assert send().json() == {"id": ID, "turn": "turn", "sandbox": fake["sandbox"]}
+        assert not {
+            "approvalPolicy",
+            "approvalsReviewer",
+            "sandboxPolicy",
+        }.intersection(fake["turn_params"])
         assert fake["turn_params"]["input"][0]["text"] == data["text"]
         if new:
             assert fake["turn_params"]["effort"] == "high"
@@ -561,6 +586,66 @@ def test_model_selection(fake, new):
         assert fake["turn_params"]["model"] == "test-model"
         assert fake["turn_params"]["effort"] == "low"
         c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+
+
+@pytest.mark.parametrize("new", [True, False])
+def test_select_permissions(fake, new):
+    fake["sandbox"] = "readOnly" if new else "dangerFullAccess"
+    data = payload(sandbox="readOnly", approval="manual")
+    if not new:
+        data["id"] = ID
+    with client() as c:
+        response = c.post("/api/send", json=data, headers=HEADERS)
+        assert response.json()["sandbox"] == "readOnly"
+        params = fake["start_params" if new else "turn_params"]
+        if new:
+            assert params["sandbox"] == "read-only"
+        else:
+            assert params["sandboxPolicy"] == {"type": "readOnly"}
+        assert params["approvalPolicy"] == "on-request"
+        assert params["approvalsReviewer"] == "user"
+        assert (
+            c.post(
+                "/api/send", json=dict(data, approval="auto"), headers=HEADERS
+            ).status_code
+            == 409
+        )
+        c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+    with client() as c:
+        thread = c.get("/api/threads/" + ID).json()["thread"]
+        assert thread["approval"] == "manual"
+        assert thread["sandbox"] == "readOnly"
+
+
+@pytest.mark.parametrize("approval", ["never", "auto"])
+def test_change_reviewer_without_changing_sandbox(fake, approval):
+    with client() as c:
+        data = payload(id=ID, approval=approval)
+        assert c.post("/api/send", json=data, headers=HEADERS).status_code == 200
+        params = fake["turn_params"]
+        assert "sandboxPolicy" not in params
+        if approval == "auto":
+            assert params["approvalPolicy"] == "on-request"
+            assert params["approvalsReviewer"] == "auto_review"
+        else:
+            assert params["approvalPolicy"] == "never"
+            assert "approvalsReviewer" not in params
+        c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+
+
+def test_reject_permission_mismatch_and_followup_changes(fake):
+    with client() as c:
+        fake["reviewer"] = "auto_review"
+        assert (
+            c.post(
+                "/api/send", json=payload(approval="manual"), headers=HEADERS
+            ).status_code
+            == 409
+        )
+        for mode in ("queue", "steer"):
+            data = payload(id=ID, turn="turn", mode=mode, sandbox="dangerFullAccess")
+            assert c.post("/api/send", json=data, headers=HEADERS).status_code == 400
+        assert "turn/start" not in fake["calls"]
 
 
 def test_approval_and_sandbox(fake):
@@ -1566,6 +1651,8 @@ def test_external_permission_uses_scoped_context(fake, tmp_path):
                         "turn_id": turn,
                         "cwd": str(cwd),
                         "sandbox_policy": {"type": "read-only"},
+                        "approval_policy": "on-request",
+                        "approvals_reviewer": "auto_review",
                     },
                 }
             )
@@ -1574,7 +1661,9 @@ def test_external_permission_uses_scoped_context(fake, tmp_path):
 
     path.write_text(row("turn") + row("other") + "x" * 800000 + "\n{")
     with client() as c:
-        assert c.get(url).json()["thread"]["sandbox"] == "readOnly"
+        thread = c.get(url).json()["thread"]
+        assert thread["sandbox"] == "readOnly"
+        assert thread["approval"] == "auto"
     path.unlink()
     with client() as c:
         assert c.get(url).json()["thread"]["sandbox"] == "readOnly"

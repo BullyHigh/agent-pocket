@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from websockets.asyncio.client import unix_connect
 
 import attachments
+from permissions import MODES, approval_mode
 from projection import (
     agent_text,
     child_task,
@@ -580,7 +581,9 @@ async def change_queue(rpc, p, projects, *, all_chats):
         ids[i], ids[j] = ids[j], ids[i]
         # Codex rejects a changed set of IDs and returns {} on success.
         try:
-            await rpc.call("thread/queue/reorder", threadId=tid, queuedSubmissionIds=ids)
+            await rpc.call(
+                "thread/queue/reorder", threadId=tid, queuedSubmissionIds=ids
+            )
         except RpcError as exc:
             raise HTTPException(409, "未能调整顺序，请核对最新队列。") from exc
         return
@@ -665,6 +668,14 @@ async def models(rpc):
 
 async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
     choice = payload.choice
+    overrides = {}
+    if payload.approval == "never":
+        overrides["approvalPolicy"] = "never"
+    elif payload.approval:
+        overrides["approvalPolicy"] = "on-request"
+        overrides["approvalsReviewer"] = (
+            "user" if payload.approval == "manual" else "auto_review"
+        )
     if choice and not any(
         m["id"] == choice.model and choice.effort in m["efforts"]
         for m in await models(rpc)
@@ -684,7 +695,7 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
         ):
             raise HTTPException(409, "无法确认会话审批方式，未发送。")
         sandbox = result.get("sandbox", {}).get("type")
-        if sandbox not in ("workspaceWrite", "readOnly", "dangerFullAccess"):
+        if sandbox not in MODES.values():
             raise HTTPException(409, "无法确认权限，请在原客户端继续。")
         resumed = await check_idle(rpc, tid, projects, all_chats=all_chats)
         if resumed["cwd"] != cwd:
@@ -693,12 +704,14 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
         cwd = str(projects[payload.project])
         content = attachments.inputs(payload, projects[payload.project])
         model = choice.model if choice else MODEL
+        sandbox = payload.sandbox or "workspaceWrite"
+        overrides.setdefault("approvalPolicy", "on-request")
         result = await rpc.call(
             "thread/start",
             cwd=cwd,
             model=model,
-            approvalPolicy="on-request",
-            sandbox="workspace-write",
+            sandbox=next(k for k, v in MODES.items() if v == sandbox),
+            **overrides,
             **({"projectId": project_id} if project_id else {}),
         )
         tid = result["thread"]["id"]
@@ -706,8 +719,15 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
             result.get("cwd") != cwd
             or (project_id and result["thread"].get("projectId") != project_id)
             or result.get("model") != model
-            or result.get("approvalPolicy") != "on-request"
-            or result.get("sandbox", {}).get("type") != "workspaceWrite"
+            or result.get("approvalPolicy") != overrides["approvalPolicy"]
+            or result.get("sandbox", {}).get("type") != sandbox
+            or (
+                payload.approval
+                and approval_mode(
+                    result.get("approvalPolicy"), result.get("approvalsReviewer")
+                )
+                != payload.approval
+            )
         ):
             raise HTTPException(409, "新会话配置不符，未发送。")
         created.append(tid)
@@ -717,12 +737,21 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
         )
         await rpc.call("thread/name/set", threadId=tid, name=title)
     params = {"threadId": tid, "input": content}
+    if payload.id:
+        # Resuming an already loaded thread can ignore configuration overrides.
+        # Apply explicit changes atomically with the next direct turn instead.
+        params.update(overrides)
+        if payload.sandbox:
+            params["sandboxPolicy"] = {"type": payload.sandbox}
     if choice:
         params.update(model=choice.model, effort=choice.effort)
     elif not payload.id:
         params["effort"] = "high"
     started = await rpc.call("turn/start", **params)
-    return tid, started["turn"]["id"], result["sandbox"]["type"], cwd
+    approval = payload.approval or approval_mode(
+        result.get("approvalPolicy"), result.get("approvalsReviewer")
+    )
+    return tid, started["turn"]["id"], payload.sandbox or sandbox, approval, cwd
 
 
 async def stream(rpc, tid, turn, publish, inbox=None):
