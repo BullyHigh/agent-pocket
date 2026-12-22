@@ -39,7 +39,7 @@ _ACTIVITY_LABELS = {
     "collabAgentToolCall": "调用工具",
     "imageView": "查看图片",
     "imageGeneration": "生成图片",
-    "subAgentActivity": "子代理活动",
+    "subAgentActivity": "子Agent",
     "sleep": "等待",
 }
 
@@ -760,6 +760,10 @@ def _activity(item_id: str, kind: str, item: dict) -> dict:
                 text="子Agent",
                 detail=_clean_detail(item.get("model")) or "Codex 内置",
             )
+    if kind == "subAgentActivity":
+        child = item.get("agentThreadId")
+        if isinstance(child, str) and child.strip():
+            result["agentId"] = "agent/" + child
     status = item.get("status")
     if status in ("inProgress", "completed", "failed", "declined"):
         result["status"] = status

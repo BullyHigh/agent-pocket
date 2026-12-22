@@ -50,6 +50,7 @@ import {
   type Config,
   type Thread,
   type Message,
+  type RunningTask,
   type Page,
   type Insertion,
   type QueueAction,
@@ -506,33 +507,83 @@ const finalReplies = computed(() => {
   }
   return replies
 })
+// Only the thread's task list can precede the corresponding history or live
+// item. Keep the first observed turn and preceding stored item across polls.
+type PendingAgent = { id: string; after: string; task: RunningTask }
+const pendingAgents = computed<Map<string, PendingAgent>>((previous) => {
+  const agents = new Map<string, PendingAgent>()
+  const thread = current.value
+  if (!thread || loading.value) return agents
+  if (pending.value) return previous ?? agents
+  for (const task of thread.tasks ?? []) {
+    if (!task.agent) continue
+    const prior = previous?.get(task.id)
+    if (prior) agents.set(task.id, { ...prior, task })
+    else if (thread.turn && active.value)
+      agents.set(task.id, {
+        id: thread.turn + '/' + task.id,
+        after: items.value.at(-1)?.id ?? '',
+        task,
+      })
+  }
+  return agents
+})
 const blocks = computed(() => {
   const rows: (Message & { calls?: Message[] })[] = []
+  const missing = new Map(pendingAgents.value)
+  if (!online.value || pending.value || !active.value) missing.clear()
+  if (missing.size) {
+    for (const m of visible.value) {
+      // Built-in agents use a separate item ID for each lifecycle event.
+      if (m.agentId) missing.delete(m.agentId)
+      if (m.hasCommand) missing.delete(m.id.slice(turnOf(m.id).length))
+      for (const entry of m.batch ?? []) missing.delete(entry.id)
+      if (!missing.size) break
+    }
+  }
+  const byAnchor = new Map<string, PendingAgent[]>()
+  for (const agent of missing.values()) {
+    const group = byAnchor.get(agent.after) ?? []
+    group.push(agent)
+    byAnchor.set(agent.after, group)
+  }
+  function agentRow(id: string, task: RunningTask, status: Message['status']) {
+    const batch = /^batch\/(\d+)\//.exec(task.id)
+    const call: Message = {
+      id,
+      role: 'activity',
+      text: '子Agent',
+      agentId: task.id,
+      detail: batch ? task.name + ' · ' + (Number(batch[1]) + 1) : task.name,
+      status,
+    }
+    rows.push({ ...call, calls: [call] })
+  }
+  function placeholders(anchor: string) {
+    for (const { id, task } of byAnchor.get(anchor) ?? []) agentRow(id, task, 'inProgress')
+  }
+  placeholders('')
   for (const m of visible.value) {
     if (m.batch) {
       // Retain the original item ID for history merging and the turn prefix
       // for detail requests. Only split the rows at display time.
-      m.batch.forEach((entry, index) => {
-        const call = {
-          ...m,
-          id: turnOf(m.id) + entry.id,
-          agentId: entry.id,
-          detail: entry.name + ' · ' + (index + 1),
-        }
-        rows.push({ ...call, calls: [call] })
-      })
-      continue
+      for (const entry of m.batch) {
+        const id = turnOf(m.id) + entry.id
+        agentRow(id, entry, m.status)
+      }
+    } else {
+      const previous = rows.at(-1)
+      if (m.role !== 'activity') rows.push(m)
+      else if (
+        previous?.calls &&
+        !previous.agentId &&
+        !m.agentId &&
+        turnOf(previous.id) === turnOf(m.id)
+      )
+        previous.calls.push(m)
+      else rows.push({ ...m, calls: [m] })
     }
-    const previous = rows.at(-1)
-    if (m.role !== 'activity') rows.push(m)
-    else if (
-      previous?.calls &&
-      !previous.agentId &&
-      !m.agentId &&
-      turnOf(previous.id) === turnOf(m.id)
-    )
-      previous.calls.push(m)
-    else rows.push({ ...m, calls: [m] })
+    placeholders(m.id)
   }
   return rows
 })
