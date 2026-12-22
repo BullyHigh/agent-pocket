@@ -1229,10 +1229,12 @@ try {
   await real.getByText(progress.text).waitFor()
   async function assertAgentsBeforeProgress() {
     const rows = await real.locator('.feed .chat-row').allInnerTexts()
-    const reply = rows.indexOf(progress.text)
+    const question = rows.findIndex((row) => row.includes('第一条'))
+    const reply = rows.findIndex((row) => row.includes(progress.text))
+    assert.ok(question >= 0 && reply > question)
     for (const name of ['gpt-6', 'DeepSeek-Flash']) {
       const agent = rows.findIndex((row) => row.includes(name))
-      assert.ok(agent >= 0 && agent < reply, name + ' should precede the reply')
+      assert.ok(question < agent && agent < reply, name + ' should stay between the question and reply')
     }
   }
   await assertAgentsBeforeProgress()
