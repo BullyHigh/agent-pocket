@@ -360,6 +360,20 @@ def test_cli_jsonl_only_displays_messages():
     assert "private" not in str(result)
 
 
+def test_builtin_agent_event_opens_child_without_exposing_prompt():
+    event = {
+        "type": "subAgentActivity",
+        "id": "call",
+        "kind": "started",
+        "agentThreadId": "child",
+        "prompt": "private",
+    }
+    row = project_item(event)
+    assert row["agentId"] == "agent/child"
+    assert "private" not in str(row)
+    assert "agentId" not in project_item(dict(event, agentThreadId=None))
+
+
 def test_collab_history_does_not_include_raw_prompt():
     row = project_item(
         {

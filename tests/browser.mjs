@@ -1117,18 +1117,9 @@ try {
       { id: 'agent/a', name: 'gpt-6', agent: true, effort: 'high', info: 'Codex 内置 · Atlas · 审查', preview: '审查最新提交的代码' },
       { id: 'cli', name: 'DeepSeek-Flash', agent: true, effort: 'low', info: 'Codex CLI', preview: '检查手机端运行卡片的布局和任务描述，确保超长文字不会把右上角的计时挤出屏幕' },
     ],
-    turn: 'turn',
+    turn: 'initial',
   }
-  const items = [
-    { id: 'q', role: 'user', text: '第一条' },
-    {
-      id: 'turn/a',
-      role: 'activity',
-      text: '修改文件',
-      detail: 'old.ts',
-      status: 'failed',
-    },
-  ]
+  const items = [{ id: 'initial/q', role: 'user', text: '第一条' }]
   let offline = false
   let agentReads = 0
   let details = 0
@@ -1226,6 +1217,50 @@ try {
   const commands = tasks.getByRole('button', { name: /Bash.*2/ })
   const agents = tasks.getByRole('button', { name: /子Agent.*2/ })
   await agents.waitFor()
+  // Desktop turns may expose only the task list until a command finishes.
+  const agentLines = real.locator('.feed .tool-line[aria-haspopup="dialog"]')
+  const cliLine = agentLines.filter({ hasText: 'DeepSeek-Flash' })
+  await cliLine.getByText('进行中').waitFor()
+  await agentLines.filter({ hasText: 'gpt-6' }).getByText('进行中').waitFor()
+  assert.equal(await agentLines.count(), 2)
+  // A later reply must stay below the running agents, both live and after sync.
+  const progress = { id: 'initial/progress', role: 'assistant', phase: 'commentary', text: '继续检查' }
+  live.send(JSON.stringify(progress))
+  await real.getByText(progress.text).waitFor()
+  async function assertAgentsBeforeProgress() {
+    const rows = await real.locator('.feed .chat-row').allInnerTexts()
+    const question = rows.findIndex((row) => row.includes('第一条'))
+    const reply = rows.findIndex((row) => row.includes(progress.text))
+    assert.ok(question >= 0 && reply > question)
+    for (const name of ['gpt-6', 'DeepSeek-Flash']) {
+      const agent = rows.findIndex((row) => row.includes(name))
+      assert.ok(question < agent && agent < reply, name + ' should stay between the question and reply')
+    }
+  }
+  await assertAgentsBeforeProgress()
+  thread.turn = 'turn'
+  items.push(
+    progress,
+    { id: 'turn/q', role: 'user', text: '再看一下' },
+    {
+      id: 'turn/a',
+      role: 'activity',
+      text: '修改文件',
+      detail: 'old.ts',
+      status: 'failed',
+    },
+  )
+  await real.clock.fastForward(3100)
+  await real.getByText('old.ts').waitFor()
+  assert.equal(await agentLines.count(), 2)
+  await assertAgentsBeforeProgress()
+  live.send(JSON.stringify({
+    id: 'turn/spawn', role: 'activity', text: '子Agent', detail: 'gpt-6 · 已启动',
+    agentId: 'agent/a',
+  }))
+  await agentLines.getByText('gpt-6 · 已启动').waitFor()
+  assert.equal(await agentLines.count(), 2)
+  await cliLine.getByText('进行中').waitFor()
   // One shell loop arrives via both the terminal list and the live item.
   const pair = ['检查接口', '检查样式'].map((preview, i) => ({
     id: 'batch/' + i + '/pair', name: 'DeepSeek', agent: true, preview,
@@ -1236,18 +1271,26 @@ try {
   await real.clock.fastForward(3100)
   const four = tasks.getByRole('button', { name: /子Agent.*4/ })
   await four.waitFor()
-  live.send(JSON.stringify(groupEvent))
   const second = real.locator('.tool-group').getByText('DeepSeek · 2', { exact: true })
   await second.waitFor()
+  await second.click()
+  const result = real.getByRole('dialog', { name: '子Agent 详情' })
+  await result.getByText('检查样式').waitFor()
+  await real.goBack()
+  await result.waitFor({ state: 'hidden' })
+  live.send(JSON.stringify(groupEvent))
+  await agentLines.getByText('gpt-6 · 已启动').waitFor({ state: 'hidden' })
+  assert.equal(await agentLines.count(), 4)
   await four.click()
   await tasks.getByText('任务 · 检查样式').click()
-  const result = real.getByRole('dialog', { name: '子Agent 详情' })
   await result.getByText('样式通过').waitFor()
   await real.goBack()
   await result.waitFor({ state: 'hidden' })
   await four.click()
-  thread.tasks.splice(-pair.length)
   live.send(JSON.stringify({ ...groupEvent, status: 'completed' }))
+  await agentLines.filter({ hasText: 'DeepSeek · 2' }).getByText('进行中').waitFor({ state: 'hidden' })
+  assert.equal(await agentLines.count(), 4)
+  thread.tasks.splice(-pair.length)
   await real.clock.fastForward(3100)
   await agents.waitFor()
   await second.click()
@@ -1457,8 +1500,7 @@ try {
   await real.clock.fastForward(3000)
   await real.locator('.chat-bar').getByText('已完成').waitFor()
   assert.equal(await real.locator('.working').count(), 0)
-  assert.equal(await real.locator('.markdown').count(), 1)
-  assert.equal(await real.locator('.markdown').innerText(), '完整回复')
+  assert.deepEqual(await real.locator('.markdown').allInnerTexts(), ['继续检查', '完整回复'])
   assert.equal(await draft.inputValue(), '未发送的草稿')
   assert.equal(posts, 0)
   console.log('Foreground sync, deduplicated final answer, draft, no retry OK')
@@ -1593,9 +1635,14 @@ try {
     real.waitForFunction(
       () =>
         new Promise((resolve) => {
-          document
-            .querySelector('.feed')
-            .addEventListener('scroll', () => resolve(true), { once: true })
+          const feed = document.querySelector('.feed')
+          function atBottom() {
+            // Ignore any pending scroll event from the search jump.
+            if (feed.scrollHeight - feed.clientHeight - feed.scrollTop > 1) return
+            feed.removeEventListener('scroll', atBottom)
+            resolve(true)
+          }
+          feed.addEventListener('scroll', atBottom)
         }),
     ),
     real.getByLabel('回到最新').click(),
