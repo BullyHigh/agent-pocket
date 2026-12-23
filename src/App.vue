@@ -323,6 +323,23 @@ const active = computed(
   () =>
     current.value?.state === 'active' || current.value?.state === 'attention',
 )
+const compactingThreads = ref(new Set<string>())
+const compacting = computed(() => compactingThreads.value.has(id.value))
+const canCompact = computed(() =>
+  config.value.writable && online.value && !active.value && !busy.value &&
+  !loading.value && !pending.value && !compacting.value && !!current.value?.latest,
+)
+async function compact(target: string, turn: string) {
+  if (!canCompact.value || target !== id.value || current.value?.latest !== turn)
+    throw new ApiError('会话已更新，请核对后重试。')
+  compactingThreads.value.add(target)
+  try {
+    return await api.compact(target, turn)
+  } finally {
+    if (id.value === target) await sync()
+    compactingThreads.value.delete(target)
+  }
+}
 // The server sends growing snapshots. A delayed frame may belong to an older turn.
 const visible = computed(() => {
   const partial = live.value
@@ -471,6 +488,7 @@ const canFollow = computed(
     !loading.value &&
     !!current.value?.turn &&
     !busy.value &&
+    !compacting.value &&
     online.value &&
     !pending.value,
 )
@@ -1020,6 +1038,7 @@ function openCreated(target: string, sandbox?: string) {
 async function submit(mode: SendMode = 'start') {
   if (
     !config.value.writable ||
+    compacting.value ||
     busy.value ||
     loading.value ||
     !online.value ||
@@ -1542,6 +1561,12 @@ onBeforeUnmount(() => {
     />
     <SettingsSheet
       v-if="sheet === 'settings'"
+      :key="id"
+      :thread="current"
+      :context="api.context"
+      :compact="config.writable ? compact : undefined"
+      :can-compact="canCompact"
+      :compacting="compacting"
       :load="usage.get"
       :cached="usage.peek()"
       :reset-quota="config.writable ? resetQuota : undefined"
@@ -1861,7 +1886,7 @@ onBeforeUnmount(() => {
           v-else
           class="icon send"
           :disabled="
-            loading || busy || !online || !hasInput || (!newChat && !current)
+            loading || busy || compacting || !online || !hasInput || (!newChat && !current)
           "
           aria-label="发送"
           @click="submit()"
@@ -1890,7 +1915,7 @@ onBeforeUnmount(() => {
           <ChevronUp />
         </button>
         <small v-if="current">{{
-          loading ? '同步中' : states[current.state] || current.state
+          loading ? '同步中' : compacting ? '压缩中' : states[current.state] || current.state
         }}</small>
         <button
           class="icon"

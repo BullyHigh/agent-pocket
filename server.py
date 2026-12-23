@@ -27,6 +27,7 @@ from websockets.exceptions import WebSocketException
 import attachments
 import bridge
 import projects
+import rollout
 from approvals import Inbox
 from permissions import Permissions
 
@@ -196,12 +197,12 @@ class Submit(BaseModel):
     turn: str | None = Field(default=None, min_length=1, max_length=128)
 
 
-class Stop(BaseModel):
+class TurnTarget(BaseModel):
     id: UUID
     turn: str = Field(min_length=1, max_length=128)
 
 
-class Decision(Stop):
+class Decision(TurnTarget):
     token: UUID
     decision: str
     answers: dict[str, str] = Field(default_factory=dict)
@@ -319,6 +320,7 @@ def create_app(cfg: Settings):
             inserts.popitem(last=False)
 
     active: dict[str, Run] = {}
+    compacting = set()
     inboxes: dict[tuple[str, str], Inbox] = {}
     requests: dict[UUID, Run] = {}
     jobs = set()
@@ -576,7 +578,7 @@ def create_app(cfg: Settings):
                         remember_insert(p, message)
                         run.ready.set_result((200, result))
                         return
-                    if str(p.id) in active:
+                    if str(p.id) in active or str(p.id) in compacting:
                         raise HTTPException(409, "仍有任务运行，请核对进度。")
                     if not p.id and catalog.selected(p.project) != paths.get(p.project):
                         raise HTTPException(409, "项目已变化，请重新选择目录。")
@@ -704,7 +706,7 @@ def create_app(cfg: Settings):
             inboxes.pop((tid, inbox.turn), None)
 
     @app.post("/api/approvals/connect")
-    async def connect_approvals(p: Stop):
+    async def connect_approvals(p: TurnTarget):
         async with start_lock:
             t = await approval_target(p)
             key = (t["id"], p.turn)
@@ -733,8 +735,34 @@ def create_app(cfg: Settings):
         await inbox.respond(str(p.token), p.decision, p.answers)
         return {"ok": True}
 
+    @app.get("/api/threads/{thread}/context")
+    async def context(thread: UUID):
+        async with bridge.connect() as rpc:
+            t = await bridge.inspect_thread(
+                rpc, str(thread), cfg.projects, all_chats=cfg.all_chats
+            )
+        return await asyncio.to_thread(rollout.context_usage, t)
+
+    @app.post("/api/compact")
+    async def compact(p: TurnTarget):
+        if not cfg.write:
+            raise HTTPException(403, "只读模式")
+        tid = str(p.id)
+        async with bridge.connect() as rpc:
+            async with start_lock:
+                if tid in active or tid in compacting:
+                    raise HTTPException(409, "会话正忙，请稍后重试。")
+                await bridge.start_compact(
+                    rpc, tid, p.turn, cfg.projects, all_chats=cfg.all_chats
+                )
+                compacting.add(tid)
+            try:
+                return {"status": await bridge.compact_result(rpc, tid, p.turn)}
+            finally:
+                compacting.discard(tid)
+
     @app.post("/api/stop")
-    async def stop(p: Stop):
+    async def stop(p: TurnTarget):
         if not cfg.write:
             raise HTTPException(403, "只读模式")
         tid = str(p.id)

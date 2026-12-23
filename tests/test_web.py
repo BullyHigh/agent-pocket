@@ -11,6 +11,7 @@ from websockets.sync.server import unix_serve
 import bridge
 import permissions
 import projects
+import rollout
 from server import ROOT, Settings, create_app
 
 ORIGIN = "http://127.0.0.1:8787"
@@ -26,7 +27,7 @@ def client(write=True, *, project_root=ROOT, **kwargs):
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
     monkeypatch.setattr(permissions, "STORE", tmp_path / "permissions")
-    monkeypatch.setattr(permissions, "SESSIONS", tmp_path / "sessions")
+    monkeypatch.setattr(rollout, "SESSIONS", tmp_path / "sessions")
     socket = tmp_path / "test.sock"
     monkeypatch.setattr(bridge, "SOCKET", socket)
     state = {
@@ -221,6 +222,29 @@ def fake(tmp_path, monkeypatch):
                         }
                     ]
                 }
+            if method == "thread/compact/start":
+                state["compact_params"] = params
+                # Early and unrelated notifications must not complete the request.
+                for name, data in [
+                    ("turn/completed", {"turn": {"id": "turn", "status": "failed"}}),
+                    ("thread/compacted", {"threadId": "other", "turnId": "other"}),
+                    (
+                        "item/started",
+                        {"turnId": "compact", "item": {"type": "contextCompaction"}},
+                    ),
+                    (
+                        "turn/completed",
+                        {
+                            "turn": {
+                                "id": "compact",
+                                "status": state.get("compact_status", "completed"),
+                            }
+                        },
+                    ),
+                ]:
+                    ws.send(
+                        json.dumps({"method": name, "params": {"threadId": ID, **data}})
+                    )
             if method == "turn/start":
                 state["turn_params"] = params
                 state["busy"] = True
@@ -1639,10 +1663,66 @@ def test_registered_project_and_permission_across_restart(fake):
         assert thread["lastSandbox"] == "workspaceWrite"
 
 
+def test_context_window_is_scoped_and_uses_last_inference(fake, tmp_path):
+    url = "/api/threads/" + ID + "/context"
+    rollout.SESSIONS.mkdir()
+    path = rollout.SESSIONS / f"rollout-date-{ID}.jsonl"
+    fake["path"] = str(path)
+    info = {
+        "model_context_window": 258400,
+        "last_token_usage": {"total_tokens": 12345},
+        "total_token_usage": {"total_tokens": 990000},
+    }
+    row = {"type": "event_msg", "payload": {"type": "token_count", "info": info}}
+    with client(write=False) as c:
+        assert c.get(url).json() is None
+        path.write_text(json.dumps(row) + '\n{"type":"event_msg",')
+        assert c.get(url).json() == {"used": 12345, "limit": 258400}
+        path.write_text(json.dumps(row) + '\n{"type":"compacted"}\n')
+        assert c.get(url).json() is None
+        path.unlink()
+        outside = tmp_path / path.name
+        outside.write_text(json.dumps(row))
+        path.symlink_to(outside)
+        assert c.get(url).json() is None
+        fake["cwd"] = "/other"
+        assert c.get(url).status_code == 404
+        assert "thread/resume" not in fake["calls"]
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed"])
+def test_compact_uses_native_request(fake, outcome):
+    fake["compact_status"] = outcome
+    with client() as c:
+        result = c.post(
+            "/api/compact", json={"id": ID, "turn": "turn"}, headers=HEADERS
+        )
+        assert result.json() == {"status": outcome}
+        assert fake["compact_params"] == {"threadId": ID}
+        assert fake["calls"].count("thread/compact/start") == 1
+        assert "turn/start" not in fake["calls"]
+
+
+def test_compact_rejects_readonly_busy_stale_and_unlisted(fake):
+    def post():
+        return c.post("/api/compact", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+
+    with client(write=False) as c:
+        assert post().status_code == 403
+    with client(all_chats=True) as c:
+        fake["busy"] = True
+        assert post().status_code == 409
+        fake.update(busy=False, turn="different")
+        assert post().status_code == 409
+        fake.update(turn="turn", listed=False)
+        assert post().status_code == 404
+    assert "thread/compact/start" not in fake["calls"]
+
+
 def test_external_permission_uses_scoped_context(fake, tmp_path):
     url = "/api/threads/" + ID
-    permissions.SESSIONS.mkdir()
-    path = permissions.SESSIONS / f"rollout-date-{ID}.jsonl"
+    rollout.SESSIONS.mkdir()
+    path = rollout.SESSIONS / f"rollout-date-{ID}.jsonl"
     fake["path"] = str(path)
 
     def row(turn, cwd=ROOT):
@@ -1748,8 +1828,8 @@ def test_pending_inserts_match_by_client_id_until_recorded(fake):
 
 
 def test_moved_permission_is_only_a_hint_on_first_open(fake, tmp_path):
-    permissions.SESSIONS.mkdir()
-    path = permissions.SESSIONS / f"rollout-date-{ID}.jsonl"
+    rollout.SESSIONS.mkdir()
+    path = rollout.SESSIONS / f"rollout-date-{ID}.jsonl"
     fake["path"] = str(path)
     context = {
         "turn_id": "turn",

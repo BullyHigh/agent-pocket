@@ -316,6 +316,51 @@ async def check_idle(rpc, tid, projects, *, all_chats):
     return t
 
 
+async def start_compact(rpc, tid, expected, projects, *, all_chats):
+    thread = await check_idle(rpc, tid, projects, all_chats=all_chats)
+    # Resume subscribes this connection to events, also for an unloaded chat.
+    result = await rpc.call("thread/resume", threadId=tid, excludeTurns=True)
+    if result["thread"]["id"] != tid or result["cwd"] != thread["cwd"]:
+        raise HTTPException(409, "会话配置已改变，未压缩。")
+    await check_idle(rpc, tid, projects, all_chats=all_chats)
+    turn = await latest(rpc, tid)
+    if not turn or turn["id"] != expected or turn["status"] == "inProgress":
+        raise HTTPException(409, "会话已更新，请核对后重试。")
+    await rpc.call("thread/compact/start", threadId=tid)
+
+
+async def compact_result(rpc, tid, previous):
+    # Acknowledgement of compact/start is not completion. Only accept events
+    # for the new compaction, not a delayed completion of the previous turn.
+    compact_turn = None
+    try:
+        async with asyncio.timeout(120):
+            while True:
+                event = await rpc.event()
+                method = event.get("method")
+                p = event.get("params", {})
+                if p.get("threadId") != tid:
+                    continue
+                if method == "turn/completed":
+                    turn = p["turn"]
+                    if turn["id"] == previous:
+                        continue
+                    if turn["status"] in ("failed", "interrupted"):
+                        return "failed"
+                    return "completed" if turn["id"] == compact_turn else "unknown"
+                if not p.get("turnId") or p["turnId"] == previous:
+                    continue
+                if method == "thread/compacted":
+                    return "completed"
+                if (
+                    method in ("item/started", "item/completed")
+                    and p["item"]["type"] == "contextCompaction"
+                ):
+                    compact_turn = p["turnId"]
+    except TimeoutError:
+        return "unknown"
+
+
 async def usage(rpc, *, credits=False):
     result = await rpc.call(
         "account/rateLimits/read", excludeResetCreditDetails=not credits

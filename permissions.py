@@ -1,14 +1,14 @@
 """Display-only permission facts. Never resume a thread or grant access here."""
 
 import hashlib
-import json
 import os
 import tempfile
 import time
 from pathlib import Path
 
+from rollout import recent_entries
+
 STORE = Path.home() / ".local/share/codex-web/permissions"
-SESSIONS = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "sessions"
 MODES = {
     "workspace-write": "workspaceWrite",
     "read-only": "readOnly",
@@ -30,65 +30,30 @@ def approval_mode(policy, reviewer):
 
 
 def _recent_context(path, tid, turn, cwd):
-    if not path:
-        return None, None, None
-    file = Path(path).resolve(strict=True)
-    if (
-        not file.is_relative_to(SESSIONS.resolve(strict=True))
-        or not file.match(f"rollout-*-{tid}.jsonl")
-        or not file.is_file()
-    ):
-        return None, None, None
     previous = None
-    # Scan backwards through at most 16 MiB. Ignore incomplete and oversized rows
-    # (in particular embedded images) without assembling them in memory.
-    block = 256 * 1024
-    with file.open("rb") as f:
-        end = f.seek(0, os.SEEK_END)
-        rest = b""
-        for _ in range(64):
-            if not end:
-                break
-            start = max(0, end - block)
-            f.seek(start)
-            rows = (f.read(end - start) + rest).split(b"\n")
-            if start:
-                first = rows.pop(0)
-                rest = first if len(first) <= block else b""
-            end = start
-            for line in reversed(rows):
-                if b'"turn_context"' not in line[:128]:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(entry, dict) or entry.get("type") != "turn_context":
-                    continue
-                ctx = entry.get("payload")
-                if not isinstance(ctx, dict) or not ctx.get("turn_id"):
-                    continue
-                policy = ctx.get("sandbox_policy")
-                mode = (
-                    MODES.get(str(policy.get("type")))
-                    if isinstance(policy, dict)
-                    else None
+    for entry in recent_entries(path, tid, (b'"turn_context"',)):
+        if entry.get("type") != "turn_context":
+            continue
+        ctx = entry.get("payload")
+        if not isinstance(ctx, dict) or not ctx.get("turn_id"):
+            continue
+        policy = ctx.get("sandbox_policy")
+        mode = MODES.get(str(policy.get("type"))) if isinstance(policy, dict) else None
+        if ctx["turn_id"] == turn:
+            if ctx.get("cwd") == cwd:
+                return (
+                    mode,
+                    previous,
+                    approval_mode(
+                        ctx.get("approval_policy"),
+                        ctx.get("approvals_reviewer"),
+                    ),
                 )
-                if ctx["turn_id"] == turn:
-                    if ctx.get("cwd") == cwd:
-                        return (
-                            mode,
-                            previous,
-                            approval_mode(
-                                ctx.get("approval_policy"),
-                                ctx.get("approvals_reviewer"),
-                            ),
-                        )
-                    # A project move can leave the last turn under the old cwd.
-                    # It only describes the previous environment.
-                    return None, mode if ctx.get("cwd") else None, None
-                if not previous and ctx.get("cwd") == cwd:
-                    previous = mode
+            # A project move can leave the last turn under the old cwd.
+            # It only describes the previous environment.
+            return None, mode if ctx.get("cwd") else None, None
+        if not previous and ctx.get("cwd") == cwd:
+            previous = mode
     return None, previous, None
 
 
