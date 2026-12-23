@@ -113,7 +113,7 @@ def fake(tmp_path, monkeypatch):
                     "approvalsReviewer": state.get(
                         "reviewer", params.get("approvalsReviewer")
                     ),
-                    "cwd": state["cwd"],
+                    "cwd": params.get("cwd", state.get("resume_cwd", state["cwd"])),
                     "model": params.get("model", bridge.MODEL),
                     "sandbox": {"type": state["sandbox"]},
                 }
@@ -128,11 +128,49 @@ def fake(tmp_path, monkeypatch):
                     result = {"data": [thread] if state.get("listed", True) else []}
                 else:
                     result = {"data": [thread, dict(thread, id="other", cwd="/other")]}
+                if state.get("receipt"):
+                    result["readStates"] = {ID: state["receipt"]}
+            if method == "thread/search":
+                state["search"] = params
+                result = {
+                    "data": [
+                        {
+                            "thread": dict(thread, cwd="/other", id="other"),
+                            "snippet": "不能显示",
+                        },
+                        {"thread": thread, "snippet": "命中正文"},
+                    ],
+                    "nextCursor": "following",
+                }
+            if method == "thread/readState/update":
+                state["mark"] = params
+                state["receipt"] = {"revision": "read", "firstUnread": None}
+                result = {"readState": state["receipt"]}
+            if method == "thread/prediction/request":
+                for source in ["stale", params["sourceTurnId"]]:
+                    ws.send(
+                        json.dumps(
+                            {
+                                "method": "thread/prediction/updated",
+                                "params": {
+                                    "threadId": ID,
+                                    "sourceTurnId": source,
+                                    "result": {
+                                        "type": "completed",
+                                        "text": "试试预览"
+                                        if source == "turn"
+                                        else "错误建议",
+                                    },
+                                },
+                            }
+                        )
+                    )
             if method == "thread/read":
                 result = {
+                    "readState": state.get("receipt"),
                     "thread": state["child"]
                     if params["threadId"] == "child"
-                    else thread
+                    else thread,
                 }
             if method in ("thread/items/list", "thread/items/read"):
                 result = {
@@ -432,6 +470,25 @@ def test_all_chats_continue_in_original_directory(fake, tmp_path, monkeypatch):
         )
 
 
+def test_renamed_thread_reconciles_only_the_same_directory(fake, tmp_path):
+    current = tmp_path / "current"
+    current.mkdir()
+    old = tmp_path / "old"
+    old.symlink_to(current, target_is_directory=True)
+    fake.update(cwd=str(current), resume_cwd=str(tmp_path))
+    with client(all_chats=True) as c:
+
+        def send():
+            return c.post("/api/send", headers=HEADERS, json=payload(id=ID))
+
+        assert send().status_code == 409
+        assert "turn/start" not in fake["calls"]
+        fake["resume_cwd"] = str(old)
+        assert send().is_success
+        assert fake["calls"].count("turn/start") == 1
+        c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+
+
 def test_all_chats_embedded_images_without_local_file_access(fake, tmp_path):
     fake["cwd"] = str(tmp_path)
     (tmp_path / "report.txt").write_text("local file")
@@ -458,6 +515,62 @@ def test_all_chats_embedded_images_without_local_file_access(fake, tmp_path):
         assert "attachments" not in answer
         assert c.get(url + "/media?item=t/u&index=0").content == b"\x89PNG\r\n\x1a\n"
         assert c.get(url + "/media?item=t/a&index=0").status_code == 404
+
+
+def test_native_search_and_receipts(fake):
+    fake["receipt"] = {"revision": "new", "firstUnread": {"type": "threadStart"}}
+    with client(all_chats=True) as c:
+        query = {"search": "正文", "fullText": "true", "project": "web", "cursor": "p"}
+        page = c.get("/api/threads", params=query).json()
+        assert [t["snippet"] for t in page["threads"]] == ["命中正文"]
+        assert page["next"] == "following"
+        assert fake["search"]["currentAccountOnly"] and fake["search"]["cursor"] == "p"
+        assert fake["search"]["searchTerm"] == "正文"
+        assert page["threads"][0]["unreadRevision"] == "new"
+        assert c.get("/api/threads/" + ID).json()["thread"]["unreadRevision"] == "new"
+
+        def mark(revision):
+            return c.post(
+                "/api/read-state",
+                headers=HEADERS,
+                json={"id": ID, "revision": revision},
+            )
+
+        assert not mark("stale").json()["marked"]
+        assert "thread/readState/update" not in fake["calls"]
+        assert mark("new").json()["marked"]
+        assert fake["mark"] == {
+            "threadId": ID,
+            "operation": {"type": "read"},
+            "expectedRevision": "new",
+        }
+        assert "unreadRevision" not in c.get("/api/threads/" + ID).json()["thread"]
+        fake["listed"] = False
+        assert c.get("/api/threads", params=query).json()["threads"] == []
+        assert mark("new").status_code == 404
+    with client(write=False) as c:
+        assert mark("new").status_code == 403
+
+
+def test_prediction_only_uses_latest_completed_turn(fake):
+    def predict(turn="turn"):
+        return c.post("/api/prediction", headers=HEADERS, json={"id": ID, "turn": turn})
+
+    with client() as c:
+        assert predict("old").json()["text"] is None
+        fake["busy"] = True
+        assert predict().json()["text"] is None
+        fake["busy"] = False
+        assert predict().json()["text"] == "试试预览"
+        assert predict().json()["text"] == "试试预览"
+        assert fake["calls"].count("thread/prediction/request") == 1
+        assert (
+            "thread/resume" not in fake["calls"] and "turn/start" not in fake["calls"]
+        )
+        fake["cwd"] = "/other"
+        assert predict().status_code == 404
+    with client(write=False) as c:
+        assert predict().status_code == 403
 
 
 def test_list_uses_conversation_time(fake):
@@ -499,6 +612,15 @@ def test_page_delta_and_revalidation(fake):
         status = c.get(url, headers=headers).json()
         assert status["thread"]["state"] == "active" and status["patch"] == [0, 1]
         assert status["thread"]["turnStartedAt"] == 1700000000
+        fake["items"][0]["item"]["text"] += "😀新内容"
+        assert (
+            c.get(url, headers=headers).json()["patch"][1]["text"] == "partial😀新内容"
+        )
+        headers["x-page-append"] = "1"
+        assert c.get(url, headers=headers).json()["patch"] == [
+            0,
+            {"index": 1, "append": "😀新内容"},
+        ]
         fake["items"] = [
             message("c", "new"),
             message("b", "final"),
@@ -515,6 +637,46 @@ def test_page_delta_and_revalidation(fake):
         assert "items" in c.get(url + "?cursor=i:old", headers=headers).json()
         fake["cwd"] = "/other"
         assert c.get(url, headers=headers).status_code == 404
+
+
+def test_incremental_preview_reconnect(fake, monkeypatch):
+    import asyncio
+
+    done = threading.Event()
+    step = threading.Event()
+    published = threading.Event()
+    initial = {"id": "turn/m", "role": "assistant", "text": "😀你好"}
+
+    async def stream(rpc, tid, turn, publish, inbox):
+        publish(initial)
+        await asyncio.to_thread(step.wait, 5)
+        publish(dict(initial, text="😀你好，世界"))
+        published.set()
+        await asyncio.to_thread(done.wait, 5)
+
+    monkeypatch.setattr(bridge, "stream", stream)
+    url = f"ws://127.0.0.1:8787/api/live/{ID}?delta=1"
+    with client() as c:
+        assert c.post("/api/send", json=payload(id=ID), headers=HEADERS).is_success
+        with c.websocket_connect(url, headers=HEADERS) as ws:
+            first = ws.receive_json()
+            assert first["item"] == initial
+        step.set()
+        assert published.wait(3)
+        with c.websocket_connect(
+            url + "&since=" + first["cursor"], headers=HEADERS
+        ) as ws:
+            resumed = ws.receive_json()
+            assert resumed["base"] == first["cursor"]
+            assert resumed["append"] == "，世界" and "item" not in resumed
+        with c.websocket_connect(url + "&since=expired", headers=HEADERS) as ws:
+            assert ws.receive_json()["item"]["text"] == "😀你好，世界"
+            done.set()
+            assert ws.receive_json() is None
+        with c.websocket_connect(
+            url + "&since=" + resumed["cursor"], headers=HEADERS
+        ) as ws:
+            assert ws.receive_json() is None
 
 
 def test_private_cli_icon(tmp_path, monkeypatch):
@@ -891,6 +1053,15 @@ def test_activity_and_progress_stream_only_display_fields():
             item={"type": "agentMessage", "id": "a", "phase": "commentary"},
         ),
         event("item/agentMessage/delta", itemId="a", delta="正在复查"),
+        event(
+            "item/completed",
+            item={
+                "type": "agentMessage",
+                "id": "q",
+                "text": "是否继续？",
+                "questions": [{"title": "是否继续？", "options": ["继续", "暂停"]}],
+            },
+        ),
         event("turn/completed", turn={"id": "t"}),
     ]
     seen = []
@@ -898,7 +1069,10 @@ def test_activity_and_progress_stream_only_display_fields():
     assert [item.get("status") for item in seen[:2]] == ["inProgress", "failed"]
     assert seen[0]["detail"] == "pytest"
     assert "secret" not in str(seen) and "private" not in str(seen)
-    assert seen[-1] == {
+    assert seen[-1]["questions"] == [
+        {"title": "是否继续？", "options": ["继续", "暂停"]}
+    ]
+    assert seen[-2] == {
         "id": "t/a",
         "role": "assistant",
         "phase": "commentary",
@@ -1948,6 +2122,30 @@ def test_agent_detail_follows_terminal_into_history(fake):
         assert c.get(url).status_code == 404
 
 
+def test_builtin_agent_history_matches_completion_to_its_own_model(fake):
+    def activity(child, kind, model=None):
+        return {
+            "turnId": "turn",
+            "item": {
+                "type": "subAgentActivity",
+                "id": child + "-" + kind,
+                "kind": kind,
+                "agentThreadId": child,
+                "model": model,
+            },
+        }
+
+    fake["items"] = [
+        activity("first", "completed"),
+        activity("second", "started", "second-model"),
+        activity("first", "started", "first-model"),
+    ]
+    with client(write=False) as c:
+        rows = c.get("/api/threads/" + ID).json()["items"]
+        assert rows[0]["agentId"] == rows[-1]["agentId"] == "agent/first"
+        assert "first-model" in rows[-1]["detail"]
+
+
 def test_builtin_agent_scopes_and_filters_messages(fake):
     child = {
         "id": "child",
@@ -2115,7 +2313,9 @@ def test_open_configured_folder_reuses_alias_after_restart(fake, tmp_path, monke
         c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
 
 
-def test_register_existing_directory_does_not_serve_files(fake, tmp_path, monkeypatch):
+def test_register_existing_directory_does_not_serve_text_files(
+    fake, tmp_path, monkeypatch
+):
     monkeypatch.setattr(projects, "HOME", tmp_path)
     path = tmp_path / "projects" / "docs"
     path.mkdir(parents=True)
@@ -2138,6 +2338,93 @@ def test_register_existing_directory_does_not_serve_files(fake, tmp_path, monkey
         url = f"/api/threads/{ID}"
         assert not c.get(url).json()["items"][0].get("attachments")
         assert c.get(url + "/media?item=turn/answer&index=0").status_code == 404
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_explicit_outbox_documents_survive_project_rename(
+    fake, tmp_path, monkeypatch, renamed
+):
+    import attachments
+
+    monkeypatch.setattr(attachments, "STORE", tmp_path / ".store")
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    project = tmp_path / "game"
+    project.mkdir()
+    fake["cwd"] = str(project)
+    folder = attachments.STORE / "outbox"
+    folder.mkdir(parents=True)
+    script = folder / "剧本.md"
+    script.write_text("# 报捷")
+    pdf = folder / "剧本.pdf"
+    pdf.write_bytes(b"%PDF-")
+    message = f"[原稿]( {script} ) · [排版]({pdf}) · [再读]({script})"
+    fake["items"] = [
+        {"turnId": "t", "item": {"type": "agentMessage", "id": "m", "text": message}}
+    ]
+    url = f"/api/threads/{ID}"
+    with client(all_chats=True) as c:
+        assert c.post(
+            "/api/projects", json={"path": "~/game"}, headers=HEADERS
+        ).is_success
+        if renamed:
+            fake["cwd"] = str(project.rename(tmp_path / "renamed"))
+        (item,) = c.get(url).json()["items"]
+        assert [a["name"] for a in item["attachments"]] == [script.name, pdf.name]
+        assert (
+            item["text"]
+            == "[原稿](#attachment-1) · [排版](#attachment-2) · [再读](#attachment-1)"
+        )
+        assert c.get(url + "/media?item=t/m&index=0").content == script.read_bytes()
+        assert c.get(url + "/media?item=t/m&index=1").content == pdf.read_bytes()
+        script.unlink()
+        script.symlink_to(pdf)
+        assert c.get(url + "/media?item=t/m&index=0").status_code == 404
+
+
+def test_opened_project_previews_its_tool_and_reply_images(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    project = tmp_path / "projects" / "game"
+    project.mkdir(parents=True)
+    fake["cwd"] = str(project)
+    image = project / "study.png"
+    png = (ROOT / "public/icon-192.png").read_bytes()
+    image.write_bytes(png)
+    outside = tmp_path / "other.png"
+    outside.write_bytes(png)
+    fake["items"] = [
+        {"turnId": "t", "item": item}
+        for item in [
+            {"type": "imageView", "id": "seen", "path": str(image)},
+            {"type": "imageView", "id": "other", "path": str(outside)},
+            {"type": "agentMessage", "id": "link", "text": f"![图]({image})"},
+            {"type": "agentMessage", "id": "outside", "text": f"![图]({outside})"},
+        ]
+    ]
+    url = f"/api/threads/{ID}"
+    media = url + "/media?item=t/seen&index=0"
+    with client(all_chats=True) as c:
+        assert c.get(media).status_code == 404
+        assert c.post(
+            "/api/projects", json={"path": "~/projects/game"}, headers=HEADERS
+        ).is_success
+        fake["busy"] = True
+        items = {m["id"]: m for m in c.get(url).json()["items"]}
+        assert items["t/link"]["text"] == "图"
+        for key in ("seen", "link"):
+            assert items["t/" + key]["attachments"] == [
+                {"name": "study.png", "image": True}
+            ]
+            assert c.get(f"{url}/media?item=t/{key}&index=0").content == png
+        for key in ("other", "outside"):
+            assert not items["t/" + key].get("attachments")
+            assert c.get(f"{url}/media?item=t/{key}&index=0").status_code == 404
+
+    fake["busy"] = False
+    with client(all_chats=True) as c:
+        assert c.get(media).content == png
+        project.parent.rename(tmp_path / "moved")
+        project.parent.symlink_to(tmp_path / "moved", target_is_directory=True)
+        assert c.get(media).status_code == 404
 
 
 def test_browser_scope_and_replaced_directory(fake, tmp_path, monkeypatch):

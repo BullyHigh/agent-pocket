@@ -4,6 +4,7 @@ export interface Config {
   unregistered?: Record<string, string>
   writable: boolean
   canSetPermissions?: boolean
+  canPredict?: boolean
   hasCliIcon?: boolean
   scope: string
 }
@@ -80,6 +81,8 @@ export interface Thread {
   project: string
   configuredProject?: boolean
   updated: number
+  unreadRevision?: string
+  snippet?: string
   state: string
   model?: string
   effort?: string
@@ -137,6 +140,10 @@ export interface Attachment {
   image: boolean
   previewUrl?: string
 }
+export interface Question {
+  title: string
+  options: string[]
+}
 export interface Message {
   clientId?: string
   id: string
@@ -148,6 +155,7 @@ export interface Message {
   task?: RunningTask
   batch?: RunningTask[]
   attachments?: Attachment[]
+  questions?: Question[]
   phase?: string
   status?: 'inProgress' | 'completed' | 'failed' | 'declined'
 }
@@ -175,8 +183,13 @@ export interface Page {
 }
 type Patch = Omit<Page, 'items'> & {
   base: string
-  patch: (number | Message)[]
+  patch: (number | Message | { index: number; append: string })[]
 }
+type LiveFrame =
+  | { cursor: string; item: Message }
+  | { cursor: string; base: string; append: string }
+  | Message // Servers predating incremental previews
+  | null
 export interface Submit extends PermissionChoice {
   files?: Picked[]
   mode: SendMode
@@ -203,7 +216,10 @@ export interface Client {
     search: string,
     project: string,
     cursor: string,
+    fullText?: boolean,
   ): Promise<{ threads: Thread[]; next?: string }>
+  markRead?(id: string, revision: string): Promise<{ marked: boolean }>
+  prediction?(id: string, turn: string): Promise<{ text: string | null }>
   read(id: string, cursor?: string, base?: Page, checkPermission?: boolean): Promise<Page>
   agent(id: string, task: string, turn: string): Promise<AgentDetail>
   command(id: string, item: string): Promise<CommandDetail>
@@ -233,7 +249,7 @@ async function request(path: string, body?: object, version?: string) {
     headers: {
       'Content-Type':
         body instanceof File ? 'application/octet-stream' : 'application/json',
-      ...(version ? { 'X-Page-Version': version } : {}),
+      ...(version ? { 'X-Page-Version': version, 'X-Page-Append': '1' } : {}),
     },
     signal: AbortSignal.timeout(body instanceof File ? 180000 : 30000),
   })
@@ -265,13 +281,18 @@ async function readPage(
   const data: Page | Patch = await r.json()
   if ('items' in data) return data
   const { thread, version, next, patch } = data
-  if (
-    thread.id !== id ||
-    data.base !== base.version ||
-    patch.some((x) => typeof x === 'number' && !base.items[x])
-  )
-    return get(path)
-  const items = patch.map((x) => (typeof x === 'number' ? base.items[x] : x))
+  if (thread.id !== id || data.base !== base.version) return get(path)
+  const items: Message[] = []
+  for (const entry of patch) {
+    if (typeof entry === 'number') {
+      if (!base.items[entry]) return get(path)
+      items.push(base.items[entry])
+    } else if ('append' in entry) {
+      const previous = base.items[entry.index]
+      if (previous?.role !== 'assistant' || typeof entry.append !== 'string') return get(path)
+      items.push({ ...previous, text: previous.text + entry.append })
+    } else items.push(entry)
+  }
   return { thread, version, next, items }
 }
 // A lost response may follow a successful redemption. Keep the same key
@@ -294,8 +315,10 @@ const real: Client = {
   openProject: (path, name) => get('projects', { path, name }),
   browse: (path) => get('directories', { path }),
   models: () => get('models'),
-  list: (search, project, cursor) =>
-    get('threads?' + new URLSearchParams({ search, project, cursor })),
+  list: (search, project, cursor, fullText) =>
+    get('threads?' + new URLSearchParams({ search, project, cursor, ...(fullText ? { fullText: 'true' } : {}) })),
+  markRead: (id, revision) => get('read-state', { id, revision }),
+  prediction: (id, turn) => get('prediction', { id, turn }),
   read: readPage,
   agent: (id, task, turn) =>
     get('threads/' + encodeURIComponent(id) + '/agent?' + new URLSearchParams({ task, turn })),
@@ -338,28 +361,64 @@ const real: Client = {
     get('approvals/respond', { id, turn, token, decision, answers }),
   stop: (id, turn) => get('stop', { id, turn }),
   listen(id, update) {
-    let closed = false,
-      ws: WebSocket,
-      retry: number
+    let ws: WebSocket | undefined, retry: number, interrupted = false
+    // Keep the cursor together with its exact preview, scoped to this subscription.
+    let preview: { cursor: string; item: Message } | undefined
+    function disconnect() {
+      clearTimeout(retry)
+      if (!ws) return
+      ws.onopen = ws.onmessage = ws.onclose = null
+      ws.close()
+      ws = undefined
+    }
     function connect() {
-      if (document.hidden) {
-        document.addEventListener('visibilitychange', connect, { once: true })
-        return
-      }
+      if (document.hidden) return disconnect()
+      if (ws) return
+      clearTimeout(retry)
       const url = new URL('/api/live/' + encodeURIComponent(id), location.href)
       url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+      url.searchParams.set('delta', '1')
+      if (preview) url.searchParams.set('since', preview.cursor)
       ws = new WebSocket(url)
-      ws.onmessage = (e) => update(JSON.parse(e.data))
+      ws.onopen = () => {
+        // A dropped socket can miss a whole turn before its first preview.
+        if (interrupted && !preview) update(null)
+        interrupted = false
+      }
+      ws.onmessage = (e) => {
+        const frame: LiveFrame = JSON.parse(e.data)
+        if (!frame || !('cursor' in frame)) {
+          preview = undefined
+          return update(frame)
+        }
+        if ('item' in frame) preview = frame
+        else {
+          if (!preview || frame.base !== preview.cursor) {
+            // Never join text across a gap. Reopen without a cursor for a snapshot.
+            preview = undefined
+            disconnect()
+            connect()
+            return
+          }
+          if (!frame.append && frame.cursor === frame.base) return
+          const item = preview.item
+          preview = { cursor: frame.cursor, item: { ...item, text: item.text + frame.append } }
+        }
+        update(preview.item)
+      }
       ws.onclose = () => {
-        if (!closed) retry = window.setTimeout(connect, 3500)
+        interrupted = true
+        ws = undefined
+        retry = window.setTimeout(connect, 3500)
       }
     }
+    // This socket only streams previews. The task runs independently, and
+    // App reads the latest page on return. Don't queue hidden DOM updates.
+    document.addEventListener('visibilitychange', connect)
     connect()
     return () => {
-      closed = true
-      clearTimeout(retry)
       document.removeEventListener('visibilitychange', connect)
-      ws?.close()
+      disconnect()
     }
   },
 }

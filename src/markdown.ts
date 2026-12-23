@@ -57,14 +57,67 @@ const md = new MarkdownIt({
   typographer: false,
 })
 
-// Only allow explicit http(s) links; everything else stays plain text.
-md.validateLink = (url: string): boolean => /^https?:\/\//i.test(url.trim())
+// Local attachment numbers refer only to files on this response.
+const attachment = /^#attachment-([1-9]\d*)$/
+md.validateLink = (url: string): boolean =>
+  attachment.test(url) || /^https?:\/\//i.test(url.trim())
 
-md.renderer.rules.link_open = (tokens, idx, options, _env, self) => {
+function fileLabel(label: string, name: string): string {
+  const ext = name.match(/.+\.([a-z0-9]+)$/i)?.[1]
+  if (!ext) return label
+  const suffix = '.' + ext
+  const title = label.trimEnd()
+  if (title.toLowerCase().endsWith(suffix.toLowerCase())) return title
+  // A descriptive title may already end in “ PDF” or “（PDF）”.
+  const format = new RegExp(`(?:\\s+${ext}|\\s*[（(]${ext}[）)])$`, 'i')
+  return title.replace(format, '') + suffix
+}
+
+md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   const token = tokens[idx]
+  const file = attachment.exec(token.attrGet('href') || '')
+  if (file) {
+    const index = Number(file[1]) - 1
+    const item = env.files?.[index]
+    if (!item) return '<a>'
+    // Keep Markdown formatting and let the renderer escape the label as usual.
+    let label
+    for (
+      let i = idx + 1;
+      i < tokens.length && tokens[i].type !== 'link_close';
+      i++
+    ) {
+      const part = tokens[i]
+      if (
+        (part.type === 'text' || part.type === 'code_inline') &&
+        part.content.trim()
+      ) {
+        label = part
+      }
+    }
+    if (label) label.content = fileLabel(label.content, item.name)
+    env.linked.add(index)
+    env.download = item
+    token.attrSet('data-attachment', file[1])
+    return '<span class="inline-file">' + self.renderToken(tokens, idx, options)
+  }
   token.attrSet('target', '_blank')
   token.attrSet('rel', 'noopener noreferrer')
   return self.renderToken(tokens, idx, options)
+}
+
+md.renderer.rules.link_close = (_tokens, _idx, _options, env) => {
+  const file = env.download
+  if (!file) return '</a>'
+  env.download = undefined
+  const name = md.utils.escapeHtml(file.name)
+  const url = md.utils.escapeHtml(file.download)
+  return `</a><a class="file-download" href="${url}" download="${name}" aria-label="下载 ${name}">
+    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
+    </svg>
+  </a></span>`
 }
 
 // Remote Markdown images stay text. Local attachments use a scoped endpoint.
@@ -108,6 +161,16 @@ md.renderer.rules.code_block = (tokens, idx) =>
 
 export function renderMarkdown(text: string): string {
   return md.render(text)
+}
+
+// Only suppress cards for real links, never for examples inside code blocks.
+export function renderReply(
+  text: string,
+  files: { name: string; download: string }[],
+) {
+  const linked = new Set<number>()
+  const html = md.render(text, { files, linked })
+  return { html, linked }
 }
 
 // Keep the search index and clipboard verbatim. Only the short list preview

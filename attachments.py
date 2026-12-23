@@ -144,7 +144,7 @@ class Asset:
         return data, mime or "application/octet-stream"
 
 
-def collect(item, project, projects, visible=None):
+def collect(item, project, projects, visible=None, *, registered_home=None):
     """Use the same item order for compact history and individual downloads."""
     result = []
     uploads = upload_dir(project) if project is not None else None
@@ -174,8 +174,13 @@ def collect(item, project, projects, visible=None):
         image = picture or path.suffix.lower() in IMAGE_SUFFIXES
         roots = [uploads]
         # A thread's cwd selects its upload bucket, not a new file-serving root.
-        if not upload and project in projects.values():
-            roots += [STORE / "outbox", Path("/mnt/data"), project]
+        configured = not upload and project in projects.values()
+        # Explicit deliveries belong to the authorized chat even when a
+        # directory rename leaves its project registration out of date.
+        if configured or kind == "agentMessage":
+            roots.append(STORE / "outbox")
+        if configured:
+            roots += [Path("/mnt/data"), project]
             if image:
                 roots += [
                     *projects.values(),
@@ -184,6 +189,15 @@ def collect(item, project, projects, visible=None):
                     Path.home() / ".codex/attachments",
                     Path.home() / ".codex/generated_images",
                 ]
+        elif (
+            registered_home is not None
+            and image
+            and kind in ("imageView", "agentMessage")
+            and path.is_relative_to(project)
+        ):
+            # Walk from home so swapping a project ancestor for a
+            # symlink after registration cannot redirect the image read.
+            roots.append(registered_home)
         for root in roots:
             if not path.is_relative_to(root):
                 continue
@@ -196,12 +210,12 @@ def collect(item, project, projects, visible=None):
                 continue
             if root != uploads and any(SENSITIVE.search(p) for p in parts):
                 continue
-            existing = next((a for a in result if a.path == path), None)
-            if existing:
-                existing.image |= image
-            else:
-                result.append(Asset(path.name, image, path, root))
-            return True
+            for index, asset in enumerate(result, 1):
+                if asset.path == path:
+                    asset.image |= image
+                    return index
+            result.append(Asset(path.name, image, path, root))
+            return len(result)
         return False
 
     def inline(data, index=None, source=None, *, original=None):
@@ -264,15 +278,21 @@ def collect(item, project, projects, visible=None):
     elif kind == "agentMessage":
 
         def link(match):
-            raw = match[2] or match[3]
+            raw = match[2] or match[3].strip(" \t")
             if raw.startswith("//") or re.match(
                 r"^(?!sandbox:/)[a-zA-Z][\w+.-]*:", raw
             ):
                 return match[0]
             path = unquote(raw.removeprefix("sandbox:"))
-            if not (Path(path).is_absolute() or Path(path).suffix) or not local(path):
+            if not (Path(path).is_absolute() or Path(path).suffix):
                 return match[0]
-            return match[1] or "附件"
+            number = local(path)
+            if not number:
+                return match[0]
+            label = match[1] or "附件"
+            if result[number - 1].image:
+                return label
+            return f"[{label}](#attachment-{number})"
 
         text = item.get("text")
         if not isinstance(text, str):

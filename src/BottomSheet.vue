@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { X } from 'lucide-vue-next'
+import { ChevronDown, X } from 'lucide-vue-next'
 
-defineProps<{ title: string }>()
+defineProps<{ title: string; returnToChat?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement>()
 let start = 0
@@ -19,7 +19,7 @@ onMounted(() => dialog.value?.showModal())
     @cancel.prevent="emit('close')"
     @click.self="emit('close')"
   >
-    <div class="panel">
+    <div class="panel" :class="{ 'with-return': returnToChat }">
       <div
         class="grip"
         @pointerdown="drag"
@@ -42,6 +42,9 @@ onMounted(() => dialog.value?.showModal())
         </button>
       </header>
       <slot />
+      <button v-if="returnToChat" class="return-to-chat" @click="emit('close')">
+        返回对话 <ChevronDown />
+      </button>
     </div>
   </dialog>
 </template>
@@ -66,6 +69,12 @@ dialog::backdrop {
   height: 100%;
   max-height: 94dvh;
   padding: 0 10px env(safe-area-inset-bottom);
+}
+.panel.with-return {
+  padding-bottom: 0;
+}
+.return-to-chat {
+  margin-inline: -10px;
 }
 .grip {
   padding: 8px 0 4px;

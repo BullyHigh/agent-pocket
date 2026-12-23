@@ -14,7 +14,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import jwt
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -203,6 +203,11 @@ class TurnTarget(BaseModel):
     turn: str = Field(min_length=1, max_length=128)
 
 
+class Receipt(BaseModel):
+    id: UUID
+    revision: str
+
+
 class Decision(TurnTarget):
     token: UUID
     decision: str
@@ -227,8 +232,32 @@ class Run:
     message: dict | None = None
     done: bool = False
 
+    # One prefix generation per uninterrupted, append-only assistant message.
+    # Keep no replay log: the latest snapshot already contains all missed text.
+    prefix: str = ""
+
     def publish(self, msg):
+        old = self.message
+        if not (
+            old
+            and msg["role"] == "assistant"
+            and msg["text"].startswith(old["text"])
+            and dict(msg, text=old["text"]) == old
+        ):
+            self.prefix = uuid4().hex
         self.message = msg.copy()
+
+    def frame(self, base):
+        msg = self.message
+        text = msg["text"]
+        cursor = f"{self.prefix}.{len(text)}"
+        if base and msg["role"] == "assistant":
+            prefix, _, size = base.partition(".")
+            if prefix == self.prefix and re.fullmatch(r"[0-9]{1,10}", size):
+                offset = int(size)
+                if offset <= len(text):
+                    return {"base": base, "cursor": cursor, "append": text[offset:]}
+        return {"cursor": cursor, "item": msg}
 
 
 def digest(value):
@@ -243,7 +272,7 @@ class PageVersions:
     def __init__(self):
         self.versions = OrderedDict()
 
-    def reply(self, page, base):
+    def reply(self, page, base, append=False):
         fingerprints = [digest(item) for item in page["items"]]
         thread = page["thread"]
         version = digest([thread, page["next"], fingerprints])
@@ -253,16 +282,34 @@ class PageVersions:
         # Legacy turn pagination can return arbitrarily long pages.
         if len(fingerprints) <= 128:
             key = (thread["id"], version)
-            self.versions[key] = {fp: i for i, fp in enumerate(fingerprints)}
+            self.versions[key] = {
+                item["id"]: (i, fp, len(item["text"]))
+                for i, (item, fp) in enumerate(zip(page["items"], fingerprints))
+            }
             self.versions.move_to_end(key)
             if len(self.versions) > 64:
                 self.versions.popitem(last=False)
         if previous:
             # The new order is authoritative even if entries were removed,
             # edited in place, or rolled off the first page.
-            patch = [
-                previous.get(fp, item) for fp, item in zip(fingerprints, page["items"])
-            ]
+            patch = []
+            for fp, item in zip(fingerprints, page["items"]):
+                old = previous.get(item["id"])
+                if old:
+                    index, prior, size = old
+                    if prior == fp:
+                        patch.append(index)
+                        continue
+                    # Check the entire old item, including phase and attachments.
+                    if (
+                        append
+                        and item["role"] == "assistant"
+                        and size < len(item["text"])
+                        and digest(dict(item, text=item["text"][:size])) == prior
+                    ):
+                        patch.append({"index": index, "append": item["text"][size:]})
+                        continue
+                patch.append(item)
             return JSONResponse(
                 {
                     "thread": thread,
@@ -369,6 +416,7 @@ def create_app(cfg: Settings):
             "projects": list(cfg.projects),
             "writable": cfg.write,
             "canSetPermissions": cfg.write,
+            "canPredict": cfg.write,
             "hasCliIcon": CLI_ICON.is_file(),
             "scope": scope,
             "canCreateProject": can_create,
@@ -431,7 +479,9 @@ def create_app(cfg: Settings):
             raise HTTPException(502, "重置结果未确认，请刷新额度核对") from exc
 
     @app.get("/api/threads")
-    async def threads(search: str = "", project: str = "", cursor: str = ""):
+    async def threads(
+        search: str = "", project: str = "", cursor: str = "", fullText: bool = False
+    ):
         if project and project not in cfg.projects:
             raise HTTPException(404, "项目不存在")
         paths = (
@@ -441,25 +491,118 @@ def create_app(cfg: Settings):
         )
         unrestricted = cfg.all_chats and not project
         params = {"limit": 30, "sortKey": "recency_at"}
-        if not unrestricted:
-            params["cwd"] = paths
         if search:
             params["searchTerm"] = search
         if cursor:
             params["cursor"] = cursor
-        async with bridge.connect() as rpc:
+        snippets = {}
+        async with bridge.connect(experimental=fullText) as rpc:
+            if fullText and search.strip():
+                # thread/search has no cwd filter. Recheck every hit against
+                # the same account, project and source scope as the list.
+                try:
+                    hits = await rpc.call(
+                        "thread/search",
+                        sourceKinds=[],
+                        currentAccountOnly=cfg.all_chats,
+                        **params,
+                    )
+                except bridge.RpcError as exc:
+                    if exc.code in (-32601, -32600):
+                        raise HTTPException(501, "当前 Codex 不支持全文搜索") from exc
+                    raise
+                snippets = {
+                    hit["thread"]["id"]: hit["snippet"]
+                    for hit in hits["data"]
+                    if unrestricted or hit["thread"].get("cwd") in paths
+                }
+                if not snippets:
+                    return {"threads": [], "next": hits.get("nextCursor")}
+                params = {"includedThreadIds": list(snippets), "limit": len(snippets)}
+            if not unrestricted:
+                params["cwd"] = paths
             if cfg.all_chats:
                 page = await bridge.chat_list(rpc, **params)
             else:
                 page = await rpc.call("thread/list", sourceKinds=[], **params)
-        return {
-            "threads": [
-                bridge.describe(t, cfg.projects)
-                for t in page["data"]
-                if unrestricted or t.get("cwd") in paths
-            ],
-            "next": page.get("nextCursor"),
+        receipts = page.get("readStates") or {}
+        rows = {
+            t["id"]: bridge.describe(
+                dict(t, readState=receipts.get(t["id"])), cfg.projects
+            )
+            for t in page["data"]
+            if unrestricted or t.get("cwd") in paths
         }
+        if snippets:
+            return {
+                "threads": [
+                    dict(rows[k], snippet=v) for k, v in snippets.items() if k in rows
+                ],
+                "next": hits.get("nextCursor"),
+            }
+        return {"threads": list(rows.values()), "next": page.get("nextCursor")}
+
+    @app.post("/api/read-state")
+    async def mark_read(p: Receipt):
+        if not cfg.write:
+            raise HTTPException(403, "只读模式")
+        tid = str(p.id)
+        async with bridge.connect(experimental=True) as rpc:
+            t = await bridge.inspect_thread(
+                rpc, tid, cfg.projects, all_chats=cfg.all_chats
+            )
+            state = t.get("readState") or {}
+            if state.get("revision") != p.revision or not state.get("firstUnread"):
+                return {"marked": False}
+            await rpc.call(
+                "thread/readState/update",
+                threadId=tid,
+                expectedRevision=p.revision,
+                operation={"type": "read"},
+            )
+            return {"marked": True}
+
+    predictions = OrderedDict()
+
+    @app.post("/api/prediction")
+    async def prediction(p: TurnTarget):
+        if not cfg.write:
+            raise HTTPException(403, "只读模式")
+        tid = str(p.id)
+        key = (tid, p.turn)
+        async with bridge.connect(experimental=True) as rpc:
+            await bridge.inspect_thread(rpc, tid, cfg.projects, all_chats=cfg.all_chats)
+            turn = await bridge.latest(rpc, tid)
+            if not turn or turn["id"] != p.turn or turn["status"] != "completed":
+                return {"text": None}
+            if key in predictions:
+                return {"text": predictions[key]}
+            try:
+                async with asyncio.timeout(15):
+                    await rpc.call(
+                        "thread/prediction/request", threadId=tid, sourceTurnId=p.turn
+                    )
+                    while True:
+                        event = await rpc.event()
+                        data = event.get("params", {})
+                        if (
+                            event.get("method") == "thread/prediction/updated"
+                            and data.get("threadId") == tid
+                            and data.get("sourceTurnId") == p.turn
+                        ):
+                            result = data["result"]
+                            text = (
+                                result.get("text")
+                                if result["type"] == "completed"
+                                else None
+                            )
+                            break
+            except RPC_ERRORS:
+                return {"text": None}
+            predictions[key] = text
+            if len(predictions) > 64:
+                predictions.popitem(last=False)
+            return {"text": text}
 
     @app.get("/api/threads/{thread}")
     async def read(
@@ -475,7 +618,7 @@ def create_app(cfg: Settings):
             turn = await bridge.latest(rpc, tid)
             summary = bridge.describe(t, cfg.projects, turn)
             root = Path(t["cwd"])
-            data = await bridge.history(rpc, tid, cursor, root, catalog.downloads)
+            data = await bridge.history(rpc, tid, cursor, root, catalog)
             if not cursor:
                 if cfg.write:
                     if tid in compactions:
@@ -511,7 +654,11 @@ def create_app(cfg: Settings):
         page = dict(thread=summary, **data)
         if cursor:
             return page
-        return versions.reply(page, request.headers.get("x-page-version"))
+        return versions.reply(
+            page,
+            request.headers.get("x-page-version"),
+            append=request.headers.get("x-page-append") == "1",
+        )
 
     @app.get("/api/threads/{thread}/agent")
     async def agent(thread: UUID, task: str, turn: str = ""):
@@ -556,7 +703,7 @@ def create_app(cfg: Settings):
                 rpc, tid, cfg.projects, all_chats=cfg.all_chats
             )
             root = Path(t["cwd"])
-            asset = await bridge.media(rpc, tid, item, index, root, catalog.downloads)
+            asset = await bridge.media(rpc, tid, item, index, root, catalog)
         data, mime = await asyncio.to_thread(asset.read)
         disposition = "attachment" if download or not asset.image else "inline"
         return Response(
@@ -848,13 +995,22 @@ def create_app(cfg: Settings):
             await ws.close(code=1008)
             return
         await ws.accept()
+        incremental = ws.query_params.get("delta") == "1"
+        base = ws.query_params.get("since") if incremental else None
         last = None
         try:
             while time.time() < expiry:
                 run = active.get(tid)
                 msg = run.message if run else None
-                if msg is not last:
-                    await ws.send_json(msg)
+                if msg is not last or (msg is None and base):
+                    if incremental and msg is not None:
+                        frame = run.frame(base)
+                        base = frame["cursor"]
+                        await ws.send_json(frame)
+                    else:
+                        # A turn may have finished while the client was offline.
+                        base = None
+                        await ws.send_json(msg)
                     last = msg
                 try:
                     if (await asyncio.wait_for(ws.receive(), 0.12))[

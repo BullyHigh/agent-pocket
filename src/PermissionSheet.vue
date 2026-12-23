@@ -27,18 +27,12 @@ const selected = computed(() => staged.value
   ? presetName(props.choice.sandbox, props.choice.approval)
   : props.currentPreset)
 
-function confirmFullAccess(automatic: boolean) {
-  const warning = automatic ? '无需再向你申请审批。' : ''
-  return confirm('Codex 可修改工作区外的文件并访问网络。' + warning + '后续轮次也可能沿用。确认切换？')
-}
 function select(choice: PermissionChoice) {
-  if (choice.sandbox === 'dangerFullAccess' && !confirmFullAccess(choice.approval === 'never')) return
   emit('change', { ...choice })
   expanded.value = false
 }
 function choose<K extends keyof PermissionChoice>(field: K, key: PermissionChoice[K]) {
   const value = props.choice[field] === key ? undefined : key
-  if (value === 'dangerFullAccess' && !confirmFullAccess(props.choice.approval === 'never')) return
   emit('change', { ...props.choice, [field]: value })
 }
 </script>
