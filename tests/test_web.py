@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from uuid import uuid4
 
 import pytest
@@ -9,9 +10,11 @@ from fastapi.testclient import TestClient
 from websockets.sync.server import unix_serve
 
 import bridge
+import live_cli
 import permissions
 import projects
 import rollout
+import server
 from server import ROOT, Settings, create_app
 
 ORIGIN = "http://127.0.0.1:8787"
@@ -1589,6 +1592,53 @@ def test_queue_survives_client_restart_and_temporary_list_failure(fake):
         )
 
 
+def test_nested_cli_workers_are_scoped_to_live_terminal(fake, monkeypatch, tmp_path):
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    monkeypatch.setattr(live_cli, "PROC", proc)
+    (proc / "stat").write_text("btime 100\n")
+
+    def worker(pid, call, tid=ID):
+        folder = proc / str(pid)
+        folder.mkdir()
+        (folder / "stat").write_text(f"{pid} (codex) " + "0 " * 19 + "10")
+        (folder / "comm").write_text("codex\n")
+        (folder / "environ").write_bytes(
+            f"CODEX_THREAD_ID={tid}\0CODEX_TOOL_CALL_ID={call}\0OTHER=hidden-value\0".encode()
+        )
+        (folder / "cmdline").write_bytes(
+            f"/bin/codex\0exec\0-m\0example\0任务 {pid}\npassword=hidden-value\0".encode()
+        )
+        return folder
+
+    first = worker(11, "wrap")
+    worker(12, "wrap")
+    worker(13, "wrap", "other")
+    worker(14, "finished")
+    worker(15, "direct")
+    fake["terminals"] = [
+        {"itemId": "wrap", "command": "python3 research.py"},
+        {"itemId": "direct", "command": "codex exec '直接调用'"},
+    ]
+    with client(write=False) as c:
+        url = f"/api/threads/{ID}"
+        tasks = c.get(url).json()["thread"]["tasks"]
+        assert len(tasks) == 3 and all(t["agent"] for t in tasks)
+        assert any(t["id"] == "direct" for t in tasks)
+        assert "hidden-value" not in str(tasks)
+        task = next(t for t in tasks if t["preview"].startswith("任务 11"))
+        assert task["terminalId"] == "wrap"
+        detail = c.get(url + "/agent", params={"task": task["id"]}).json()
+        assert "任务 11" in detail["input"] and "hidden-value" not in str(detail)
+        (first / "stat").write_text("11 (codex) " + "0 " * 19 + "20")
+        assert c.get(url + "/agent", params={"task": task["id"]}).status_code == 404
+        fake["terminals"].clear()
+        assert c.get(url + "/agent", params={"task": task["id"]}).status_code == 404
+        monkeypatch.setattr(live_cli, "PROC", tmp_path / "missing")
+        fake["terminals"] = [{"itemId": "shell", "command": "python3 task.py"}]
+        assert not c.get(url).json()["thread"]["tasks"][0]["agent"]
+
+
 def test_running_tasks_scoped_and_independent_of_chat_history(fake):
     child = {
         "id": "child",
@@ -1703,16 +1753,43 @@ def test_compact_uses_native_request(fake, outcome):
         assert "turn/start" not in fake["calls"]
 
 
-def test_compact_rejects_readonly_busy_stale_and_unlisted(fake):
+@pytest.mark.parametrize("lost_scope", [False, True])
+def test_compact_queued_once_until_thread_idle(fake, monkeypatch, lost_scope):
+    monkeypatch.setattr(server, "COMPACT_POLL_SECONDS", 0.02)
+    fake["busy"] = True
+    url = f"/api/threads/{ID}"
+    with client(all_chats=True) as c:
+        for _ in range(2):
+            result = c.post(
+                "/api/compact", json={"id": ID, "turn": "turn"}, headers=HEADERS
+            )
+            assert result.json() == {"status": "queued"}
+        assert c.get(url).json()["thread"]["compact"] == "queued"
+        assert "thread/resume" not in fake["calls"]
+        assert "thread/compact/start" not in fake["calls"]
+        if lost_scope:
+            fake["cwd"] = "/elsewhere"
+        fake.update(busy=False, turn="next")
+        for _ in range(100):
+            time.sleep(0.02)
+            if c.get(url).json()["thread"]["compact"] == (
+                "failed" if lost_scope else "completed"
+            ):
+                break
+        else:
+            pytest.fail("queued compaction did not settle")
+        assert fake["calls"].count("thread/compact/start") == (0 if lost_scope else 1)
+        assert "turn/start" not in fake["calls"]
+
+
+def test_compact_rejects_readonly_stale_and_unlisted(fake):
     def post():
         return c.post("/api/compact", json={"id": ID, "turn": "turn"}, headers=HEADERS)
 
     with client(write=False) as c:
         assert post().status_code == 403
     with client(all_chats=True) as c:
-        fake["busy"] = True
-        assert post().status_code == 409
-        fake.update(busy=False, turn="different")
+        fake.update(busy=True, turn="different")
         assert post().status_code == 409
         fake.update(turn="turn", listed=False)
         assert post().status_code == 404

@@ -28,6 +28,16 @@ const emit = defineEmits<{
 const report = ref(props.cached)
 const contextUsage = ref<ContextUsage | null>()
 const compactNotice = ref('')
+const compactMessages = {
+  queued: '已排队，会话空闲后自动压缩，可关闭页面。',
+  running: '正在压缩上下文…',
+  completed: '上下文已压缩',
+  failed: '压缩未完成',
+  unknown: '压缩结果待确认，请稍后刷新',
+}
+const statusMessage = computed(() =>
+  props.thread?.compact ? compactMessages[props.thread.compact] : compactNotice.value,
+)
 const contextFailed = ref(false)
 const space = computed(() => {
   const usage = contextUsage.value
@@ -55,15 +65,14 @@ async function readContext() {
     if (e instanceof ApiError && [401, 403].includes(e.code)) emit('denied', e)
   }
 }
-watch([() => props.thread?.latest, () => props.thread?.state, () => props.compacting],
+watch([() => props.thread?.latest, () => props.thread?.state, () => props.compacting, () => props.thread?.compact],
   () => void readContext(), { immediate: true })
 async function runCompact() {
   if (!props.compact || !props.canCompact || !props.thread?.latest) return
   compactNotice.value = ''
   try {
     const { status } = await props.compact(props.thread.id, props.thread.latest)
-    compactNotice.value = status === 'completed' ? '上下文已压缩'
-      : status === 'failed' ? '压缩未完成' : '压缩结果待确认，请稍后刷新'
+    if (status !== 'queued' && status !== 'running') compactNotice.value = compactMessages[status]
   } catch (e) {
     if (e instanceof ApiError && [401, 403].includes(e.code)) emit('denied', e)
     compactNotice.value = e instanceof ApiError && e.code === 409
@@ -234,9 +243,9 @@ onMounted(() => refresh())
             :disabled="!canCompact"
             aria-label="压缩上下文 /compact"
             @click="runCompact()"
-          >{{ compacting ? '压缩中…' : '压缩 /compact' }}</button>
+          >{{ thread.compact === 'queued' ? '压缩已排队' : compacting ? '压缩中…' : thread.turn ? '排队压缩 /compact' : '压缩 /compact' }}</button>
         </div>
-        <small v-if="compactNotice" role="status">{{ compactNotice }}</small>
+        <small v-if="statusMessage" role="status">{{ statusMessage }}</small>
       </div>
       <button v-if="canSetPermissions" class="line setting" @click="emit('permissions')">
         <span><Shield /> 权限模式</span><span>{{ permission }}<ChevronRight /></span>

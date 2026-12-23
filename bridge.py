@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from websockets.asyncio.client import unix_connect
 
 import attachments
+from live_cli import live_tasks
 from permissions import MODES, approval_mode
 from projection import (
     agent_text,
@@ -19,7 +20,6 @@ from projection import (
     cli_detail,
     command_detail,
     project_item,
-    terminal_tasks,
 )
 
 SOCKET = (
@@ -316,17 +316,36 @@ async def check_idle(rpc, tid, projects, *, all_chats):
     return t
 
 
-async def start_compact(rpc, tid, expected, projects, *, all_chats):
-    thread = await check_idle(rpc, tid, projects, all_chats=all_chats)
-    # Resume subscribes this connection to events, also for an unloaded chat.
-    result = await rpc.call("thread/resume", threadId=tid, excludeTurns=True)
-    if result["thread"]["id"] != tid or result["cwd"] != thread["cwd"]:
+def _compact_ready(thread, turn):
+    if thread["status"]["type"] == "active" or turn["status"] == "inProgress":
+        return False
+    if (
+        thread["status"]["type"] not in ("idle", "notLoaded")
+        or thread.get("canAcceptDirectInput") is False
+    ):
+        raise HTTPException(409, "会话暂时无法压缩。")
+    return True
+
+
+async def try_compact(rpc, thread, turn, projects, *, all_chats):
+    # A native compact interrupts an active turn, even between tool calls.
+    # Check again after resume, which also subscribes us to completion events.
+    if not _compact_ready(thread, turn):
+        return False
+    tid = thread["id"]
+    resumed = await rpc.call("thread/resume", threadId=tid, excludeTurns=True)
+    current = await inspect_thread(rpc, tid, projects, all_chats=all_chats)
+    if (
+        resumed["thread"]["id"] != tid
+        or resumed["cwd"] != thread["cwd"]
+        or current["cwd"] != thread["cwd"]
+    ):
         raise HTTPException(409, "会话配置已改变，未压缩。")
-    await check_idle(rpc, tid, projects, all_chats=all_chats)
-    turn = await latest(rpc, tid)
-    if not turn or turn["id"] != expected or turn["status"] == "inProgress":
-        raise HTTPException(409, "会话已更新，请核对后重试。")
+    recent = await latest(rpc, tid)
+    if not recent or recent["id"] != turn["id"] or not _compact_ready(current, recent):
+        return False
     await rpc.call("thread/compact/start", threadId=tid)
+    return True
 
 
 async def compact_result(rpc, tid, previous):
@@ -343,11 +362,11 @@ async def compact_result(rpc, tid, previous):
                     continue
                 if method == "turn/completed":
                     turn = p["turn"]
-                    if turn["id"] == previous:
+                    if turn["id"] != compact_turn:
                         continue
                     if turn["status"] in ("failed", "interrupted"):
                         return "failed"
-                    return "completed" if turn["id"] == compact_turn else "unknown"
+                    return "completed" if turn["status"] == "completed" else "unknown"
                 if not p.get("turnId") or p["turnId"] == previous:
                     continue
                 if method == "thread/compacted":
@@ -417,6 +436,7 @@ async def _rows(rpc, method, **params):
 async def running_tasks(rpc, tid, projects, *, all_chats=False):
     """Current terminals and direct children, independent of history pages."""
     tasks = {}
+    terminals = []
     # These methods are optional on older servers. Bound the extra wait and
     # let one source report even if the other is unavailable.
     try:
@@ -424,11 +444,12 @@ async def running_tasks(rpc, tid, projects, *, all_chats=False):
             async for row in _rows(
                 rpc, "thread/backgroundTerminals/list", threadId=tid, limit=100
             ):
-                for task in terminal_tasks(row):
-                    tasks[task["id"]] = task
+                terminals.append(row)
     except (RpcError, TimeoutError):
         pass
 
+    for task in await asyncio.to_thread(live_tasks, tid, terminals):
+        tasks[task["id"]] = task
     paths = set(map(str, projects.values()))
     try:
         async with asyncio.timeout(1):
@@ -460,6 +481,16 @@ async def running_tasks(rpc, tid, projects, *, all_chats=False):
 
 async def agent_detail(rpc, tid, task, turn, projects, *, all_chats=False):
     await inspect_thread(rpc, tid, projects, all_chats=all_chats)
+    if task.startswith("proc/"):
+        rows = [
+            row
+            async for row in _rows(
+                rpc, "thread/backgroundTerminals/list", threadId=tid, limit=100
+            )
+        ]
+        if data := await asyncio.to_thread(live_tasks, tid, rows, task):
+            return data
+        raise HTTPException(404, "进程已结束或无法读取")
     if task.startswith("agent/"):
         child_id = task.removeprefix("agent/")
         child = await _read_thread(rpc, child_id)

@@ -40,6 +40,7 @@ export interface PermissionChoice {
 }
 export const defaultChoice = { model: 'gpt-6.3-astra', effort: 'high' }
 export interface RunningTask {
+  terminalId?: string
   id: string
   name: string
   agent: boolean
@@ -85,6 +86,7 @@ export interface Thread {
   turn?: string
   turnStartedAt?: number | null
   latest?: string
+  compact?: CompactStatus
   tasks?: RunningTask[]
   inserts?: Insertion[]
   sandbox?: string
@@ -187,7 +189,7 @@ export interface Submit extends PermissionChoice {
   choice?: ModelChoice
 }
 export type ContextUsage = { used: number; limit: number }
-export type CompactStatus = 'completed' | 'failed' | 'unknown'
+export type CompactStatus = 'queued' | 'running' | 'completed' | 'failed' | 'unknown'
 export interface Client {
   context(id: string): Promise<ContextUsage | null>
   compact(id: string, turn: string): Promise<{ status: CompactStatus }>

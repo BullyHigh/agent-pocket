@@ -31,6 +31,7 @@ import rollout
 from approvals import Inbox
 from permissions import Permissions
 
+COMPACT_POLL_SECONDS = 3
 LOG = logging.getLogger("codexweb")
 ROOT = Path(__file__).resolve().parent
 CLI_ICON = Path.home() / ".config/agent-pocket/codex.png"
@@ -320,7 +321,8 @@ def create_app(cfg: Settings):
             inserts.popitem(last=False)
 
     active: dict[str, Run] = {}
-    compacting = set()
+    compactions: dict[str, str] = {}
+    compact_results = OrderedDict()
     inboxes: dict[tuple[str, str], Inbox] = {}
     requests: dict[UUID, Run] = {}
     jobs = set()
@@ -476,6 +478,12 @@ def create_app(cfg: Settings):
             data = await bridge.history(rpc, tid, cursor, root, catalog.downloads)
             if not cursor:
                 if cfg.write:
+                    if tid in compactions:
+                        summary["compact"] = compactions[tid]
+                    elif tid in compact_results:
+                        status, expires = compact_results[tid]
+                        if expires > time.monotonic():
+                            summary["compact"] = status
                     summary["queue"] = await bridge.queued(rpc, tid, root)
                 if t["status"]["type"] != "notLoaded":
                     summary["tasks"] = await bridge.running_tasks(
@@ -578,7 +586,7 @@ def create_app(cfg: Settings):
                         remember_insert(p, message)
                         run.ready.set_result((200, result))
                         return
-                    if str(p.id) in active or str(p.id) in compacting:
+                    if str(p.id) in active or str(p.id) in compactions:
                         raise HTTPException(409, "仍有任务运行，请核对进度。")
                     if not p.id and catalog.selected(p.project) != paths.get(p.project):
                         raise HTTPException(409, "项目已变化，请重新选择目录。")
@@ -743,6 +751,44 @@ def create_app(cfg: Settings):
             )
         return await asyncio.to_thread(rollout.context_usage, t)
 
+    async def compact_when_idle(tid, cwd):
+        status = "failed"
+        try:
+            while True:
+                await asyncio.sleep(COMPACT_POLL_SECONDS)
+                if tid in active:
+                    continue
+                async with bridge.connect() as rpc:
+                    thread = await bridge.inspect_thread(
+                        rpc, tid, cfg.projects, all_chats=cfg.all_chats
+                    )
+                    if thread["cwd"] != cwd:
+                        return
+                    if thread["status"]["type"] == "active":
+                        continue
+                    async with start_lock:
+                        turn = await bridge.latest(rpc, tid)
+                        if not turn:
+                            return
+                        if not await bridge.try_compact(
+                            rpc, thread, turn, cfg.projects, all_chats=cfg.all_chats
+                        ):
+                            continue
+                        compactions[tid] = "running"
+                    status = await bridge.compact_result(rpc, tid, turn["id"])
+                    return
+        except HTTPException:
+            return
+        except RPC_ERRORS as exc:
+            # A lost acknowledgement must not submit a second native request.
+            LOG.warning("Queued compaction error %s", type(exc).__name__)
+            status = "unknown"
+        finally:
+            del compactions[tid]
+            compact_results[tid] = (status, time.monotonic() + 60)
+            if len(compact_results) > 128:
+                compact_results.popitem(last=False)
+
     @app.post("/api/compact")
     async def compact(p: TurnTarget):
         if not cfg.write:
@@ -750,16 +796,28 @@ def create_app(cfg: Settings):
         tid = str(p.id)
         async with bridge.connect() as rpc:
             async with start_lock:
-                if tid in active or tid in compacting:
-                    raise HTTPException(409, "会话正忙，请稍后重试。")
-                await bridge.start_compact(
-                    rpc, tid, p.turn, cfg.projects, all_chats=cfg.all_chats
+                thread = await bridge.inspect_thread(
+                    rpc, tid, cfg.projects, all_chats=cfg.all_chats
                 )
-                compacting.add(tid)
+                if tid in compactions:
+                    return {"status": compactions[tid]}
+                turn = await bridge.latest(rpc, tid)
+                if not turn or turn["id"] != p.turn:
+                    raise HTTPException(409, "会话已更新，请核对后重试。")
+                compact_results.pop(tid, None)
+                if tid in active or not await bridge.try_compact(
+                    rpc, thread, turn, cfg.projects, all_chats=cfg.all_chats
+                ):
+                    compactions[tid] = "queued"
+                    task = asyncio.create_task(compact_when_idle(tid, thread["cwd"]))
+                    jobs.add(task)
+                    task.add_done_callback(jobs.discard)
+                    return {"status": "queued"}
+                compactions[tid] = "running"
             try:
                 return {"status": await bridge.compact_result(rpc, tid, p.turn)}
             finally:
-                compacting.discard(tid)
+                del compactions[tid]
 
     @app.post("/api/stop")
     async def stop(p: TurnTarget):

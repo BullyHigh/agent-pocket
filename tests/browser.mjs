@@ -201,7 +201,8 @@ try {
   await page.getByRole('dialog').waitFor({ state: 'hidden' })
   await page.getByLabel('设置', { exact: true }).click()
   await page.getByText('剩余 76%').waitFor()
-  assert.equal(await page.getByText(/已用/).count(), 0)
+  await page.getByText('已用 40%').waitFor()
+  assert.equal(await page.locator('.usage').getByText(/已用/).count(), 0)
   assert.deepEqual(
     await page.locator('progress').evaluateAll((bars) => bars.map((b) => b.value)),
     [76, 59],
@@ -531,6 +532,7 @@ try {
   const actions = []
   let unavailable = false
   let withCards = true
+  let compactState
   let used = 6
   const resets = []
   let finishReset
@@ -544,6 +546,12 @@ try {
       return r.fulfill({
         json: { projects: ['example-project'], writable: true, scope: 'test' },
       })
+    if (path.endsWith('/context')) return r.fulfill({ json: { used: 94, limit: 100 } })
+    if (path === '/api/compact') {
+      assert.deepEqual(r.request().postDataJSON(), { id: targetId, turn: 't' })
+      compactState = 'queued'
+      return r.fulfill({ json: { status: compactState } })
+    }
     if (path === '/api/usage/reset') {
       assert.equal(r.request().method(), 'POST')
       resets.push(r.request().postDataJSON())
@@ -584,6 +592,8 @@ try {
           state: 'active',
           project: 'example-project',
           turn: 't',
+          latest: 't',
+          compact: compactState,
           tasks: [
             { id: 'a', name: 'DeepSeek', agent: true, info: 'Codex CLI · 只读' },
             { id: 'b', name: 'python', agent: false },
@@ -603,6 +613,10 @@ try {
   )
   await manage.getByLabel('设置', { exact: true }).click()
   await manage.getByText('剩余 94%').waitFor()
+  const queueCompact = manage.getByLabel('压缩上下文 /compact')
+  await queueCompact.click()
+  await manage.getByText('压缩已排队').waitFor()
+  assert.ok(await queueCompact.isDisabled())
   await manage.getByRole('button', { name: '重置卡 2 张' }).click()
   await manage.getByText(/2 张卡暂未提供有效期/).waitFor()
   withCards = false
@@ -1373,6 +1387,14 @@ try {
   if (process.env.SHOTS)
     await real.screenshot({ path: process.env.SHOTS + '/tasks.png' })
   await commands.click()
+  // A wrapper in the transcript should not reappear as Bash while its
+  // individual workers are present in the background terminal list.
+  thread.tasks = ['甲', '乙'].map((name, i) => ({
+    id: 'proc/' + i + '-123/c', terminalId: 'c', name, agent: true,
+  }))
+  await real.clock.fastForward(3100)
+  await tasks.getByRole('button', { name: /Bash/ }).waitFor({ state: 'hidden' })
+  await agents.waitFor()
   thread.tasks = []
   await real.clock.fastForward(3000)
   await tasks.getByRole('button', { name: /Bash.*1/ }).waitFor()

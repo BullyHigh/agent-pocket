@@ -324,10 +324,12 @@ const active = computed(
     current.value?.state === 'active' || current.value?.state === 'attention',
 )
 const compactingThreads = ref(new Set<string>())
-const compacting = computed(() => compactingThreads.value.has(id.value))
+const compacting = computed(() =>
+  compactingThreads.value.has(id.value) || current.value?.compact === 'running',
+)
 const canCompact = computed(() =>
-  config.value.writable && online.value && !active.value && !busy.value &&
-  !loading.value && !pending.value && !compacting.value && !!current.value?.latest,
+  config.value.writable && online.value && current.value?.compact !== 'queued' && !busy.value &&
+  !loading.value && !compacting.value && !!current.value?.latest,
 )
 async function compact(target: string, turn: string) {
   if (!canCompact.value || target !== id.value || current.value?.latest !== turn)
@@ -369,6 +371,7 @@ const runningTasks = computed(() => {
   if (!thread || !online.value || loading.value) return []
   const tasks = new Map((thread.tasks || []).map((task) => [task.id, task]))
   if (!thread.turn || !active.value) return [...tasks.values()]
+  const wrappers = new Set(thread.tasks?.map((task) => task.terminalId))
   const prefix = thread.turn + '/'
   const latest = snapshots.get(thread.id)?.items ?? items.value
   const commands = new Map(
@@ -383,6 +386,7 @@ const runningTasks = computed(() => {
   for (const m of commands.values()) {
     if (m.status !== 'inProgress' || !m.id.startsWith(prefix)) continue
     const key = m.id.slice(prefix.length)
+    if (wrappers.has(key)) continue
     if (m.batch) {
       tasks.delete(key)
       for (const entry of m.batch)
@@ -534,7 +538,7 @@ const pendingAgents = computed<Map<string, PendingAgent>>((previous) => {
   if (!thread || loading.value) return agents
   if (pending.value) return previous ?? agents
   for (const task of thread.tasks ?? []) {
-    if (!task.agent) continue
+    if (!task.agent || task.terminalId) continue
     const prior = previous?.get(task.id)
     if (prior) agents.set(task.id, { ...prior, task })
     else if (thread.turn && active.value)
@@ -1314,6 +1318,7 @@ function resume(event?: Event) {
       !online.value ||
       active.value ||
       live.value ||
+      current.value?.compact ||
       current.value?.queue?.count ||
       current.value?.tasks?.length ||
       Date.now() - syncedAt.value >= 30_000)
