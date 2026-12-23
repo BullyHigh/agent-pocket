@@ -842,34 +842,6 @@ watch([unread, syncedAt], async ([revision]) => {
   }
 }, { flush: 'post' })
 
-const suggestion = ref('')
-const predictTurn = computed(() => {
-  const t = current.value
-  return config.value.canPredict && online.value && !loading.value &&
-    t?.state === 'completed' && t.latest && !t.queue?.count && !t.compact &&
-    !busy.value && !draft.value && !files.value.length && !findMessage.value
-    ? t.latest : ''
-})
-watch([id, predictTurn], ([target, turn], _, cleanup) => {
-  suggestion.value = ''
-  if (!turn || !api.prediction) return
-  let stale = false
-  const timer = window.setTimeout(async () => {
-    if (document.hidden || !api.prediction) return
-    try {
-      const { text } = await api.prediction(target, turn)
-      if (!stale && text) suggestion.value = text.trim()
-    } catch (e) {
-      if (!stale && denied(e)) problem(e)
-    }
-  }, 400)
-  cleanup(() => { stale = true; clearTimeout(timer) })
-})
-function acceptSuggestion() {
-  if (!predictTurn.value || !suggestion.value) return
-  draft.value = suggestion.value
-  nextTick(() => { resize(); input.value?.focus() })
-}
 let refreshAfterPaging = false
 let indexing: { id: string; delays: number[] } | undefined
 // The network may lag behind the window. Retry a transport failure just
@@ -1351,7 +1323,7 @@ function viewportChanged() {
   // Ignore the smaller changes caused by Chrome's address bar.
   keyboardOpen.value =
     navigator.maxTouchPoints > 0 && fullHeight - innerHeight > 120
-  // A suggestion strip may disappear and reappear for every dictated phrase.
+  // The keyboard candidate bar may disappear and reappear for every dictated phrase.
   // Keep the smaller reading area until the keyboard closes or changes size.
   const node = feed.value
   if (keyboardOpen.value && node && document.activeElement === input.value) {
@@ -1970,11 +1942,7 @@ onBeforeUnmount(() => {
         ><ChevronDown />
       </button>
       <small v-if="storageError">本机存储不可用，草稿暂时只保留在当前页面</small>
-      <button class="prompt-hint" v-if="findMessage" @click="findMessage = ''">正在定位消息 · 取消</button>
-      <button class="prompt-hint" v-else-if="suggestion && predictTurn"
-        aria-label="采用 Codex 输入建议" @click="acceptSuggestion">
-        <span>建议</span>{{ suggestion }}
-      </button>
+      <button class="search-progress" v-if="findMessage" @click="findMessage = ''">正在定位消息 · 取消</button>
       <div class="composer" v-if="config.writable && id">
         <!-- 独立的点击区域，避免手机浏览器把边框上的轻触转给相邻按钮。 -->
         <div

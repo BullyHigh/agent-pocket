@@ -2181,7 +2181,7 @@ try {
   await phone.route('**/api/**', async (r) => {
     const u = new URL(r.request().url())
     if (u.pathname === '/api/config') return r.fulfill({ json: {
-      projects: ['project', 'other'], writable: true, scope: identityKey, canPredict: true,
+      projects: ['project', 'other'], writable: true, scope: identityKey,
     } })
     if (u.pathname === '/api/threads') {
       const full = u.searchParams.get('fullText')
@@ -2192,7 +2192,6 @@ try {
       readMarks.push(r.request().postDataJSON())
       return r.fulfill({ json: { marked: true } })
     }
-    if (u.pathname === '/api/prediction') return r.fulfill({ json: { text: '继续核对清单' } })
     if (u.pathname === '/api/send') {
       sent.push(r.request().postDataJSON().text)
       return r.fulfill({ json: { id: known.id, turn: 'latest' } })
@@ -2206,18 +2205,13 @@ try {
     return r.fulfill({ json: { thread: { ...known, latest: 'recent' }, items: [answer] } })
   })
   const editor = phone.getByLabel('消息', { exact: true })
-  const hint = phone.getByLabel('采用 Codex 输入建议')
   const phoneList = phone.getByLabel('切换会话', { exact: true })
   const phoneUrl = root + '#/' + known.id
   await phone.goto(phoneUrl)
-  await hint.click()
-  assert.equal(await editor.inputValue(), '继续核对清单')
-  assert.deepEqual(sent, [])
   await editor.fill('未发的文字😀')
   await phone.reload()
   await phone.getByText('旧的回复').waitFor()
   assert.equal(await editor.inputValue(), '未发的文字😀')
-  assert.equal(await hint.count(), 0)
   await phoneList.click()
   await phone.getByLabel('未读', { exact: true }).waitFor()
   await phone.getByRole('searchbox').fill('望远镜')
@@ -2233,16 +2227,18 @@ try {
   assert.equal(await phone.getByLabel('未读', { exact: true }).count(), 0)
   await phone.locator('.row').filter({ hasText: known.title }).click()
   await phone.getByLabel('发送', { exact: true }).click()
-  await editor.evaluate((el) => el.blur())
-  await hint.waitFor()
+  await phone.waitForFunction(() => {
+    const field = document.querySelector('.composer textarea')
+    return field && !field.readOnly && !field.value
+  })
   assert.deepEqual(sent, ['未发的文字😀'])
   await phone.reload()
-  await hint.waitFor()
+  await phone.getByText('旧的回复').waitFor()
   assert.equal(await editor.inputValue(), '')
   await editor.fill('身份隔离')
   identityKey = 'changed'
   await phone.reload()
-  await hint.waitFor()
+  await phone.getByText('旧的回复').waitFor()
   assert.equal(await editor.inputValue(), '')
   await phoneList.click()
   await phone.getByText('新建', { exact: true }).click()
@@ -2251,7 +2247,7 @@ try {
   await phone.getByLabel('工作目录', { exact: true }).waitFor()
   assert.equal(await editor.inputValue(), '新建草稿')
   await phone.close()
-  console.log('Native receipts, scoped drafts, predictions and cross-thread search OK')
+  console.log('Native receipts, scoped drafts and cross-thread search OK')
 
   // Hold config until the thread arrives, then reject config. There must
   // be no serial wait and no early render of the speculative result.

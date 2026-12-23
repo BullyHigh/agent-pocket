@@ -903,7 +903,7 @@ footer.welcome {
   box-shadow: 0 1px 3px #1423481a;
 }
 .snippet,
-.prompt-hint {
+.search-progress {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -918,14 +918,10 @@ footer.welcome {
   color: var(--muted);
   margin: 4px 0;
 }
-.prompt-hint {
+.search-progress {
   background: white;
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 6px 10px;
   margin-bottom: 5px;
-}
-.prompt-hint span {
-  color: var(--accent);
-  margin-right: 6px;
 }
