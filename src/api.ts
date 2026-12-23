@@ -4,7 +4,6 @@ export interface Config {
   unregistered?: Record<string, string>
   writable: boolean
   canSetPermissions?: boolean
-  canPredict?: boolean
   hasCliIcon?: boolean
   scope: string
 }
@@ -219,7 +218,6 @@ export interface Client {
     fullText?: boolean,
   ): Promise<{ threads: Thread[]; next?: string }>
   markRead?(id: string, revision: string): Promise<{ marked: boolean }>
-  prediction?(id: string, turn: string): Promise<{ text: string | null }>
   read(id: string, cursor?: string, base?: Page, checkPermission?: boolean): Promise<Page>
   agent(id: string, task: string, turn: string): Promise<AgentDetail>
   command(id: string, item: string): Promise<CommandDetail>
@@ -318,7 +316,6 @@ const real: Client = {
   list: (search, project, cursor, fullText) =>
     get('threads?' + new URLSearchParams({ search, project, cursor, ...(fullText ? { fullText: 'true' } : {}) })),
   markRead: (id, revision) => get('read-state', { id, revision }),
-  prediction: (id, turn) => get('prediction', { id, turn }),
   read: readPage,
   agent: (id, task, turn) =>
     get('threads/' + encodeURIComponent(id) + '/agent?' + new URLSearchParams({ task, turn })),

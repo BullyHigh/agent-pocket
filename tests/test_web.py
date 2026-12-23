@@ -146,25 +146,6 @@ def fake(tmp_path, monkeypatch):
                 state["mark"] = params
                 state["receipt"] = {"revision": "read", "firstUnread": None}
                 result = {"readState": state["receipt"]}
-            if method == "thread/prediction/request":
-                for source in ["stale", params["sourceTurnId"]]:
-                    ws.send(
-                        json.dumps(
-                            {
-                                "method": "thread/prediction/updated",
-                                "params": {
-                                    "threadId": ID,
-                                    "sourceTurnId": source,
-                                    "result": {
-                                        "type": "completed",
-                                        "text": "试试预览"
-                                        if source == "turn"
-                                        else "错误建议",
-                                    },
-                                },
-                            }
-                        )
-                    )
             if method == "thread/read":
                 result = {
                     "readState": state.get("receipt"),
@@ -550,27 +531,6 @@ def test_native_search_and_receipts(fake):
         assert mark("new").status_code == 404
     with client(write=False) as c:
         assert mark("new").status_code == 403
-
-
-def test_prediction_only_uses_latest_completed_turn(fake):
-    def predict(turn="turn"):
-        return c.post("/api/prediction", headers=HEADERS, json={"id": ID, "turn": turn})
-
-    with client() as c:
-        assert predict("old").json()["text"] is None
-        fake["busy"] = True
-        assert predict().json()["text"] is None
-        fake["busy"] = False
-        assert predict().json()["text"] == "试试预览"
-        assert predict().json()["text"] == "试试预览"
-        assert fake["calls"].count("thread/prediction/request") == 1
-        assert (
-            "thread/resume" not in fake["calls"] and "turn/start" not in fake["calls"]
-        )
-        fake["cwd"] = "/other"
-        assert predict().status_code == 404
-    with client(write=False) as c:
-        assert predict().status_code == 403
 
 
 def test_list_uses_conversation_time(fake):

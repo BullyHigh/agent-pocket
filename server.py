@@ -416,7 +416,6 @@ def create_app(cfg: Settings):
             "projects": list(cfg.projects),
             "writable": cfg.write,
             "canSetPermissions": cfg.write,
-            "canPredict": cfg.write,
             "hasCliIcon": CLI_ICON.is_file(),
             "scope": scope,
             "canCreateProject": can_create,
@@ -561,48 +560,6 @@ def create_app(cfg: Settings):
                 operation={"type": "read"},
             )
             return {"marked": True}
-
-    predictions = OrderedDict()
-
-    @app.post("/api/prediction")
-    async def prediction(p: TurnTarget):
-        if not cfg.write:
-            raise HTTPException(403, "只读模式")
-        tid = str(p.id)
-        key = (tid, p.turn)
-        async with bridge.connect(experimental=True) as rpc:
-            await bridge.inspect_thread(rpc, tid, cfg.projects, all_chats=cfg.all_chats)
-            turn = await bridge.latest(rpc, tid)
-            if not turn or turn["id"] != p.turn or turn["status"] != "completed":
-                return {"text": None}
-            if key in predictions:
-                return {"text": predictions[key]}
-            try:
-                async with asyncio.timeout(15):
-                    await rpc.call(
-                        "thread/prediction/request", threadId=tid, sourceTurnId=p.turn
-                    )
-                    while True:
-                        event = await rpc.event()
-                        data = event.get("params", {})
-                        if (
-                            event.get("method") == "thread/prediction/updated"
-                            and data.get("threadId") == tid
-                            and data.get("sourceTurnId") == p.turn
-                        ):
-                            result = data["result"]
-                            text = (
-                                result.get("text")
-                                if result["type"] == "completed"
-                                else None
-                            )
-                            break
-            except RPC_ERRORS:
-                return {"text": None}
-            predictions[key] = text
-            if len(predictions) > 64:
-                predictions.popitem(last=False)
-            return {"text": text}
 
     @app.get("/api/threads/{thread}")
     async def read(
