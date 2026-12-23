@@ -32,6 +32,7 @@ __all__ = [
 _MAX_DETAIL = 120
 
 _ACTIVITY_LABELS = {
+    "contextCompaction": "压缩上下文",
     "commandExecution": "执行命令",
     "fileChange": "修改文件",
     "webSearch": "网页搜索",
@@ -90,6 +91,30 @@ def _script(command: str) -> str:
 
 
 def _invocations(script: str):
+    for words in _shell_commands(script):
+        if words[0] in {"env", "/usr/bin/env", "/bin/env"}:
+            # env -u consumes the following name, even when it looks like a program.
+            i = 1
+            while i < len(words):
+                option = words[i]
+                if option in {"-u", "--unset"}:
+                    i += 2
+                elif option in {"-i", "--ignore-environment"} or re.fullmatch(
+                    r"(?:--unset=|-u)[A-Za-z_]\w*", option
+                ):
+                    i += 1
+                else:
+                    if option == "--":
+                        i += 1
+                    break
+            while i < len(words) and re.match(r"^[A-Za-z_]\w*=", words[i]):
+                i += 1
+            words = words[i:]
+        if words:
+            yield words
+
+
+def _shell_commands(script: str):
     """Recognize simple commands without running the shell or parsing stdin."""
     # Keep a separator after each line even when shlex consumes a comment
     # and its newline. Inside a quoted argument the separator stays literal.
@@ -106,7 +131,7 @@ def _invocations(script: str):
                     yield words
                 words = []
             elif not words and (
-                word in {"exec", "env", "-i", "time", "nohup", "then", "do"}
+                word in {"exec", "time", "nohup", "then", "do"}
                 or re.match(r"^[A-Za-z_]\w*=", word)
             ):
                 continue
@@ -609,6 +634,9 @@ def _cli_output(raw, *, structured_only=False):
     if events or structured_only:
         return "\n\n".join(dict.fromkeys(messages))
     text = agent_text(text)
+    # A short tail of merged stderr/stdout may start at the usage footer
+    # immediately before the final answer. Still reject mixed diagnostics.
+    text = re.sub(r"^tokens used\n\d[\d,]*\n", "", text)
     if re.search(r"(?m)^codex *$", text):
         text = re.split(r"(?m)^codex *$", text)[-1]
         text = re.split(r"(?m)^(?:tokens used|exec|thinking) *$", text)[0]
@@ -723,6 +751,27 @@ def _agent_message(item_id: str, item: dict) -> dict:
     phase = item.get("phase")
     if isinstance(phase, str) and phase:
         result["phase"] = phase
+    # Async questions also carry a plain-text transcript for search and older
+    # clients. They are messages, not pending requestUserInput RPCs.
+    questions = item.get("questions")
+    if not isinstance(questions, list) or not questions:
+        return result
+    moderation = item.get("moderation")
+    if isinstance(moderation, dict) and moderation.get("moderated"):
+        return result
+    form = []
+    for q in questions:
+        title = q.get("title") if isinstance(q, dict) else None
+        if not isinstance(title, str) or not title.strip():
+            return result
+        options = q.get("options")
+        if options is not None and (
+            not isinstance(options, list)
+            or not all(isinstance(o, str) and o.strip() for o in options)
+        ):
+            return result
+        form.append({"title": title, "options": options or []})
+    result["questions"] = form
     return result
 
 
@@ -759,7 +808,7 @@ def _activity(item_id: str, kind: str, item: dict) -> dict:
             result.update(
                 agentId="agent/" + targets[0],
                 text="子Agent",
-                detail=_clean_detail(item.get("model")) or "Codex 内置",
+                detail=_agent_summary(item),
             )
     if kind == "subAgentActivity":
         child = item.get("agentThreadId")
@@ -769,6 +818,19 @@ def _activity(item_id: str, kind: str, item: dict) -> dict:
     if status in ("inProgress", "completed", "failed", "declined"):
         result["status"] = status
     return result
+
+
+def _agent_summary(item: dict) -> str:
+    model = _clean_detail(item.get("model"))
+    name = model or _file_name(item.get("agentPath")) or "Codex 内置"
+    effort = _effort(item.get("reasoningEffort"))
+    event = {
+        "started": "已启动",
+        "interacted": "已交互",
+        "interrupted": "已中断",
+        "completed": "已完成",
+    }.get(str(item.get("kind")))
+    return " · ".join(filter(None, (name, effort and effort.capitalize(), event)))
 
 
 def _activity_detail(kind: str, item: dict) -> str | None:
@@ -793,7 +855,7 @@ def _activity_detail(kind: str, item: dict) -> str | None:
     if kind == "imageGeneration":
         return _file_name(item.get("savedPath"))
     if kind == "subAgentActivity":
-        return _clean_detail(item.get("kind"))
+        return _agent_summary(item)
     return None
 
 

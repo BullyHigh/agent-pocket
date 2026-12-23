@@ -13,7 +13,7 @@ import {
   Folder,
   ArrowDown,
   RefreshCw,
-  Settings,
+  SlidersHorizontal,
   ShieldCheck,
   ShieldAlert,
   ShieldQuestion,
@@ -30,6 +30,7 @@ import HistoryResults from './HistoryResults.vue'
 import QueueSheet from './QueueSheet.vue'
 import RunningTasks from './RunningTasks.vue'
 import ApprovalSheet from './ApprovalSheet.vue'
+import QuestionCard, { type Answer } from './QuestionCard.vue'
 import AgentPage from './AgentPage.vue'
 import SyncStatus from './SyncStatus.vue'
 import ActivityGroup from './ActivityGroup.vue'
@@ -58,7 +59,7 @@ import {
   type Picked,
 } from './api'
 import { cacheFor } from './cache'
-import { renderMarkdown } from './markdown'
+import { useDrafts } from './drafts'
 import { pinReadingPosition, useScrollback } from './scrollback'
 let api: Client,
   closeLive = () => {},
@@ -100,8 +101,14 @@ const feed = ref<HTMLElement>(),
   list = ref<HTMLElement>(),
   input = ref<HTMLTextAreaElement>()
 const { heights, row: vRow, clear: clearRows } = useScrollback(feed)
-const drafts = ref<Record<string, string>>({}),
-  detached = ref(false)
+const { drafts, restore: restoreDrafts, storageError } = useDrafts(chosen, busy)
+const detached = ref(false)
+const fullText = ref(false)
+const findMessage = ref('')
+const seen = ref<Record<string, string>>({})
+// Rows unmount outside the scroll buffer. Keep answers with the other drafts.
+const questionDrafts = ref<Record<string, Answer[]>>({})
+const sentQuestions = ref(new Set<string>())
 type Panel =
   'threads' | 'model' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval' | 'permissions'
 const sheet = ref<Panel>()
@@ -175,7 +182,6 @@ const choices = ref<Record<string, ModelChoice>>({})
 const newModel = ref<ModelChoice>()
 const newPermissions = ref<PermissionChoice>({})
 const newOverrides = ref<PermissionChoice>({})
-let fullAccessProject = ''
 const choice = computed(() => choices.value[id.value])
 const configured = computed(() =>
   newChat.value ? newModel.value ?? defaultChoice : current.value,
@@ -295,7 +301,6 @@ function pick(list: FileList | null) {
       : undefined
     target.push({ file, preview })
   }
-  nextTick(resize)
 }
 function selectedFiles() {
   if (!picker.value) return
@@ -316,7 +321,6 @@ function releaseFiles(target: string) {
 function removeFile(i: number) {
   const [f] = files.value.splice(i, 1)
   if (f.preview) URL.revokeObjectURL(f.preview)
-  nextTick(resize)
 }
 const newChat = computed(() => id.value === 'new')
 const active = computed(
@@ -360,7 +364,11 @@ const visible = computed(() => {
       return items.value
     return items.value.map((item) => (item.id === partial.id ? partial : item))
   }
-  if (saved.attachments || saved.text.length >= partial.text.length)
+  if (
+    saved.questions ||
+    saved.attachments ||
+    (!partial.questions && saved.text.length >= partial.text.length)
+  )
     return items.value
   return items.value.map((item) => (item.id === partial.id ? partial : item))
 })
@@ -409,11 +417,7 @@ const access = computed({
   get: () => newChat.value ? newOverrides.value : threadAccess.value,
   set(value: PermissionChoice) {
     if (!newChat.value) threadAccess.value = value
-    else {
-      if (newOverrides.value.sandbox !== value.sandbox)
-        fullAccessProject = value.sandbox === 'dangerFullAccess' ? chosen.value : ''
-      newOverrides.value = value
-    }
+    else newOverrides.value = value
   },
 })
 const canSetPermissions = computed(() => config.value.writable && config.value.canSetPermissions)
@@ -426,7 +430,6 @@ const nextAccess = computed(() => presetName(access.value.sandbox, access.value.
 function inheritSettings(source?: Thread) {
   delete choices.value.new
   newOverrides.value = {}
-  fullAccessProject = ''
   newModel.value = choice.value ?? (source?.model || source?.effort
     ? { model: source.model || defaultChoice.model, effort: source.effort || defaultChoice.effort }
     : undefined)
@@ -518,7 +521,7 @@ const finalReplies = computed(() => {
     const turn = turnOf(m.id)
     const next = messages[i + 1]
     const end = !next || (turn ? turn !== turnOf(next.id) : next.role === 'user')
-    if (m.role === 'assistant' && m.text.trim() &&
+    if (m.role === 'assistant' && !m.questions && m.text.trim() &&
         (m.phase === 'final_answer' || (!m.phase && end && !answer)))
       answer = m
     if (!end) continue
@@ -624,6 +627,8 @@ function problem(e: unknown) {
   error.value =
     e instanceof ApiError ? e.message : '连接中断，请检查网络或重新登录'
   if (e instanceof ApiError && [401, 403, 404].includes(e.code)) {
+    questionDrafts.value = {}
+    sentQuestions.value.clear()
     readVersion++
     listVersion++
     if (denied(e)) inserting.value = []
@@ -644,10 +649,14 @@ function problem(e: unknown) {
     lastMode.value = sentMode.value = ''
     access.value = {}
     if (denied(e)) {
+      restoreDrafts('', [])
+      Object.keys(fileDrafts.value).forEach(releaseFiles)
+      seen.value = {}
+      query.value = project.value = findMessage.value = ''
+      fullText.value = false
       choices.value = {}
       newModel.value = undefined
       newPermissions.value = newOverrides.value = {}
-      fullAccessProject = ''
       models.clear()
       usage.clear()
       // Leave the URL intact so a successful retry also reopens the socket.
@@ -695,6 +704,7 @@ async function loadList(more = false) {
       query.value.trim(),
       project.value,
       more ? next.value : '',
+      fullText.value && !!query.value.trim(),
     )
     if (v !== listVersion || sheet.value !== 'threads') return
     listPaged = more
@@ -709,7 +719,8 @@ async function loadList(more = false) {
     ok()
   } catch (e) {
     if (v === listVersion && sheet.value === 'threads') {
-      listError.value = '会话列表读取失败，请刷新重试'
+      listError.value = e instanceof ApiError && e.code === 501
+        ? e.message : '会话列表读取失败，请刷新重试'
       if (denied(e)) problem(e)
     }
   } finally {
@@ -812,9 +823,68 @@ function checkEarlier() {
 const syncedAt = ref(0)
 const paging = ref(false)
 const fetching = ref(0)
+// Only acknowledge the exact revision rendered at the end of this thread.
+const unread = computed(() => {
+  const t = current.value
+  if (!t?.unreadRevision || !config.value.writable || !online.value ||
+      sheet.value || loading.value || detached.value || pending.value ||
+      findMessage.value || !syncedAt.value || seen.value[t.id] === t.unreadRevision) return
+  return t.unreadRevision
+})
+watch([unread, syncedAt], async ([revision]) => {
+  if (!revision || document.hidden || !api.markRead) return
+  const target = id.value, scope = config.value.scope
+  try {
+    const { marked } = await api.markRead(target, revision)
+    if (marked && scope === config.value.scope) seen.value[target] = revision
+  } catch (e) {
+    if (scope === config.value.scope && denied(e)) problem(e)
+  }
+}, { flush: 'post' })
+
+const suggestion = ref('')
+const predictTurn = computed(() => {
+  const t = current.value
+  return config.value.canPredict && online.value && !loading.value &&
+    t?.state === 'completed' && t.latest && !t.queue?.count && !t.compact &&
+    !busy.value && !draft.value && !files.value.length && !findMessage.value
+    ? t.latest : ''
+})
+watch([id, predictTurn], ([target, turn], _, cleanup) => {
+  suggestion.value = ''
+  if (!turn || !api.prediction) return
+  let stale = false
+  const timer = window.setTimeout(async () => {
+    if (document.hidden || !api.prediction) return
+    try {
+      const { text } = await api.prediction(target, turn)
+      if (!stale && text) suggestion.value = text.trim()
+    } catch (e) {
+      if (!stale && denied(e)) problem(e)
+    }
+  }, 400)
+  cleanup(() => { stale = true; clearTimeout(timer) })
+})
+function acceptSuggestion() {
+  if (!predictTurn.value || !suggestion.value) return
+  draft.value = suggestion.value
+  nextTick(() => { resize(); input.value?.focus() })
+}
 let refreshAfterPaging = false
 let indexing: { id: string; delays: number[] } | undefined
-async function sync(more = false, firstRead?: Promise<Page>, checkPermission = false) {
+// The network may lag behind the window. Retry a transport failure just
+// once on startup/return. HTTP errors, especially denials, pass through.
+async function wakeRead<T>(first: Promise<T>, retry: () => Promise<T>, current = () => true) {
+  try {
+    return await first
+  } catch (e) {
+    if (!(e instanceof TypeError) || !navigator.onLine || document.hidden || !current()) throw e
+    await new Promise((resolve) => setTimeout(resolve, 450))
+    if (document.hidden || !navigator.onLine || !current()) throw e
+    return retry()
+  }
+}
+async function sync(more = false, firstRead?: Promise<Page>, checkPermission = false, reconnect = false) {
   if (paging.value) {
     if (!more) refreshAfterPaging = true
     return
@@ -832,7 +902,11 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
   try {
     const base = more ? undefined : snapshots.get(id.value)
     const cursor = more ? older.value : ''
-    const p = await (firstRead ?? api.read(id.value, cursor, base, checkPermission))
+    const read = () => api.read(id.value, cursor, base, checkPermission)
+    const request = firstRead ?? read()
+    const p = reconnect || firstRead
+      ? await wakeRead(request, read, () => g === generation && v === readVersion)
+      : await request
     if (g !== generation || v !== readVersion) return
     if (indexing?.id === id.value) {
       indexing = undefined
@@ -901,7 +975,7 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
     if (more) {
       if (restore) restore()
       scroll()
-    } else if (first || (!detached.value && !pending.value)) bottom()
+    } else if (first || canAutoFollow()) bottom()
   } catch (e) {
     if (g !== generation || v !== readVersion) return
     // turn/start can finish before Codex lists the new thread for this account.
@@ -914,7 +988,8 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
       } else {
         problem(new ApiError('新会话暂时无法读取，请稍后重试。'))
       }
-    } else problem(e)
+    } else if (e instanceof TypeError && document.hidden && current.value) lost()
+    else problem(e)
   } finally {
     if (v === fetching.value) fetching.value = 0
     if (g === generation && v === readVersion) {
@@ -929,6 +1004,39 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
 }
 let listY = 0,
   listing = 0
+function excerpt(text: string) {
+  const term = query.value.trim()
+  const index = text.toLowerCase().indexOf(term.toLowerCase())
+  if (index < 0) return { before: text }
+  const end = index + term.length
+  return {
+    before: (index > 24 ? '…' : '') + text.slice(Math.max(0, index - 24), index),
+    match: text.slice(index, end),
+    after: text.slice(end),
+  }
+}
+function openHit(thread: Thread) {
+  go(thread.id)
+  if (fullText.value && query.value.trim()) findMessage.value = query.value.trim()
+}
+// Search hits point to conversations. Walk the regular, authorized history
+// pages to the newest matching message without replacing the live head.
+watch([findMessage, loading, fetching, sheet, online], async () => {
+  if (!findMessage.value || loading.value || fetching.value || sheet.value || !online.value) return
+  const term = findMessage.value.toLowerCase()
+  let match: Message | undefined
+  for (let i = items.value.length - 1; i >= 0; i--) {
+    const m = items.value[i]
+    if (m.role !== 'activity' && m.text.toLowerCase().includes(term)) {
+      match = m
+      break
+    }
+  }
+  if (!match && older.value) return void sync(true)
+  findMessage.value = ''
+  if (match) await locate(match.id)
+  else warning.value = '未在当前消息中找到原文'
+}, { flush: 'post' })
 function go(target: string) {
   if (target === id.value) return closeSheet()
   history.replaceState({}, '', '#/' + target)
@@ -975,7 +1083,7 @@ function listen(target: string) {
     if (!live.value && !active.value && !document.hidden && !fetching.value)
       void sync()
     live.value = msg
-    if (!detached.value && !pending.value) nextTick(bottom)
+    if (canAutoFollow()) nextTick(bottom)
     else hasUpdates.value = true
   })
 }
@@ -997,6 +1105,7 @@ function open(target: string, options: {
   sheet.value = history.state?.panel
   selectedAgent.value = history.state?.agent
   jumpTo = ''
+  findMessage.value = ''
   paging.value = false
   refreshAfterPaging = false
   warning.value = ''
@@ -1016,7 +1125,7 @@ function open(target: string, options: {
   if (!target) {
     loading.value = false
   } else if (newChat.value) {
-    if (!chosen.value || !hasInput.value)
+    if (!hasInput.value)
       chosen.value =
         project.value || previousProject || config.value.projects[0]
     loading.value = false
@@ -1039,14 +1148,36 @@ function openCreated(target: string, sandbox?: string) {
   history.replaceState({}, '', '#/' + target)
   open(target, { sandbox })
 }
-async function submit(mode: SendMode = 'start') {
+function questionMode(message: Message) {
+  if (!config.value.writable) return
+  const turn = active.value ? current.value?.turn : current.value?.latest
+  if (!turn || turnOf(message.id) !== turn + '/') return 'draft'
+  return active.value ? 'steer' : 'start'
+}
+function answerQuestion(message: Message, text: string) {
+  const mode = questionMode(message)
+  if (!mode || busy.value || !current.value || pending.value) return
+  const key = id.value + '/' + message.id
+  if (sentQuestions.value.has(key)) return
+  // Older questions may belong to an unrelated task. Keep the reply editable.
+  if (mode === 'draft') {
+    draft.value = draft.value ? draft.value + '\n' + text : text
+    nextTick(() => {
+      resize()
+      input.value?.focus()
+    })
+    return
+  }
+  void submit(mode, { key, text })
+}
+async function submit(mode: SendMode = 'start', reply?: { key: string; text: string }) {
   if (
     !config.value.writable ||
     compacting.value ||
     busy.value ||
     loading.value ||
     !online.value ||
-    !hasInput.value ||
+    (!reply && !hasInput.value) ||
     (mode === 'start' ? active.value : !canFollow.value) ||
     (!newChat.value && !current.value)
   )
@@ -1060,18 +1191,14 @@ async function submit(mode: SendMode = 'start') {
     warning.value = '权限设置暂不可用，消息未发送。请点盾牌重新核对。'
     return
   }
-  if (newChat.value && permissions.sandbox === 'dangerFullAccess' &&
-      fullAccessProject !== chosen.value && !confirm(
-        '新对话将沿用全机访问权限，Codex 可修改「' + chosen.value + '」之外的文件并联网。确认发送？',
-      )) return
   const model = choice.value ?? (newChat.value ? newModel.value : undefined)
   const origin = id.value,
     g = generation
-  const text = draft.value
+  const text = reply?.text ?? draft.value
   busy.value = true
   warning.value = ''
   const request = crypto.randomUUID()
-  const selected = files.value
+  const selected = reply ? [] : files.value
   if (mode === 'steer') {
     inserting.value.push({
       thread: origin,
@@ -1080,8 +1207,10 @@ async function submit(mode: SendMode = 'start') {
       text,
       files: selected.map(({ file }) => file.name),
     })
-    delete drafts.value[origin]
-    delete fileDrafts.value[origin]
+    if (!reply) {
+      delete drafts.value[origin]
+      delete fileDrafts.value[origin]
+    }
     nextTick(() => {
       resize()
       bottom()
@@ -1104,10 +1233,12 @@ async function submit(mode: SendMode = 'start') {
       ...(mode === 'start' && canSetPermissions.value ? permissions : {}),
     })
     if (mode === 'start') delete choices.value[origin]
-    if (mode === 'steer') {
+    if (reply) {
+      sentQuestions.value.add(reply.key)
+    } else if (mode === 'steer') {
       for (const f of selected) if (f.preview) URL.revokeObjectURL(f.preview)
     } else releaseFiles(origin)
-    if ((drafts.value[origin] || '') === text) {
+    if (!reply && (drafts.value[origin] || '') === text) {
       delete drafts.value[origin]
       if (origin === 'new' && g === generation) chosen.value = ''
     }
@@ -1126,8 +1257,10 @@ async function submit(mode: SendMode = 'start') {
   } catch (e) {
     if (mode === 'steer') {
       dismissInsert(origin, request)
-      drafts.value[origin] = text
-      fileDrafts.value[origin] = selected
+      if (!reply) {
+        drafts.value[origin] = text
+        fileDrafts.value[origin] = selected
+      }
     }
     if (g !== generation) return
     if (denied(e)) return problem(e)
@@ -1180,8 +1313,8 @@ async function stop() {
     busy.value = false
   }
 }
-// Measure the gap before Vue changes the feed's bottom padding. Even a small
-// upward scroll should survive a line wrap in the composer.
+// Queue, attachments and task cards can change the footer independently.
+// Only follow them if the reader was at the end before the padding changed.
 const footerObserver = new ResizeObserver(([entry]) => {
   const height = entry.borderBoxSize[0].blockSize
   if (height === footerHeight.value) return
@@ -1190,24 +1323,23 @@ const footerObserver = new ResizeObserver(([entry]) => {
   footerHeight.value = height
   if (pinned) nextTick(followLatest)
 })
+function canAutoFollow() {
+  // Keep an inline answer in view while the agent continues working.
+  return !detached.value && !pending.value && !document.activeElement?.matches('.questions textarea')
+}
 function followLatest() {
   const node = feed.value
-  if (node && !detached.value && !pending.value && bottomGap(node) > 1)
+  if (node && canAutoFollow() && bottomGap(node) > 1)
     node.scrollTop = node.scrollHeight
 }
 // With interactive-widget=resizes-content the keyboard shrinks the window.
 // Android Back can dismiss it without blurring the field.
 const keyboardOpen = ref(false)
+const keyboardFeedHeight = ref<number>()
 let fullHeight = window.innerHeight
 let viewportWidth = window.innerWidth
-let viewportHeight = window.innerHeight
 function viewportChanged() {
   const { innerWidth, innerHeight } = window
-  // The feed has already resized when Chrome sends this event. Account for
-  // that change before deciding whether the reader was following the end.
-  const node = feed.value
-  const pinned = node && bottomGap(node) <= viewportHeight - innerHeight + 1
-  viewportHeight = innerHeight
   const editing = document.activeElement?.matches(
     'textarea, input[type="search"], input[type="text"]',
   )
@@ -1219,13 +1351,36 @@ function viewportChanged() {
   // Ignore the smaller changes caused by Chrome's address bar.
   keyboardOpen.value =
     navigator.maxTouchPoints > 0 && fullHeight - innerHeight > 120
-  resize()
-  if (pinned || !editing) followLatest()
+  // A suggestion strip may disappear and reappear for every dictated phrase.
+  // Keep the smaller reading area until the keyboard closes or changes size.
+  const node = feed.value
+  if (keyboardOpen.value && node && document.activeElement === input.value) {
+    const available = innerHeight - node.offsetTop
+    const previous = keyboardFeedHeight.value
+    keyboardFeedHeight.value = previous && available - previous <= 64
+      ? Math.min(previous, available)
+      : available
+  } else {
+    keyboardFeedHeight.value = undefined
+  }
+  // Measure only after the keyboard layout has been applied.
+  if (!nativeSizing) nextTick(resize)
+  nextTick(followLatest)
 }
 const nativeSizing = CSS.supports('field-sizing', 'content')
-function resize() {
+function resize(event?: Event) {
   const el = input.value
-  if (!el || nativeSizing) return
+  if (!el) return
+  if (!newChat.value && event instanceof InputEvent && event.isComposing) {
+    // scrollHeight includes the tentative text and is at least the current
+    // inner height. Grow on wrap, then wait for commit or cancel to shrink.
+    el.style.height = el.scrollHeight + 'px'
+    return
+  }
+  if (nativeSizing) {
+    el.style.removeProperty('height')
+    return
+  }
   // Older engines need a measurement. Never collapse the focused textarea
   // around its caret, even briefly during composition or deletion.
   const measure = el.cloneNode(false) as HTMLTextAreaElement
@@ -1240,7 +1395,10 @@ const copiedReply = ref('')
 let copyTimer = 0
 async function copyReply(message: Message) {
   try {
-    await navigator.clipboard.writeText(message.text)
+    const text = message.attachments?.length
+      ? message.text.replace(/\[([^\]\n]*)\]\(#attachment-\d+\)/g, '$1')
+      : message.text
+    await navigator.clipboard.writeText(text)
     clearTimeout(copyTimer)
     copiedReply.value = message.id
     copyTimer = window.setTimeout(() => (copiedReply.value = ''), 1400)
@@ -1263,7 +1421,8 @@ async function copyCode(e: MouseEvent) {
 }
 let refresh = 0,
   search = 0
-watch([query, project], () => {
+watch([query, project, fullText], () => {
+  if (!query.value.trim()) fullText.value = false
   listVersion++
   rows.value = []
   next.value = ''
@@ -1323,7 +1482,7 @@ function resume(event?: Event) {
       current.value?.tasks?.length ||
       Date.now() - syncedAt.value >= 30_000)
   )
-    void sync()
+    void sync(false, undefined, false, event?.type === 'visibilitychange' || event?.type === 'online')
 }
 async function initialChat(stale = '') {
   const g = generation
@@ -1351,12 +1510,14 @@ async function init() {
   try {
     api = await client()
     const target = startupTarget()
-    const configRequest = api.config()
+    const configRequest = wakeRead(api.config(), () => api.config())
     const firstRead =
       target && /^[a-f0-9-]{36}$/i.test(target) ? api.read(target) : undefined
     // A rejected early read may be discarded if config fails or the target changes.
     firstRead?.catch(() => {})
     config.value = await configRequest
+    if (!demo && config.value.writable)
+      restoreDrafts(config.value.scope, config.value.projects)
     configCheckAt = Date.now() + 5 * 60_000
     ok()
     if (!id.value) {
@@ -1404,7 +1565,12 @@ function pop() {
   open(target)
 }
 function lost() {
-  if (!demo) problem(new Error('offline'))
+  if (demo) return
+  // Recheck on return instead of painting an obsolete network banner.
+  if (document.hidden && current.value) {
+    online.value = false
+    syncedAt.value = 0
+  } else problem(new Error('offline'))
 }
 onMounted(async () => {
   footerObserver.observe(footer.value!, { box: 'border-box' })
@@ -1443,6 +1609,7 @@ onBeforeUnmount(() => {
       v-if="sheet === 'threads'"
       class="threads"
       title="切换会话"
+      return-to-chat
       @close="closeSheet()"
     >
       <template #actions>
@@ -1463,9 +1630,9 @@ onBeforeUnmount(() => {
         <label
           ><Search /><input
             v-model="query"
-            :placeholder="searchCurrent ? '搜索会话或消息' : '搜索会话'"
+            placeholder="搜索会话或消息"
             type="search"
-            :aria-label="searchCurrent ? '搜索会话或消息' : '搜索会话'"
+            aria-label="搜索会话或消息"
         /></label>
         <label class="projects"
           ><Folder /><span class="project-name">{{
@@ -1479,8 +1646,12 @@ onBeforeUnmount(() => {
       </div>
       <section class="list" ref="list">
         <p class="hint" v-if="!config.writable && online">当前为只读模式</p>
+        <nav v-if="query.trim()" class="search-mode" aria-label="搜索范围">
+          <button :aria-pressed="!fullText" @click="fullText = false">{{ searchCurrent ? '标题与当前消息' : '会话标题' }}</button>
+          <button :aria-pressed="fullText" @click="fullText = true">跨会话全文搜索</button>
+        </nav>
         <HistoryResults
-          v-if="current && searchCurrent"
+          v-if="current && searchCurrent && !fullText"
           :key="current.id"
           :thread="current.id"
           :query="query.trim()"
@@ -1491,22 +1662,24 @@ onBeforeUnmount(() => {
           @select="closeSheet"
           @earlier="sync(true)"
         />
-        <h3 v-if="searchCurrent && query.trim()" class="list-heading">会话标题</h3>
+        <h3 v-if="searchCurrent && query.trim() && !fullText" class="list-heading">会话标题</h3>
         <p class="hint" v-if="listError">{{ listError }}</p>
         <p class="hint" v-else-if="listLoading && !rows.length">
           正在读取会话…
         </p>
         <p class="hint" v-else-if="!rows.length && !error">
-          {{ query.trim() ? '没有匹配的会话' : '这里还没有会话' }}
+          {{ next ? '本页没有匹配项，可继续加载' : query.trim() ? '没有匹配的会话' : '这里还没有会话' }}
         </p>
         <button
           v-for="t in rows"
           class="row"
           :aria-current="t.id === id"
           :key="t.id"
-          @click="go(t.id)"
+          @click="openHit(t)"
         >
           <div>
+            <i v-if="t.unreadRevision && seen[t.id] !== t.unreadRevision"
+              class="unread-dot" role="img" aria-label="未读"></i>
             <strong>{{ t.title }}</strong>
           </div>
           <div>
@@ -1524,6 +1697,9 @@ onBeforeUnmount(() => {
             >
           </div>
           <time>{{ when(t.updated) }}</time>
+          <span class="snippet" v-if="t.snippet">
+            <template v-for="part in [excerpt(t.snippet)]" :key="t.id">{{ part.before }}<mark v-if="part.match">{{ part.match }}</mark>{{ part.after }}</template>
+          </span>
         </button>
         <button v-if="next" class="more" @click="loadList(true)">
           加载更多会话
@@ -1588,7 +1764,11 @@ onBeforeUnmount(() => {
       v-show="!newChat"
       ref="feed"
       class="feed"
-      :style="{ fontSize: font + 'px', '--footer-height': footerHeight + 'px' }"
+      :style="{
+        fontSize: font + 'px',
+        '--footer-height': footerHeight + 'px',
+        maxHeight: keyboardFeedHeight ? keyboardFeedHeight + 'px' : undefined,
+      }"
       @scroll.passive="scroll"
       @click="copyCode"
     >
@@ -1612,7 +1792,7 @@ onBeforeUnmount(() => {
       >
         <template v-if="!heights.has('message-' + m.id)">
           <div v-if="m.role === 'user'" class="user">
-            {{ m.text }}
+            <span v-if="m.text" v-text="m.text"></span>
             <Attachments
               v-if="m.attachments?.length"
               :message="m"
@@ -1629,12 +1809,17 @@ onBeforeUnmount(() => {
             @denied="problem"
           />
           <article v-else>
-            <div class="reply-body">
-              <div
-                class="markdown"
-                v-memo="[m.text]"
-                v-html="renderMarkdown(m.text)"
-              ></div>
+            <QuestionCard
+              v-if="m.questions?.length"
+              :key="id + '/' + m.id"
+              v-model="questionDrafts[id + '/' + m.id]"
+              :questions="m.questions"
+              :mode="questionMode(m)"
+              :sent="sentQuestions.has(id + '/' + m.id)"
+              :disabled="!config.writable || busy || loading || !online || compacting || !!pending"
+              @answer="answerQuestion(m, $event)"
+            />
+            <Attachments :message="m" :thread="id" :reply="!m.questions?.length">
               <button
                 v-if="finalReplies.has(m.id)"
                 class="reply-copy"
@@ -1645,18 +1830,13 @@ onBeforeUnmount(() => {
                 <Check v-if="copiedReply === m.id" />
                 <Copy v-else />
               </button>
-            </div>
-            <Attachments
-              v-if="m.attachments?.length"
-              :message="m"
-              :thread="id"
-            />
+            </Attachments>
           </article>
         </template>
       </div>
       <div v-for="m in waiting" :key="m.clientId" class="chat-row inserting">
         <div class="user">
-          {{ m.text }}
+          <span v-if="m.text" v-text="m.text"></span>
           <small v-if="m.files.length">
             <Paperclip :size="13" />{{ m.files.join('、') }}
           </small>
@@ -1789,6 +1969,12 @@ onBeforeUnmount(() => {
         <Folder /><span id="directory-value">{{ chosen || '选择项目' }}</span
         ><ChevronDown />
       </button>
+      <small v-if="storageError">本机存储不可用，草稿暂时只保留在当前页面</small>
+      <button class="prompt-hint" v-if="findMessage" @click="findMessage = ''">正在定位消息 · 取消</button>
+      <button class="prompt-hint" v-else-if="suggestion && predictTurn"
+        aria-label="采用 Codex 输入建议" @click="acceptSuggestion">
+        <span>建议</span>{{ suggestion }}
+      </button>
       <div class="composer" v-if="config.writable && id">
         <!-- 独立的点击区域，避免手机浏览器把边框上的轻触转给相邻按钮。 -->
         <div
@@ -1817,6 +2003,7 @@ onBeforeUnmount(() => {
             @paste="paste"
             rows="1"
             @focus="scroll"
+            @compositionend="resize"
             @input="resize"
             ref="input"
             :readonly="busy"
@@ -1924,11 +2111,11 @@ onBeforeUnmount(() => {
         }}</small>
         <button
           class="icon"
-          aria-label="设置"
+          aria-label="配置"
           :disabled="!config.scope"
           @click="showSheet('settings')"
         >
-          <Settings />
+          <SlidersHorizontal />
         </button>
       </nav>
     </footer>

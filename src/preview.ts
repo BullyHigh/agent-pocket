@@ -258,7 +258,17 @@ export const preview: Client = {
     projects.push(name)
     return { name }
   },
-  async list(search, project) {
+  async list(search, project, _cursor, fullText) {
+    if (fullText && search) {
+      const results: Thread[] = []
+      for (const thread of threads) {
+        if (project && thread.project !== project) continue
+        const match = messages[thread.id]?.slice().reverse().find((m) =>
+          m.role !== 'activity' && m.text.toLowerCase().includes(search.toLowerCase()))
+        if (match) results.push({ ...thread, snippet: match.text })
+      }
+      return { threads: copy(results) }
+    }
     return {
       threads: copy(
         threads.filter(

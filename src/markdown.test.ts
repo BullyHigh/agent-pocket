@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { renderMarkdown, previewText } from './markdown'
+import { renderMarkdown, renderReply, previewText } from './markdown'
 
 it('shows text, table cells and code without markup in history', () => {
   expect(
@@ -80,4 +80,34 @@ describe('renderMarkdown', () => {
     expect(html).toContain('<code>&lt;b&gt;</code>')
     expect(html).not.toContain('data-copy')
   })
+})
+
+it('shows the actual file extension once on inline preview links', () => {
+  const { html } = renderReply(
+    '[人物与战役 PDF](#attachment-1) [剧本（PDF）](#attachment-1) ' +
+      '[**候选场景复查记录**](#attachment-2) [README.md](#attachment-3)',
+    [
+      { name: '永恒之刃-人物与战役.pdf', download: '/1' },
+      { name: '三处候选复查.html', download: '/2' },
+      { name: 'README.md', download: '/3' },
+    ],
+  )
+  expect(html).toContain('>人物与战役.pdf</a>')
+  expect(html).toContain('>剧本.pdf</a>')
+  expect(html).toContain('<strong>候选场景复查记录.html</strong>')
+  expect(html).toContain('>README.md</a>')
+})
+
+it('keeps the original file index and ignores references inside code', () => {
+  const files = [
+    { name: '例子.txt', download: '/first' },
+    { name: 'a"b.md', download: '/second?index=1&download=true' },
+  ]
+  const { html, linked } = renderReply(
+    '`[例子](#attachment-1)` **[阅读](#attachment-2)** [原稿](#attachment-2)',
+    files,
+  )
+  expect([...linked]).toEqual([1])
+  expect(html.match(/download="a&quot;b.md"/g)).toHaveLength(2)
+  expect(html).toContain('href="/second?index=1&amp;download=true"')
 })

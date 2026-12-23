@@ -151,13 +151,13 @@ async function refresh(force = false) {
 onMounted(() => refresh())
 </script>
 <template>
-  <BottomSheet title="设置" @close="emit('close')">
+  <BottomSheet title="配置" return-to-chat @close="emit('close')">
     <section class="settings">
       <div class="line">
         <strong>Codex 额度</strong>
         <button
           class="icon"
-          aria-label="刷新额度"
+          aria-label="刷新额度和上下文"
           :disabled="loading || resetting"
           @click="refresh(true); readContext()"
         >

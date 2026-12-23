@@ -27,10 +27,13 @@ _SETUP = re.compile(
     r'echo "\$(?P=out)"[ \t]*[;\n]\s*'
 )
 _BODY = re.compile(
+    r"(?:(?:/usr/bin/|/bin/)?env[ \t]+(?:(?:-u[ \t]+|--unset[= \t]+)[A-Za-z_]\w*[ \t]+)*)?"
     r"(?:[\w./-]+/)?codex[ \t]+exec[ \t]++(?P<args>[^;&|<>`\n]*?)"
-    r'(?P<var>"\$\w+"|"\$\{\w+\}"|\$\w+|\$\{\w+\})'
-    r'[ \t]*(?:>\s*(?P<log>["$\w./-]+)(?:[ \t]+2>&1)?)?'
-    r"\s*&\s*done(?:[ \t]*[;\n]\s*wait)?[;\s]*"
+    r'(?P<var>"[^"$`\\]*\$(?:[A-Za-z_]\w*|\{\w+\})[^"$`\\]*"|\$\w+|\$\{\w+\})'
+    r"[ \t]*(?:<[ \t]*/dev/null[ \t]*)?"
+    r'(?:>\s*(?P<log>["$\w./{}:-]+)(?:[ \t]+2>&1)?)?'
+    r"\s*&\s*done(?:[ \t]*[;\n]\s*(?:echo \$\$[;\n]\s*)?wait"
+    r"(?:[;\n]\s*tail -n \d+ [\w./$*-]+)?)?[;\s]*"
 )
 
 
@@ -63,9 +66,11 @@ def parse_loop(script: str) -> Loop | None:
     call = _BODY.fullmatch(script, pos)
     if not prompts or not call or (call["args"] and not call["args"][-1].isspace()):
         return None
-    variable = call["var"].strip('"')
-    if variable not in ("$" + name, "${" + name + "}"):
+    template = call["var"].strip('"')
+    match = re.search(r"\$(\w+|\{\w+\})", template, re.ASCII)
+    if not match or match[1].strip("{}") != name:
         return None
+    variable = match[0]
     if not call["var"].startswith('"') and any(
         not re.fullmatch(r"[\w./:+-]+", p) for p in prompts
     ):
@@ -74,6 +79,7 @@ def parse_loop(script: str) -> Loop | None:
         args = shlex.split(call["args"])
     except ValueError:
         return None
+    prompts = [template.replace(variable, prompt) for prompt in prompts]
     if any("$" in arg and (not setup or arg != "$" + setup["out"]) for arg in args):
         return None
     # Only the application's private mktemp result convention can be matched

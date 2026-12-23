@@ -1,0 +1,157 @@
+<script setup lang="ts">
+import { onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { renderMarkdown } from './markdown'
+import PdfReader from './PdfReader.vue'
+
+const props = defineProps<{ name: string; src: string }>()
+const ext = props.name.split('.').pop()?.toLowerCase()
+const error = ref('')
+const large = ref(false)
+const shown = ref(100_000)
+const text = ref<string>()
+const pdf = shallowRef<ArrayBuffer>()
+const request = new AbortController()
+onBeforeUnmount(() => request.abort())
+
+async function staticPage(source: string) {
+  // Keep local tables of contents and typography, with no active content,
+  // remote links or resource loads in the sandboxed document.
+  const { default: purifier } = await import('dompurify')
+  const clean = purifier.sanitize(source, {
+    WHOLE_DOCUMENT: true,
+    RETURN_DOM: true,
+    USE_PROFILES: { html: true },
+    ALLOWED_URI_REGEXP: /^#/,
+    FORBID_TAGS: [
+      'form',
+      'input',
+      'button',
+      'select',
+      'textarea',
+      'img',
+      'video',
+      'audio',
+      'source',
+    ],
+    FORBID_ATTR: ['download', 'target', 'srcset'],
+  })
+  if (!clean) throw new Error('Invalid HTML')
+  // Bare fragments in srcdoc would resolve against the chat page.
+  for (const a of clean.querySelectorAll('a[href^="#"]')) {
+    a.setAttribute('href', 'about:srcdoc' + a.getAttribute('href'))
+  }
+  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">${clean.outerHTML}`
+}
+
+onMounted(async () => {
+  try {
+    const response = await fetch(props.src, { signal: request.signal })
+    if (!response.ok) {
+      error.value =
+        response.status === 413
+          ? '文件超过 25 MiB'
+          : '暂时无法读取文件，请关闭后重试。'
+      return
+    }
+    const bytes = await response.arrayBuffer()
+    if (ext === 'pdf') {
+      pdf.value = bytes
+      return
+    }
+    const source = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    if (source.includes('\0')) throw new Error('binary')
+    // Large text files stay readable without parsing a whole document on mobile.
+    large.value = bytes.byteLength > 2 * 1024 * 1024
+    if (large.value) text.value = source
+    else if (ext === 'html' || ext === 'htm')
+      text.value = await staticPage(source)
+    else if (ext === 'md' || ext === 'markdown')
+      text.value = renderMarkdown(source)
+    else text.value = source
+  } catch {
+    if (!request.signal.aborted)
+      error.value = '无法预览此文件。需要原件时，请点右上角下载。'
+  }
+})
+</script>
+
+<template>
+  <p v-if="error" role="alert">{{ error }}</p>
+  <PdfReader v-else-if="pdf" :data="pdf" />
+  <p v-else-if="text === undefined" role="status">正在读取文件…</p>
+  <p v-else-if="!text">文件为空</p>
+  <div v-else-if="large" class="reader" tabindex="0">
+    <pre>{{ text.slice(0, shown) }}</pre>
+    <button v-if="shown < text.length" @click="shown += 100_000">
+      继续阅读
+    </button>
+  </div>
+  <iframe
+    v-else-if="ext === 'html' || ext === 'htm'"
+    sandbox=""
+    :title="name"
+    :srcdoc="text"
+  />
+  <div v-else class="reader" tabindex="0">
+    <div
+      v-if="ext === 'md' || ext === 'markdown'"
+      class="markdown"
+      v-html="text"
+    ></div>
+    <pre v-else>{{ text }}</pre>
+  </div>
+</template>
+
+<style scoped>
+iframe,
+.reader {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  border: 0;
+}
+.reader {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 18px max(16px, (100% - 44rem) / 2) 48px;
+}
+.reader .markdown {
+  line-height: 1.75;
+}
+.reader :deep(:is(h1, h2, h3)) {
+  line-height: 1.35;
+  margin: 1.5em 0 0.6em;
+}
+.reader :deep(h1) {
+  font-size: 1.5em;
+}
+.reader :deep(h2) {
+  font-size: 1.25em;
+}
+.reader :deep(p) {
+  margin: 0.85em 0;
+}
+.reader :deep(blockquote) {
+  padding-left: 1em;
+  border-left: 3px solid var(--line);
+  color: var(--muted);
+}
+button {
+  color: var(--accent);
+  padding: 12px;
+}
+pre {
+  font:
+    14px/1.65 ui-monospace,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+p {
+  padding: 24px;
+  text-align: center;
+  color: var(--muted);
+}
+</style>

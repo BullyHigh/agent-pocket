@@ -18,6 +18,7 @@ export function useScrollback(feed: Ref<HTMLElement | undefined>) {
             if (target.parentElement !== feed.value) continue
             if (isIntersecting) heights.delete(target.id)
             else if (
+              !document.hidden &&
               !heights.has(target.id) &&
               !target.querySelector('dialog[open]')
             ) {

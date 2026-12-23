@@ -36,6 +36,31 @@ def test_agent_message_phase_is_optional():
     }
 
 
+def test_async_questions_preserve_choices_without_guessing_from_markdown():
+    text = "请选择\n- 甲\n- 乙"
+    item = {"type": "agentMessage", "id": "q", "delivery": "async", "text": text}
+    plain = {"id": "q", "role": "assistant", "text": text}
+    assert project_item(item) == plain
+    questions = [
+        {"title": "请选择", "options": ["甲", "乙"], "private": "hidden"},
+        {"title": "补充说明", "options": None},
+    ]
+    assert project_item(dict(item, questions=questions)) == {
+        **plain,
+        "questions": [
+            {"title": "请选择", "options": ["甲", "乙"]},
+            {"title": "补充说明", "options": []},
+        ],
+    }
+    assert (
+        project_item(dict(item, questions=[{"title": "问题", "options": [1]}])) == plain
+    )
+    assert (
+        project_item(dict(item, questions=questions, moderation={"moderated": True}))
+        == plain
+    )
+
+
 def test_command_execution_is_short_activity_without_output():
     item = {
         "id": "c1",
@@ -172,6 +197,8 @@ def test_environment_dumps_hide_unstructured_values(cmd):
     "command",
     [
         "echo ok # setup\nenv -i X=1 codex exec -p deepseek -s read-only inspect",
+        "env -u FIRST -u SECOND codex exec -p deepseek -s read-only inspect",
+        "/usr/bin/env --unset=FIRST --unset SECOND -- codex exec -p deepseek -s read-only inspect",
         "grep '#todo' file && codex exec -p deepseek -s read-only inspect",
         "d=/tmp/log; codex exec --ephemeral -p deepseek --sandbox read-only 'inspect'",
         "cd /project && exec /bin/codex exec --profile=deepseek -s read-only 'inspect'",
@@ -203,6 +230,8 @@ def test_running_cli_agent_matches_background_terminal(command, monkeypatch, tmp
     "command",
     [
         'echo "codex exec -p deepseek private"',
+        "env -u codex exec -p deepseek private",
+        "env -u FIRST echo codex exec -p deepseek private",
         "cat <<'EOF'\ncodex exec -p deepseek private\nEOF",
         "npm test -- --token private",
     ],
@@ -217,6 +246,7 @@ def test_bash_task_masks_secrets_and_does_not_count_examples(command):
     "command",
     [
         "ls -a ~/.codex; codex exec --help | grep profile; find .",
+        "tail -10 build.log; env -u FIRST codex exec --help | head; pwd",
         "codex exec -h; python3 - <<'PY'\nprint('other')\nPY",
         "codex exec -p deepseek resume --help",
         "codex exec --version",
@@ -239,6 +269,26 @@ def test_cli_skips_help_but_keeps_real_invocations_and_literal_prompts():
         cli_detail({"command": "codex exec 'explain --help'"})["input"]
         == "explain --help"
     )
+
+
+def test_env_agent_with_redirected_output_and_short_log_tail():
+    item = {
+        "id": "review",
+        "type": "commandExecution",
+        "status": "completed",
+        "command": (
+            "env -u FIRST -u SECOND codex exec -p deepseek --ephemeral "
+            "-c 'web_search=\"live\"' '检查进度' </dev/null >run.log 2>&1; "
+            "status=$?; tail -10 run.log | cut -c1-300; exit $status"
+        ),
+        "aggregatedOutput": "tokens used\n12,345\n检查完成\n\n结果通过\n",
+    }
+    assert project_item(item)["agentId"] == "review"
+    detail = cli_detail(item)
+    assert detail["input"] == "检查进度"
+    assert detail["output"] == "检查完成\n\n结果通过"
+    item["aggregatedOutput"] = "诊断日志\ntokens used\n12,345"
+    assert not cli_detail(item)["output"]
 
 
 def test_python_subprocess_agent_in_history_terminal_and_detail(monkeypatch, tmp_path):
@@ -366,11 +416,20 @@ def test_builtin_agent_event_opens_child_without_exposing_prompt():
         "id": "call",
         "kind": "started",
         "agentThreadId": "child",
+        "agentPath": "/root/astra",
+        "model": "gpt-6.3-astra",
+        "reasoningEffort": "medium",
         "prompt": "private",
     }
     row = project_item(event)
     assert row["agentId"] == "agent/child"
+    assert "gpt-6.3-astra" in row["detail"] and "Medium" in row["detail"]
     assert "private" not in str(row)
+
+    # Older and non-start records can have no model metadata.
+    row = project_item(dict(event, kind="completed", model=None, reasoningEffort=None))
+    assert row["agentId"] == "agent/child"
+    assert "astra" in row["detail"] and "已完成" in row["detail"]
     assert "agentId" not in project_item(dict(event, agentThreadId=None))
 
 
@@ -393,6 +452,28 @@ def test_cli_stdin_literal_omits_shell_wrapper():
         "command": "codex exec -p deepseek - <<'TASK'\n审查代码\n保留原样\nTASK\necho done"
     }
     assert cli_detail(item)["input"] == "审查代码\n保留原样"
+
+
+def test_parallel_env_agents_expand_only_the_literal_loop_variable():
+    command = """for job in '接口测试' '页面测试'; do
+env -u FIRST -u SECOND codex exec -p deepseek "检查 $job 结果" </dev/null >"run-$$-${job:0:2}.log" 2>&1 &
+done; echo $$; wait; tail -n 4 run-$$-*.log"""
+    item = {
+        "id": "pair",
+        "command": command,
+        "type": "commandExecution",
+        "status": "inProgress",
+    }
+    assert [t["preview"] for t in project_item(item)["batch"]] == [
+        "检查 接口测试 结果",
+        "检查 页面测试 结果",
+    ]
+    item.update(status="completed", aggregatedOutput="混合日志")
+    assert cli_detail(item, 1)["input"] == "检查 页面测试 结果"
+    assert not cli_detail(item, 0)["output"]
+    for extra in ("$OTHER", "$(date)", "`date`"):
+        dynamic = command.replace("结果", extra)
+        assert cli_detail({"command": dynamic}, 0) is None
 
 
 def test_literal_parallel_prompts_are_separate_and_redacted():

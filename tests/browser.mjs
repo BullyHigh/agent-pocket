@@ -7,10 +7,9 @@ const types = {
   html: 'text/html',
   css: 'text/css',
   js: 'application/javascript',
+  mjs: 'application/javascript',
   txt: 'text/plain; charset=utf-8',
-  svg: 'image/svg+xml',
   png: 'image/png',
-  webmanifest: 'application/manifest+json',
 }
 const server = createServer((req, res) => {
   // Chromium downloads may bypass page-level interception.
@@ -93,11 +92,15 @@ try {
   await snapshot('home')
   const send = page.getByLabel('发送', { exact: true })
   assert.ok(await send.isDisabled())
+  const height = () =>
+    page.locator('.composer').evaluate((el) => el.offsetHeight)
   const box = await page.locator('.composer').boundingBox()
   const nav = await page.locator('.chat-bar').boundingBox()
   assert.ok(nav.y >= box.y + box.height)
   const arrow = await send.boundingBox()
   const cliBox = await page.locator('.cli-tools').boundingBox()
+  const modelText = await models.locator('span').boundingBox()
+  const effortText = await models.locator('b').boundingBox()
   for (const [x, y] of [
     [arrow.x + arrow.width / 2, arrow.y + arrow.height / 2],
     [box.x + box.width / 2, box.y],
@@ -105,6 +108,10 @@ try {
     [box.x + box.width - 1, box.y + box.height / 2],
     [box.x + box.width / 2, box.y + box.height - 1],
     [cliBox.x + cliBox.width - 8, cliBox.y + cliBox.height / 2],
+    [modelText.x + modelText.width / 2, modelText.y - 3],
+    [effortText.x + 6, effortText.y + effortText.height + 3],
+    [effortText.x - 2, effortText.y + effortText.height / 2],
+    [effortText.x + effortText.width + 2, effortText.y + effortText.height / 2],
   ]) {
     await input.blur()
     await page.touchscreen.tap(x, y)
@@ -113,14 +120,16 @@ try {
       `tap ${x}, ${y}`,
     )
   }
-  await page.keyboard.type('test')
-  assert.equal(await input.inputValue(), 'test')
   // Focus alone and small browser chrome changes shouldn't hide navigation.
   await page.setViewportSize({ width: 390, height: 780 })
   await switcher.waitFor()
   await page.setViewportSize({ width: 390, height: 450 })
   await switcher.waitFor({ state: 'hidden' })
+  assert.equal(await height(), box.height)
   await snapshot('keyboard')
+  await page.keyboard.type('test')
+  assert.equal(await input.inputValue(), 'test')
+  assert.equal(await height(), box.height)
   // A small scroll is still inside the usual auto-follow threshold.
   const chat = page.locator('.feed')
   const settle = () => page.evaluate(() => new Promise((resolve) =>
@@ -176,17 +185,59 @@ try {
   await chat.evaluate((el) => { el.scrollTop = el.scrollHeight })
   await settle()
   const pinnedPosition = await chat.evaluate((el) => el.scrollTop)
+  // An unconfirmed phrase should wrap before the user selects a candidate.
+  const dictation = await page.context().newCDPSession(page)
+  const lastRow = chat.locator('.chat-row').last()
+  const setComposition = async (text) => {
+    await dictation.send('Input.imeSetComposition', {
+      text, selectionStart: text.length, selectionEnd: text.length,
+    })
+    await settle()
+  }
+  await setComposition('pinyin'.repeat(9))
+  assert.ok((await height()) > box.height)
+  assert.ok(await input.evaluate((el) => el.scrollHeight <= el.clientHeight))
+  await setComposition('')
+  assert.equal(await height(), box.height)
+  // Revised dictation can grow further, but shouldn't bounce between sizes.
+  await setComposition('语'.repeat(70))
+  const lastY = (await lastRow.boundingBox()).y
+  for (const n of [10, 65, 1, 70]) {
+    await setComposition('语'.repeat(n))
+    assert.ok(Math.abs((await lastRow.boundingBox()).y - lastY) <= 1,
+      'dictation moved the last message at length ' + n)
+  }
+  await dictation.send('Input.insertText', { text: '语音转写'.repeat(25) })
+  await dictation.detach()
+  await settle()
+  assert.ok(await input.evaluate((el) => el.scrollHeight > el.clientHeight))
+  assert.ok((await height()) > box.height)
+  assert.ok(await chat.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop <= 1))
+  assert.equal(await page.evaluate(() => window.scrollY), 0)
+  await input.fill('test')
+  await settle()
+  assert.ok(Math.abs(await chat.evaluate((el) => el.scrollTop) - pinnedPosition) <= 1)
   await page.keyboard.type('x')
   await page.setViewportSize({ width: 390, height: 449 })
   await settle()
-  assert.equal(await chat.evaluate((el) => el.scrollTop), pinnedPosition)
+  assert.ok(Math.abs(await chat.evaluate((el) => el.scrollTop) - pinnedPosition) <= 1)
   await page.keyboard.press('Backspace')
   await page.setViewportSize({ width: 390, height: 450 })
   await settle()
-  assert.equal(await chat.evaluate((el) => el.scrollTop), pinnedPosition)
+  assert.ok(Math.abs(await chat.evaluate((el) => el.scrollTop) - pinnedPosition) <= 1)
   await page.keyboard.insertText('\n第二行')
   await settle()
   assert.ok(await chat.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop <= 1))
+  // Showing a candidate strip once may move the last message out of its
+  // way. Repeated toggles should not bounce it back and forth.
+  await page.setViewportSize({ width: 390, height: 420 })
+  await settle()
+  const withCandidates = (await lastRow.boundingBox()).y
+  for (const height of [450, 420, 450]) {
+    await page.setViewportSize({ width: 390, height })
+    await settle()
+    assert.ok(Math.abs((await lastRow.boundingBox()).y - withCandidates) <= 1)
+  }
   await input.fill('test')
   // Android Back closes the keyboard while the textarea can remain focused.
   await page.setViewportSize({ width: 390, height: 844 })
@@ -194,23 +245,24 @@ try {
   assert.ok(await input.evaluate((el) => el === document.activeElement))
   assert.equal(await input.inputValue(), 'test')
   await input.fill('')
-  await models.tap()
+  await models.locator('b').tap()
   await page.getByLabel('搜索模型').waitFor()
   assert.ok(await input.evaluate((el) => el !== document.activeElement))
   await page.goBack()
   await page.getByRole('dialog').waitFor({ state: 'hidden' })
-  await page.getByLabel('设置', { exact: true }).click()
+  await page.getByLabel('配置', { exact: true }).click()
   await page.getByText('剩余 76%').waitFor()
+  await page.getByText('剩余 155K / 258.4K tokens').waitFor()
   await page.getByText('已用 40%').waitFor()
   assert.equal(await page.locator('.usage').getByText(/已用/).count(), 0)
   assert.deepEqual(
-    await page.locator('progress').evaluateAll((bars) => bars.map((b) => b.value)),
+    await page.getByLabel('剩余额度', { exact: true }).evaluateAll((bars) => bars.map((b) => b.value)),
     [76, 59],
   )
   const resetCard = page.getByRole('button', { name: '重置卡 1 张' })
   const pill = await resetCard.boundingBox()
   const time = await page.getByText(/\d+:\d+ 重置$/).last().boundingBox()
-  const meter = await page.locator('progress').last().boundingBox()
+  const meter = await page.getByLabel('剩余额度', { exact: true }).last().boundingBox()
   assert.ok(Math.abs(pill.y + pill.height / 2 - time.y - time.height / 2) < 1)
   assert.ok(Math.abs(pill.x + pill.width - meter.x - meter.width) < 1)
   assert.equal(await resetCard.locator('svg').count(), 0)
@@ -230,8 +282,7 @@ try {
   await page.getByLabel('默认折叠工具调用').check()
   await snapshot('settings')
   assert.equal(await page.getByText(/开源许可|Codex CLI 图标/).count(), 0)
-  await page.getByLabel('关闭设置').click()
-  await page.getByRole('dialog').waitFor({ state: 'hidden' })
+  await page.getByLabel('关闭配置').click()
   const group = page.locator('.tool-group').filter({ hasText: 'npm' })
   assert.equal(await group.locator('button').count(), 1)
   assert.match(await group.innerText(), /执行命令\s*npm\s*· 等 2 条/)
@@ -244,8 +295,6 @@ try {
   await snapshot('command')
   await group.getByText(/工具调用/).click()
   assert.equal(await group.locator('pre').count(), 0)
-  const height = () =>
-    page.locator('.composer').evaluate((el) => el.offsetHeight)
   await input.fill('短消息')
   const flat = await height()
   await input.fill('测试自动折行'.repeat(12))
@@ -257,6 +306,20 @@ try {
   await snapshot('expanded')
   await input.fill('原会话草稿')
   assert.equal(await height(), flat)
+  // Both sheets replace the entire bar, including the settings tap target.
+  const originalChat = page.url()
+  const returnButton = page.getByRole('button', { name: '返回对话' })
+  for (const trigger of [switcher, page.getByLabel('配置', { exact: true })]) {
+    const { x, y, width, height } = await trigger.boundingBox()
+    const tapBar = () => page.touchscreen.tap(x + width / 2, y + height / 2)
+    await tapBar()
+    await returnButton.waitFor()
+    assert.deepEqual(await returnButton.boundingBox(), nav)
+    await tapBar()
+    await page.getByRole('dialog').waitFor({ state: 'hidden' })
+    assert.equal(page.url(), originalChat)
+    assert.equal(await input.inputValue(), '原会话草稿')
+  }
   await switcher.click()
   await page.locator('.row[aria-current="true"]').waitFor()
   await snapshot('list')
@@ -279,9 +342,9 @@ try {
         last.right <= icon.left && icon.right <= innerWidth
     }),
   ))
-  await page.getByLabel('设置', { exact: true }).click()
+  await page.getByLabel('配置', { exact: true }).click()
   assert.equal(await page.getByText('搜索本次会话记录').count(), 0)
-  await page.getByLabel('关闭设置').click()
+  await page.getByLabel('关闭配置').click()
   await switcher.click()
   const records = page.getByRole('dialog')
   assert.equal(await records.getByRole('searchbox').count(), 1)
@@ -442,9 +505,7 @@ try {
         (r) =>
           r.method() === 'GET' &&
           !r.postData() &&
-          ['mark.svg', 'icon-192.png', 'app.webmanifest', 'icon-512.png'].some(
-            (name) => r.url() === new URL('/demo/' + name, page.url()).href,
-          ),
+          r.url() === new URL('/demo/icon-192.png', page.url()).href,
       ),
     requests
       .slice(n)
@@ -532,8 +593,9 @@ try {
   const actions = []
   let unavailable = false
   let withCards = true
-  let compactState
   let used = 6
+  let compactState
+  let contextUsed = 100
   const resets = []
   let finishReset
   const pendingResponse = new Promise((resolve) => {
@@ -546,7 +608,7 @@ try {
       return r.fulfill({
         json: { projects: ['example-project'], writable: true, scope: 'test' },
       })
-    if (path.endsWith('/context')) return r.fulfill({ json: { used: 94, limit: 100 } })
+    if (path === '/api/threads/' + targetId + '/context') return r.fulfill({ json: { used: contextUsed, limit: 400 } })
     if (path === '/api/compact') {
       assert.deepEqual(r.request().postDataJSON(), { id: targetId, turn: 't' })
       compactState = 'queued'
@@ -588,7 +650,7 @@ try {
       json: {
         thread: {
           id: targetId,
-          title: '手机端测试，长标题不能把状态和设置按钮挤出屏幕',
+          title: '手机端测试，长标题不能把状态和配置按钮挤出屏幕',
           state: 'active',
           project: 'example-project',
           turn: 't',
@@ -611,8 +673,11 @@ try {
   await manage.goto(
     'http://127.0.0.1:' + server.address().port + '/#/' + targetId,
   )
-  await manage.getByLabel('设置', { exact: true }).click()
+  await manage.getByLabel('配置', { exact: true }).click()
   await manage.getByText('剩余 94%').waitFor()
+  await manage.getByText('剩余 300 / 400 tokens').waitFor()
+  const ring = manage.getByRole('meter', { name: '上下文已用比例' })
+  assert.equal(await ring.getAttribute('aria-valuenow'), '25')
   const queueCompact = manage.getByLabel('压缩上下文 /compact')
   await queueCompact.click()
   await manage.getByText('压缩已排队').waitFor()
@@ -621,11 +686,17 @@ try {
   await manage.getByText(/2 张卡暂未提供有效期/).waitFor()
   withCards = false
   used = 100
+  contextUsed = 400
   await manage.getByLabel('刷新额度').click()
   await manage.getByText('剩余 0%').waitFor()
+  await manage.getByText('已用 100%').waitFor()
+  assert.equal(await ring.getAttribute('aria-valuenow'), '100')
   assert.equal(await manage.getByRole('button', { name: /重置卡/ }).count(), 0)
   withCards = true
+  contextUsed = 0
   await manage.getByLabel('刷新额度').click()
+  await manage.getByText('已用 0%').waitFor()
+  assert.equal(await ring.getAttribute('aria-valuenow'), '0')
   await manage.getByRole('button', { name: '重置卡 2 张' }).click()
   const manual = manage.getByRole('button', { name: '手动重置' })
   assert.equal(resets.length, 0)
@@ -659,11 +730,11 @@ try {
   assert.match(resets[1].request, /^[0-9a-f-]{36}$/)
   assert.equal(resets[1].request, resets[0].request)
   assert.equal(await manage.getByRole('button', { name: /重置卡/ }).count(), 0)
-  await manage.getByLabel('关闭设置').click()
+  await manage.getByLabel('关闭配置').click()
   await manage.getByRole('dialog').waitFor({ state: 'hidden' })
   const bar = manage.getByLabel('查看排队消息')
   await bar.getByText(/看一下这个文件/).waitFor()
-  // Launch from the home-screen URL with no in-memory state or thread hash.
+  // Reopen the site root without in-memory state or a thread hash.
   unavailable = true
   await manage.goto(new URL('/', manage.url()).href)
   const retryQueue = manage.getByRole('button', { name: /队列暂时不可用/ })
@@ -681,6 +752,14 @@ try {
   inbox[0].text = originalText
   await manage.reload()
   await bar.getByText(/看一下这个文件/).waitFor()
+  // Simulate the toolbar retracting before the chat layout catches up.
+  const staleHeight = await manage.addStyleTag({ content: 'main { height: 760px }' })
+  await manage.setViewportSize({ width: 360, height: 816 })
+  assert.ok(await manage.locator('.chat-bar').evaluate((nav) =>
+    nav.contains(document.elementFromPoint(innerWidth / 2, innerHeight - 1)),
+  ), 'chat navigation must cover the newly exposed bottom edge')
+  await staleHeight.evaluate((style) => style.remove())
+  await manage.setViewportSize({ width: 360, height: 760 })
   const composer = manage.getByLabel('消息', { exact: true })
   const tray = manage.locator('.tasks')
   const helper = tray.getByRole('button', { name: /子Agent.*1/ })
@@ -695,6 +774,8 @@ try {
   const unsent = '这一行输入文字应当能写到输入框的最右边，按钮在下面。'
   for (const width of [320, 390]) {
     await manage.setViewportSize({ width, height: 760 })
+    // Let Chrome deliver the width change before simulating the keyboard.
+    await manage.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)))
     await composer.fill('')
     const empty = await composer.boundingBox()
     await composer.fill(unsent)
@@ -731,8 +812,8 @@ try {
     })
     assert.ok(await nav.evaluate((el) => el.scrollWidth <= el.clientWidth))
     const title = await nav.locator('.switcher').boundingBox()
-    const gear = await nav.getByLabel('设置').boundingBox()
-    assert.ok(title.x > 5 && gear.x + gear.width < width - 5)
+    const sliders = await nav.getByLabel('配置').boundingBox()
+    assert.ok(title.x > 0 && sliders.x + sliders.width < width)
     for (const control of [bar, manage.locator('.composer')]) {
       assert.ok(
         await control.evaluate((el) => {
@@ -917,6 +998,76 @@ try {
   ])
   await review.close()
   console.log('Approval reconnect, dismissal, stale decision and explicit response OK')
+  const formPage = await browser.newPage({
+    viewport: { width: 320, height: 760 }, isMobile: true, hasTouch: true,
+  })
+  formPage.setDefaultTimeout(5000)
+  const formThread = { id: targetId, state: 'active', turn: 'turn', latest: 'turn',
+    project: 'example', title: '手机回答' }
+  const messages = [{ id: 'turn/q', role: 'assistant', phase: 'final_answer',
+    text: '请选择颜色\n- 蓝色\n- 绿色\n补充说明',
+    questions: [{ title: '请选择颜色', options: ['蓝色', '绿色'] },
+      { title: '补充说明', options: [] }] }]
+  const replies = []
+  let formSocket
+  await formPage.routeWebSocket('**/api/live/*', (socket) => { formSocket = socket })
+  await formPage.route('**/api/config', (r) => r.fulfill({
+    json: { projects: ['example'], scope: 'test', writable: true },
+  }))
+  await formPage.route('**/api/send', (r) => {
+    replies.push(r.request().postDataJSON())
+    return r.fulfill({ json: { id: targetId, turn: 'turn' } })
+  })
+  await formPage.route('**/api/threads/**', (r) =>
+    r.fulfill({ json: { thread: formThread, items: messages } }))
+  await formPage.goto('http://127.0.0.1:' + server.address().port + '/#/' + targetId)
+  const answerButton = (name) => formPage.getByRole('button', { name, exact: true })
+  const notes = formPage.getByLabel('补充说明', { exact: true })
+  const ordinary = formPage.getByLabel('消息', { exact: true })
+  await ordinary.fill('原来的草稿')
+  await formPage.locator('input[type=file]').first().setInputFiles({
+    name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft'),
+  })
+  await answerButton('蓝色').tap()
+  assert.equal(await answerButton('蓝色').getAttribute('aria-pressed'), 'true')
+  const insertAnswer = answerButton('插入本轮')
+  assert.ok(await insertAnswer.isDisabled())
+  await notes.fill('浅色')
+  assert.equal(replies.length, 0)
+  const lastUpdate = { id: 'turn/update', role: 'assistant', text: '后续进展\n'.repeat(40) }
+  const notePosition = (await notes.boundingBox()).y
+  messages.push(lastUpdate)
+  formSocket.send(JSON.stringify(lastUpdate))
+  await formPage.getByText(/后续进展/).waitFor()
+  assert.ok(Math.abs((await notes.boundingBox()).y - notePosition) <= 1)
+  await insertAnswer.evaluate((b) => { b.click(); b.click() })
+  await formPage.getByText('已提交回答').waitFor()
+  assert.equal(replies.length, 1)
+  assert.equal(replies[0].mode, 'steer')
+  assert.equal(replies[0].turn, 'turn')
+  assert.equal(replies[0].text, '1. 蓝色\n2. 浅色')
+  assert.deepEqual(replies[0].attachments, [])
+  assert.equal(await ordinary.inputValue(), '原来的草稿')
+  await formPage.getByText('draft.txt').waitFor()
+  messages.pop()
+  formThread.state = 'completed'
+  delete formThread.turn
+  await formPage.reload()
+  await formPage.getByLabel('请选择颜色', { exact: true }).fill('红色')
+  await notes.fill('深色')
+  await answerButton('发送回答').tap()
+  await formPage.getByText('已提交回答').waitFor()
+  assert.equal(replies[1].mode, 'start')
+  assert.equal(replies[1].text, '1. 红色\n2. 深色')
+  formThread.latest = 'other'
+  await formPage.reload()
+  await answerButton('绿色').tap()
+  await notes.fill('浅色')
+  await answerButton('填入输入框').tap()
+  assert.equal(await ordinary.inputValue(), '原来的草稿\n1. 绿色\n2. 浅色')
+  assert.equal(replies.length, 2)
+  await formPage.close()
+  console.log('Mobile inline question choices, custom answers, draft and turn isolation OK')
   const perms = await browser.newPage({ viewport: { width: 360, height: 780 } })
   perms.setDefaultTimeout(5000)
   let identity = 'one'
@@ -966,10 +1117,10 @@ try {
   const mode = (name) => permissionPanel.getByRole('button', { name: new RegExp('^' + name) })
   const custom = mode('自定义')
   assert.equal(await permissionPanel.getByRole('group').count(), 0)
-  const fullAccessButton = mode('完全访问')
-  perms.once('dialog', (dialog) => dialog.dismiss())
+  await custom.click()
+  const fullAccessButton = permissionPanel.getByRole('button', { name: '全机访问', exact: true })
   await fullAccessButton.click()
-  assert.equal(await fullAccessButton.getAttribute('aria-pressed'), 'false')
+  assert.equal(await fullAccessButton.getAttribute('aria-pressed'), 'true')
   await mode('请求审批').click()
   await perms.getByLabel('关闭权限模式').click()
   await permission('下次 · 请求审批').waitFor()
@@ -988,7 +1139,7 @@ try {
   console.log('Cached permission, late context and send result OK')
   const terminal = perms.locator('.cli-tools svg.cli-mark')
   await terminal.waitFor()
-  await perms.getByLabel('设置', { exact: true }).click()
+  await perms.getByLabel('配置', { exact: true }).click()
   await perms.getByRole('button', { name: /权限模式/ }).click()
   assert.equal(await mode('请求审批').getAttribute('aria-pressed'), 'true')
   await mode('代我审批').click()
@@ -1000,7 +1151,7 @@ try {
   await permissionPanel.getByRole('button', { name: '撤销更改' }).click()
   await perms.getByLabel('关闭权限模式').click()
   await perms.getByRole('button', { name: /权限模式.*请求审批/ }).waitFor()
-  await perms.getByLabel('关闭设置').click()
+  await perms.getByLabel('关闭配置').click()
   await perms.getByRole('dialog').waitFor({ state: 'hidden' })
   for (const [name, sandbox, approval] of [
     ['代我审批', 'workspaceWrite', 'auto'],
@@ -1008,7 +1159,6 @@ try {
     ['完全访问', 'dangerFullAccess', 'never'],
   ]) {
     await permission('请求审批').click()
-    if (name === '完全访问') perms.once('dialog', (dialog) => dialog.accept())
     await mode(name).click()
     await perms.getByLabel('关闭权限模式').click()
     await permission('下次 · ' + name).waitFor()
@@ -1037,11 +1187,26 @@ try {
   await idle.clock.install()
   const counts = { config: 0, read: 0, usage: 0, models: 0, list: 0 }
   const resting = { id: targetId, title: '空闲会话', project: 'sample', state: 'completed' }
+  let compactions = 0, releaseCompact
+  const holdCompact = new Promise((resolve) => { releaseCompact = resolve })
   let refreshUsage
   const held = new Promise((resolve) => { refreshUsage = resolve })
-  await idle.routeWebSocket('**/api/live/*', () => {})
+  let liveConnections = 0, failNextRead = false
+  await idle.routeWebSocket('**/api/live/*', () => { liveConnections++ })
   await idle.route('**/api/**', async (r) => {
     const path = new URL(r.request().url()).pathname
+    if (path === '/api/threads/' + targetId + '/context') {
+      return r.fulfill({ json: { used: compactions ? 5000 : 300000, limit: 500000 } })
+    }
+    if (path === '/api/compact') {
+      assert.equal(r.request().method(), 'POST')
+      assert.deepEqual(r.request().postDataJSON(), { id: targetId, turn: 'original' })
+      compactions++
+      await holdCompact
+      resting.latest = 'compacted'
+      return r.fulfill({ json: { status: 'completed' } })
+    }
+    if (path === '/api/send') throw new Error('Compaction must not send a chat message')
     if (path === '/api/config') {
       counts.config++
       return r.fulfill({ json: { projects: ['sample'], scope: 'idle', writable: true } })
@@ -1059,10 +1224,16 @@ try {
       return r.fulfill({ json: { threads: [resting] } })
     }
     counts.read++
-    return r.fulfill({ json: { thread: resting, items: [{ id: 't/1', role: 'user', text: '空闲测试' }] } })
+    if (failNextRead) {
+      failNextRead = false
+      return r.abort('connectionreset')
+    }
+    return r.fulfill({ json: { thread: resting, items: [{ id: 't/1', role: 'user', text: '空闲测试\n' }] } })
   })
   await idle.goto('http://127.0.0.1:' + server.address().port + '/#/' + targetId)
   await idle.getByText('空闲测试').waitFor()
+  // A template space after the final newline would create a second line.
+  assert.equal(await idle.locator('.user').textContent(), '空闲测试\n')
   const toggle = async (hidden) => idle.evaluate((flag) => {
     Object.defineProperty(document, 'hidden', { value: flag, configurable: true })
     document.dispatchEvent(new Event('visibilitychange'))
@@ -1084,9 +1255,9 @@ try {
   assert.equal(counts.list, 2)
   await hidePanel('切换会话')
   for (let i = 0; i < 2; i++) {
-    await openPanel('设置')
+    await openPanel('配置')
     await idle.getByText('剩余 99%').waitFor()
-    await hidePanel('设置')
+    await hidePanel('配置')
     await openPanel('模型与推理强度')
     await idle.locator('.model-row').waitFor()
     await hidePanel('模型与推理强度')
@@ -1094,23 +1265,62 @@ try {
   await toggle(true)
   await idle.clock.fastForward(300000)
   assert.deepEqual(counts, { config: 1, read: 2, usage: 1, models: 1, list: 2 })
+  const priorMessage = await idle.getByText('空闲测试').elementHandle()
   const resumed = idle.waitForResponse((r) => r.url().includes(targetId))
   const projects = idle.waitForResponse((r) => r.url().endsWith('/api/config'))
   await toggle(false)
   await Promise.all([resumed, projects])
+  assert.ok(await priorMessage.isVisible())
   assert.equal(counts.read, 3)
   assert.equal(counts.config, 2)
-  await openPanel('设置')
+  const compose = idle.getByLabel('消息', { exact: true })
+  await compose.fill('切回后保留')
+  await toggle(true)
+  await idle.evaluate(() => window.dispatchEvent(new Event('offline')))
+  await idle.clock.fastForward(3000)
+  failNextRead = true
+  const recovered = idle.waitForResponse((r) => r.url().includes(targetId))
+  await toggle(false)
+  await recovered
+  assert.equal(counts.read, 5)
+  assert.equal(liveConnections, 3)
+  assert.ok(await priorMessage.isVisible())
+  assert.equal(await compose.inputValue(), '切回后保留')
+  assert.equal(await idle.locator('.error').count(), 0)
+  await compose.fill('')
+  await openPanel('配置')
   await idle.getByText('剩余 99%').waitFor()
   refreshUsage()
   await idle.getByText('剩余 98%').waitFor()
   await idle.getByLabel('刷新额度').click()
   await idle.getByText('剩余 97%').waitFor()
-  await hidePanel('设置')
+  await hidePanel('配置')
   await idle.clock.fastForward(30 * 60000)
   await openPanel('模型与推理强度')
   await idle.locator('.model-row').waitFor()
   assert.equal(counts.models, 2)
+  await hidePanel('模型与推理强度')
+  resting.latest = 'original'
+  resting.sandbox = 'workspaceWrite'
+  const contextDraft = idle.getByLabel('消息', { exact: true })
+  await contextDraft.fill('还没写完')
+  await toggle(false)
+  await openPanel('配置')
+  await idle.getByText('剩余 200K / 500K tokens').waitFor()
+  const compactButton = idle.getByLabel('压缩上下文 /compact')
+  await compactButton.click()
+  await idle.getByText('压缩中…').waitFor()
+  assert.ok(await compactButton.isDisabled())
+  await hidePanel('配置')
+  assert.equal(await contextDraft.inputValue(), '还没写完')
+  await openPanel('配置')
+  assert.ok(await compactButton.isDisabled())
+  releaseCompact()
+  await idle.getByText('剩余 495K / 500K tokens').waitFor()
+  await idle.getByText('已用 1%').waitFor()
+  assert.equal(compactions, 1)
+  await hidePanel('配置')
+  assert.equal(await contextDraft.inputValue(), '还没写完')
   await idle.close()
   console.log('Idle, list, background, foreground, project, model and usage cache OK')
   const real = await browser.newPage({
@@ -1138,12 +1348,14 @@ try {
   let agentReads = 0
   let details = 0
   const pages = []
+  let onReconnect
   let live,
     posts = 0,
     next = ''
   real.on('pageerror', (e) => errors.push(e.message))
   await real.routeWebSocket('**/api/live/*', (socket) => {
     live = socket
+    onReconnect?.(socket)
   })
   let finishHistory
   const historyGate = new Promise((resolve) => {
@@ -1472,10 +1684,22 @@ try {
   console.log(
     'Collapsed activities, on-demand command, live completion and long output OK',
   )
-  live.send(
-    JSON.stringify({ id: 'turn/m', role: 'assistant', text: '部分回复' }),
-  )
-  await real.getByText('部分回复').waitFor()
+  live.send(JSON.stringify({
+    cursor: 'first', item: { id: 'turn/m', role: 'assistant', text: '部分' },
+  }))
+  await real.getByText('部分', { exact: true }).waitFor()
+  const resumedSocket = new Promise((resolve) => {
+    onReconnect = resolve
+  })
+  await real.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true })
+    document.dispatchEvent(new Event('visibilitychange'))
+    delete document.hidden
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  assert.equal(new URL((await resumedSocket).url()).searchParams.get('since'), 'first')
+  live.send(JSON.stringify({ base: 'first', cursor: 'second', append: '回复' }))
+  await real.getByText('部分回复', { exact: true }).waitFor()
   assert.equal(await real.getByLabel('复制回复').count(), 0)
   await real.locator('.working').getByText(/正在回复 · 1 小时/).waitFor()
   const draft = real.getByLabel('消息', { exact: true })
@@ -1606,16 +1830,15 @@ try {
     await feed.getByRole('button', { name: '加载更早消息' }).count(),
     0,
   )
-  const offset = await feed.evaluate((el) => {
-    el.scrollTop = 180
-    return document.getElementById('message-past-1/7').getBoundingClientRect()
-      .top
-  })
+  // Compare the same row before and after paging, including when virtualized.
+  const anchorY = (scroll = false) => feed.evaluate((el, move) => {
+    if (move) el.scrollTop = 180
+    return document.getElementById('message-past-1/7').getBoundingClientRect().top
+  }, scroll)
+  const offset = await anchorY(true)
   await real.getByText('记录 3-44', { exact: true }).waitFor()
-  const after = (
-    await real.getByText('记录 1-7', { exact: true }).boundingBox()
-  ).y
-  assert.ok(Math.abs(after - offset) <= 1, 'reading position moved on prepend')
+  const after = await anchorY()
+  assert.ok(Math.abs(after - offset) <= 1, `reading position moved from ${offset} to ${after} on prepend`)
   for (const n of [4, 5, 6]) {
     await feed.evaluate((el) => {
       el.scrollTop = 0
@@ -1755,13 +1978,17 @@ try {
   await fresh.getByText('新建', { exact: true }).click()
   await fresh.getByLabel('本机权限 · 完全访问', { exact: true }).waitFor()
   const freshInput = fresh.getByLabel('消息', { exact: true })
-  await freshInput.fill('确认前不发送')
-  const confirmAccess = fresh.waitForEvent('dialog')
-  const clickSend = fresh.getByLabel('发送', { exact: true }).click()
-  await (await confirmAccess).dismiss()
-  await clickSend
-  assert.equal(await freshInput.inputValue(), '确认前不发送')
-  assert.equal(sends, 1)
+  await freshInput.fill('沿用完全访问')
+  const inheritedSend = fresh.waitForRequest('**/api/send')
+  await fresh.getByLabel('发送', { exact: true }).click()
+  const inherited = (await inheritedSend).postDataJSON()
+  assert.equal(inherited.sandbox, created.sandbox)
+  assert.equal(inherited.approval, created.approval)
+  await fresh.locator('.user').filter({ hasText: '第一条消息' }).waitFor()
+  assert.equal(sends, 2)
+  await fresh.getByLabel('切换会话', { exact: true }).click()
+  await fresh.getByText('新建', { exact: true }).click()
+  await freshInput.waitFor()
   // A display-only hint is not a verified choice for another conversation.
   delete created.sandbox
   delete created.approval
@@ -1855,7 +2082,17 @@ try {
         },
       })
     }
-    assert.equal(version, 'two')
+    if (step === 'append') {
+      assert.equal(r.request().headers()['x-page-append'], '1')
+      assert.equal(version, 'two')
+      return r.fulfill({
+        json: {
+          thread: { ...known, state: 'active' }, base: 'two', version: 'three',
+          patch: [0, { index: 1, append: '，补齐了😀' }],
+        },
+      })
+    }
+    assert.equal(version, step === 'denied' ? 'three' : 'two')
     if (step === 'same') await pollGate
     return step === 'denied'
       ? r.fulfill({ status: 403, json: { detail: '未授权' } })
@@ -1908,6 +2145,9 @@ try {
   assert.equal(await cached.getByText('示例问题').count(), 1)
   assert.equal(await cached.getByText('旧的回复').count(), 0)
   assert.equal(await cached.getByText('更新后的回复').count(), 1)
+  step = 'append'
+  await cached.clock.fastForward(3000)
+  await cached.getByText('更新后的回复，补齐了😀', { exact: true }).waitFor()
   step = 'denied'
   await cached.clock.fastForward(3000)
   await cached.getByText(/未授权/).waitFor()
@@ -1929,29 +2169,90 @@ try {
   console.log(
     'Cached thread switch, write guard, patch, 204 and access loss OK',
   )
-  // A new window must render even if the server is unreachable. A cached
-  // page must never include any of the previous window's conversation.
-  await cached.waitForFunction(
-    async () => !!(await navigator.serviceWorker.getRegistration())?.active,
-  )
   const root = new URL('/', cached.url()).href
   await cached.close()
-  const launch = await context.newPage()
-  launch.setDefaultTimeout(5000)
-  await context.setOffline(true)
-  const shell = await launch.goto(root)
-  assert.ok(shell.fromServiceWorker())
-  await launch.getByText(/连接中断/).waitFor()
-  assert.equal(await launch.locator('.chat-row').count(), 0)
-  const paths = await launch.evaluate(async () => {
-    const cache = await caches.open((await caches.keys())[0])
-    return (await cache.keys()).map((r) => new URL(r.url).pathname)
+  const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true })
+  phone.setDefaultTimeout(6000)
+  phone.on('pageerror', (e) => errors.push(e.message))
+  await phone.routeWebSocket('**/api/live/*', () => {})
+  const phoneOther = { ...other, state: 'completed', latest: 'older', unreadRevision: 'r1' }
+  const readMarks = [], sent = []
+  let identityKey = 'phone'
+  await phone.route('**/api/**', async (r) => {
+    const u = new URL(r.request().url())
+    if (u.pathname === '/api/config') return r.fulfill({ json: {
+      projects: ['project', 'other'], writable: true, scope: identityKey, canPredict: true,
+    } })
+    if (u.pathname === '/api/threads') {
+      const full = u.searchParams.get('fullText')
+      return r.fulfill({ json: { threads: full
+        ? [{ ...phoneOther, snippet: '正文里才有的望远镜' }] : [known, phoneOther] } })
+    }
+    if (u.pathname === '/api/read-state') {
+      readMarks.push(r.request().postDataJSON())
+      return r.fulfill({ json: { marked: true } })
+    }
+    if (u.pathname === '/api/prediction') return r.fulfill({ json: { text: '继续核对清单' } })
+    if (u.pathname === '/api/send') {
+      sent.push(r.request().postDataJSON().text)
+      return r.fulfill({ json: { id: known.id, turn: 'latest' } })
+    }
+    if (u.pathname.endsWith(phoneOther.id)) {
+      const older = u.searchParams.get('cursor')
+      return r.fulfill({ json: { thread: phoneOther, items: older
+        ? [{ ...answer, id: 'older/old', text: '找到了望远镜原文' }] : [answer],
+        next: older ? '' : 'previous' } })
+    }
+    return r.fulfill({ json: { thread: { ...known, latest: 'recent' }, items: [answer] } })
   })
-  assert.ok(
-    paths.every((p) => p === '/' || /^\/assets\/[^/]+\.(js|css)$/.test(p)),
-  )
-  await launch.close()
-  await context.setOffline(false)
+  const editor = phone.getByLabel('消息', { exact: true })
+  const hint = phone.getByLabel('采用 Codex 输入建议')
+  const phoneList = phone.getByLabel('切换会话', { exact: true })
+  const phoneUrl = root + '#/' + known.id
+  await phone.goto(phoneUrl)
+  await hint.click()
+  assert.equal(await editor.inputValue(), '继续核对清单')
+  assert.deepEqual(sent, [])
+  await editor.fill('未发的文字😀')
+  await phone.reload()
+  await phone.getByText('旧的回复').waitFor()
+  assert.equal(await editor.inputValue(), '未发的文字😀')
+  assert.equal(await hint.count(), 0)
+  await phoneList.click()
+  await phone.getByLabel('未读', { exact: true }).waitFor()
+  await phone.getByRole('searchbox').fill('望远镜')
+  await phone.getByText('跨会话全文搜索').click()
+  const marked = phone.waitForResponse((r) => r.url().endsWith('/api/read-state'))
+  await phone.locator('.snippet').getByText('望远镜', { exact: true }).click()
+  await phone.getByText('找到了望远镜原文').waitFor()
+  await marked
+  assert.deepEqual(readMarks, [{ id: phoneOther.id, revision: 'r1' }])
+  await phoneList.click()
+  await phone.getByRole('searchbox').fill('')
+  await phone.locator('.row').filter({ hasText: known.title }).waitFor()
+  assert.equal(await phone.getByLabel('未读', { exact: true }).count(), 0)
+  await phone.locator('.row').filter({ hasText: known.title }).click()
+  await phone.getByLabel('发送', { exact: true }).click()
+  await editor.evaluate((el) => el.blur())
+  await hint.waitFor()
+  assert.deepEqual(sent, ['未发的文字😀'])
+  await phone.reload()
+  await hint.waitFor()
+  assert.equal(await editor.inputValue(), '')
+  await editor.fill('身份隔离')
+  identityKey = 'changed'
+  await phone.reload()
+  await hint.waitFor()
+  assert.equal(await editor.inputValue(), '')
+  await phoneList.click()
+  await phone.getByText('新建', { exact: true }).click()
+  await editor.fill('新建草稿')
+  await phone.reload()
+  await phone.getByLabel('工作目录', { exact: true }).waitFor()
+  assert.equal(await editor.inputValue(), '新建草稿')
+  await phone.close()
+  console.log('Native receipts, scoped drafts, predictions and cross-thread search OK')
+
   // Hold config until the thread arrives, then reject config. There must
   // be no serial wait and no early render of the speculative result.
   const cold = await context.newPage()
@@ -1970,8 +2271,21 @@ try {
   await (await config).fulfill({ status: 403, json: { detail: '未授权' } })
   await cold.getByText(/未授权/).waitFor()
   assert.equal(await cold.getByText('旧的回复').count(), 0)
+  const restarting = await context.newPage()
+  restarting.setDefaultTimeout(5000)
+  let configAttempts = 0
+  await restarting.route('**/api/config', (r) => ++configAttempts === 1
+    ? r.abort('connectionreset')
+    : r.fulfill({ json: { projects: ['sample'], scope: 'restart', writable: true } }))
+  await restarting.routeWebSocket('**/api/live/*', () => {})
+  await restarting.route('**/api/threads/**', (r) =>
+    r.fulfill({ json: { thread: known, items: [answer] } }))
+  await restarting.goto(root + '#/' + known.id)
+  await restarting.getByText('旧的回复').waitFor()
+  assert.equal(configAttempts, 2)
+  await restarting.close()
   await context.close()
-  console.log('Offline shell, parallel startup and config denial OK')
+  console.log('Parallel startup, retry and config denial OK')
   const files = await browser.newPage({
     viewport: { width: 360, height: 740 },
     isMobile: true,
@@ -1983,6 +2297,18 @@ try {
   const icon = readFileSync('dist/icon-192.png')
   const pic = { name: '图标.png', image: true }
   const note = { name: '说明.txt', image: false }
+  const docs = ['原稿.md', '阅读版.html', '报告.pdf', '压缩包.zip'].map(name => ({ name, image: false }))
+  const printed = await browser.newPage()
+  await printed.setContent('<p>first page</p><p style="break-before:page">last page</p>')
+  const pdf = await printed.pdf()
+  await printed.close()
+  const contents = [
+    '文本说明',
+    '# 原稿标题',
+    '<style>h1{color:navy}</style><a href="#end">结尾</a><h1 style="margin-top:120vh" id="end">末章</h1><script>document.body.innerHTML=""</script>',
+    pdf,
+    Buffer.from([0, 255]),
+  ]
   const photos = [1, 2, 3, 4].map((i) => ({
     image: true,
     name: 'Screenshot_2026-12-20_13-51-47_Android_' + i + '.png',
@@ -2016,6 +2342,10 @@ try {
         })
       }
     }
+    if (pathname.endsWith('/media') && searchParams.get('item') === answer.id && !searchParams.has('download')) {
+      const body = contents[Number(searchParams.get('index')) - 1]
+      if (body) return r.fulfill({ body, headers: { 'Content-Disposition': 'attachment' } })
+    }
     if (pathname.endsWith('/media'))
       return searchParams.has('download')
         ? r.continue()
@@ -2048,8 +2378,8 @@ try {
           },
           {
             ...answer,
-            text: '这是蓝底的终端图标。原图和说明都在下面。',
-            attachments: [pic, note],
+            text: '这是蓝底的终端图标。[阅读原稿](#attachment-3)',
+            attachments: [pic, note, ...docs],
           },
         ],
       },
@@ -2137,6 +2467,38 @@ try {
     () => document.querySelector('dialog[open] img')?.naturalWidth === 192,
   )
   await files.getByLabel('关闭预览').click()
+  const fileDialog = files.locator('dialog[open]')
+  const unsolicited = []
+  files.on('download', d => unsolicited.push(d))
+  await files.getByLabel('预览 说明.txt').click()
+  await fileDialog.getByText('文本说明').waitFor()
+  await files.getByLabel('关闭预览').click()
+  assert.equal(await files.locator('.attachments').getByText('原稿.md').count(), 0)
+  const inlineDownload = files.locator('.reply-body').getByLabel('下载 原稿.md')
+  const downloadParams = new URL(await inlineDownload.getAttribute('href'), files.url()).searchParams
+  assert.equal(downloadParams.get('index'), '2')
+  assert.equal(downloadParams.get('download'), 'true')
+  await files.getByText('阅读原稿.md', { exact: true }).click()
+  await fileDialog.getByRole('heading', { name: '原稿标题' }).waitFor()
+  await files.keyboard.press('Escape')
+  await files.getByLabel('预览 阅读版.html').click()
+  const reader = fileDialog.frameLocator('iframe')
+  await reader.getByText('结尾').click()
+  await reader.getByText('末章').waitFor()
+  assert.ok(await reader.locator('body').evaluate(el => el.ownerDocument.scrollingElement.scrollTop > 0))
+  await files.getByLabel('关闭预览').click()
+  await files.getByLabel('预览 报告.pdf').click()
+  await fileDialog.getByLabel('第 1 页').waitFor()
+  await fileDialog.getByLabel('下一页').click()
+  await fileDialog.getByLabel('第 2 页').waitFor()
+  await files.getByLabel('关闭预览').click()
+  await files.getByLabel('预览 压缩包.zip').click()
+  await fileDialog.getByRole('alert').waitFor()
+  await files.getByLabel('关闭预览').click()
+  assert.equal(unsolicited.length, 0)
+  const inlineSaving = files.waitForEvent('download')
+  await inlineDownload.click()
+  assert.equal((await inlineSaving).suggestedFilename(), '原稿.md')
   const saving = files.waitForEvent('download')
   await files.getByLabel('下载 说明.txt').click()
   const download = await saving
@@ -2172,7 +2534,7 @@ try {
   assert.deepEqual(submissions[1].attachments, ['file1', 'file2'])
   assert.deepEqual(errors, [])
   console.log(
-    'Attachment-only send, retry, removal, image preview and file download OK',
+    'Attachment-only send, retry, removal, image and document preview, explicit download OK',
   )
 } finally {
   await browser.close()

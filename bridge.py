@@ -117,7 +117,13 @@ def describe(thread, projects, turn=None):
     if state == "inProgress":
         state = "active"
     running = turn if turn and turn["status"] == "inProgress" else None
+    receipt = thread.get("readState") or {}
     return {
+        **(
+            {"unreadRevision": receipt["revision"]}
+            if receipt.get("firstUnread")
+            else {}
+        ),
         "id": thread["id"],
         "title": thread.get("name")
         or (thread.get("preview") or "")[:48]
@@ -135,10 +141,11 @@ def describe(thread, projects, turn=None):
 
 
 async def _read_thread(rpc, tid):
-    thread = (await rpc.call("thread/read", threadId=tid))["thread"]
+    result = await rpc.call("thread/read", threadId=tid)
+    thread = result["thread"]
     if thread["id"] != tid:
         raise HTTPException(404, "会话不匹配")
-    return thread
+    return dict(thread, readState=result.get("readState"))
 
 
 async def chat_list(rpc, **params):
@@ -264,9 +271,9 @@ async def command(rpc, tid, key):
     return command_detail(item)
 
 
-async def media(rpc, tid, key, index, project, projects):
+async def media(rpc, tid, key, index, project, catalog):
     item = await stored_item(rpc, tid, key)
-    assets = attachments.collect(item, project, projects)
+    assets = catalog.collect(item, project)
     if index < 0 or index >= len(assets):
         raise HTTPException(404, "未找到该附件")
     asset = assets[index]
@@ -283,15 +290,31 @@ async def media(rpc, tid, key, index, project, projects):
     return asset
 
 
-async def history(rpc, tid, cursor, project=None, projects=None):
+async def history(rpc, tid, cursor, project=None, catalog=None):
     entries, following = await _items(rpc, tid, cursor)
     out = []
+    agents = {}
     for turn_id, item in entries:
+        # Completion events omit the model. Reuse only this child's earlier
+        # metadata in the same turn, without fetching any child transcripts.
+        if item.get("type") == "subAgentActivity":
+            child = item.get("agentThreadId")
+            if isinstance(child, str) and child:
+                key = (turn_id, child)
+                if item.get("model"):
+                    agents[key] = (item["model"], item.get("reasoningEffort"))
+                elif key in agents:
+                    model, effort = agents[key]
+                    item = dict(
+                        item,
+                        model=model,
+                        reasoningEffort=item.get("reasoningEffort") or effort,
+                    )
         visible = project_item(item)
-        if projects is not None and (
+        if catalog is not None and (
             visible or item.get("type") == "functionCallOutput"
         ):
-            assets = attachments.collect(item, project, projects, visible)
+            assets = catalog.collect(item, project, visible)
             if assets:
                 if not visible:
                     visible = {
@@ -316,6 +339,26 @@ async def check_idle(rpc, tid, projects, *, all_chats):
     return t
 
 
+async def _resume_idle(rpc, thread):
+    tid, cwd = thread["id"], thread["cwd"]
+    result = await rpc.call("thread/resume", threadId=tid, excludeTurns=True)
+    # After a rename, the live session may still use an alias while the
+    # thread already reports the new directory. Never redirect a different cwd.
+    if result["thread"]["id"] != tid or result["cwd"] == cwd:
+        return result
+    try:
+        old = Path(result["cwd"])
+        if (
+            not old.is_absolute()
+            or old.resolve(strict=True) != Path(cwd)
+            or not old.is_dir()
+        ):
+            return result
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return result
+    return await rpc.call("thread/resume", threadId=tid, excludeTurns=True, cwd=cwd)
+
+
 def _compact_ready(thread, turn):
     if thread["status"]["type"] == "active" or turn["status"] == "inProgress":
         return False
@@ -333,7 +376,7 @@ async def try_compact(rpc, thread, turn, projects, *, all_chats):
     if not _compact_ready(thread, turn):
         return False
     tid = thread["id"]
-    resumed = await rpc.call("thread/resume", threadId=tid, excludeTurns=True)
+    resumed = await _resume_idle(rpc, thread)
     current = await inspect_thread(rpc, tid, projects, all_chats=all_chats)
     if (
         resumed["thread"]["id"] != tid
@@ -762,7 +805,7 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
         thread = await check_idle(rpc, tid, projects, all_chats=all_chats)
         cwd = thread["cwd"]
         content = attachments.inputs(payload, Path(cwd))
-        result = await rpc.call("thread/resume", threadId=tid, excludeTurns=True)
+        result = await _resume_idle(rpc, thread)
         if result["thread"]["id"] != tid or result["cwd"] != thread["cwd"]:
             raise HTTPException(409, "会话配置已改变，未发送。")
         policy = result.get("approvalPolicy")

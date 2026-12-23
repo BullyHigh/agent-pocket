@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+import attachments
 import bridge
 
 HOME = Path.home()
@@ -113,7 +114,7 @@ class Catalog:
                     aliases[path] = name
                 ids.setdefault(name, entry["id"])
                 # Keep the original download scope for projects created by
-                # Pocket. Opening an existing directory never grants file access.
+                # Pocket. Other registered projects have a narrower scope below.
                 if (
                     (entry.get("metadata") or {}).get("agentPocket") == "1"
                     and len(entry["roots"]) == 1
@@ -123,6 +124,16 @@ class Catalog:
                     downloads[name] = path
         self.cfg.projects, self.cfg.project_ids = paths, ids
         self.downloads = downloads
+
+    def collect(self, item, project, visible=None):
+        registered = project in self.cfg.projects.values()
+        return attachments.collect(
+            item,
+            project,
+            self.downloads,
+            visible,
+            registered_home=HOME if registered else None,
+        )
 
     def unregistered(self):
         return {

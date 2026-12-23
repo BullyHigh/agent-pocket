@@ -1,9 +1,15 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import { Download, FileText, X } from 'lucide-vue-next'
+import DocumentPreview from './DocumentPreview.vue'
+import { renderReply } from './markdown'
 import type { Message } from './api'
 
-const props = defineProps<{ thread: string; message: Message }>()
+const props = defineProps<{
+  thread: string
+  message: Message
+  reply?: boolean
+}>()
 const dialog = ref<HTMLDialogElement>()
 const selected = ref<number>()
 const failed = ref<Record<string, boolean>>({})
@@ -16,9 +22,29 @@ const files = computed(() =>
     const src =
       a.previewUrl ||
       '/api/threads/' + encodeURIComponent(props.thread) + '/media?' + query
-    return { ...a, src, download: a.previewUrl || src + '&download=true' }
+    return {
+      ...a,
+      index: i,
+      src,
+      download: a.previewUrl || src + '&download=true',
+    }
   }),
 )
+const body = computed(() =>
+  props.reply ? renderReply(props.message.text, files.value) : undefined,
+)
+const cards = computed(() => {
+  const linked = body.value?.linked
+  return files.value.filter((file) => !linked?.has(file.index))
+})
+function openAttachment(event: MouseEvent) {
+  const link = (event.target as Element).closest<HTMLAnchorElement>(
+    'a[data-attachment]',
+  )
+  if (!link) return
+  event.preventDefault()
+  show(Number(link.dataset.attachment) - 1)
+}
 const current = computed(() =>
   selected.value == null ? null : files.value[selected.value],
 )
@@ -28,17 +54,22 @@ function show(i: number) {
 }
 </script>
 <template>
-  <div class="attachments">
+  <div v-if="body" class="reply-body">
+    <div class="markdown" @click="openAttachment" v-html="body.html"></div>
+    <slot />
+  </div>
+  <div v-if="cards.length" class="attachments">
     <div
-      v-for="(file, i) in files"
+      v-for="file in cards"
       :key="file.src"
       class="file"
       :class="{ picture: file.image }"
     >
       <button
+        class="thumbnail"
         v-if="file.image"
         :aria-label="'预览 ' + file.name"
-        @click="show(i)"
+        @click="show(file.index)"
       >
         <span v-if="failed[file.src]" class="missing"
           >图片不可用，点此重试</span
@@ -52,40 +83,57 @@ function show(i: number) {
           @error="failed[file.src] = true"
         />
       </button>
-      <a
-        :href="file.download"
-        :download="file.name"
-        :aria-label="'下载 ' + file.name"
-      >
-        <FileText v-if="!file.image" /><span>{{ file.name }}</span
-        ><Download />
-      </a>
+      <div class="caption">
+        <button
+          class="filename"
+          :aria-label="(file.image ? '查看 ' : '预览 ') + file.name"
+          @click="show(file.index)"
+        >
+          <FileText v-if="!file.image" /><span>{{ file.name }}</span>
+        </button>
+        <a
+          :href="file.download"
+          :download="file.name"
+          :aria-label="'下载 ' + file.name"
+        >
+          <Download />
+        </a>
+      </div>
     </div>
-    <dialog
-      ref="dialog"
-      aria-label="图片预览"
-      @close="selected = undefined"
-      @click.self="dialog?.close()"
-    >
-      <template v-if="current">
-        <nav>
-          <button aria-label="关闭预览" @click="dialog?.close()"><X /></button>
-          <span>{{ current.name }}</span>
-          <a
-            :href="current.download"
-            :download="current.name"
-            aria-label="下载原图"
-            ><Download
-          /></a>
-        </nav>
-        <img
-          :src="current.src"
-          :alt="current.name + ' · 图片不可用'"
-          @load="failed[current.src] = false"
-        />
-      </template>
-    </dialog>
   </div>
+  <dialog
+    v-if="files.length"
+    ref="dialog"
+    :aria-label="current?.image ? '图片预览' : '文件预览'"
+    :class="{ document: current && !current.image }"
+    @close="selected = undefined"
+    @click.self="dialog?.close()"
+  >
+    <template v-if="current">
+      <nav>
+        <button aria-label="关闭预览" @click="dialog?.close()"><X /></button>
+        <span>{{ current.name }}</span>
+        <a
+          :href="current.download"
+          :download="current.name"
+          :aria-label="current.image ? '下载原图' : '下载原文件'"
+          ><Download
+        /></a>
+      </nav>
+      <img
+        v-if="current.image"
+        :src="current.src"
+        :alt="current.name + ' · 图片不可用'"
+        @load="failed[current.src] = false"
+      />
+      <DocumentPreview
+        v-else
+        :key="current.src"
+        :name="current.name"
+        :src="current.src"
+      />
+    </template>
+  </dialog>
 </template>
 <style scoped>
 .attachments {
@@ -122,7 +170,7 @@ function show(i: number) {
 .attachments:has(.picture ~ .picture) .picture {
   max-width: calc(48% - 3px);
 }
-.file button {
+.thumbnail {
   padding: 0;
   display: flex;
   align-items: center;
@@ -148,15 +196,31 @@ function show(i: number) {
   font-size: 12px;
   padding: 10px 2px;
 }
+.caption,
+.filename,
 a,
 nav {
   display: flex;
   align-items: center;
   gap: 6px;
 }
-a {
-  min-height: 31px;
-  padding: 3px 7px;
+.caption {
+  gap: 0;
+}
+.filename {
+  flex: 1;
+  padding: 6px 9px;
+  text-align: left;
+}
+.caption a {
+  flex: none;
+  border-left: 1px solid var(--line);
+  justify-content: center;
+  width: 40px;
+}
+.caption a,
+.filename {
+  min-height: 40px;
   color: var(--accent);
   text-decoration: none;
 }
@@ -180,6 +244,27 @@ dialog[open] {
   display: flex;
   align-items: center;
   justify-content: center;
+}
+dialog.document {
+  flex-direction: column;
+  justify-content: flex-start;
+  align-items: stretch;
+  background: #fff;
+  color: #1c2027;
+  font-size: 16px;
+  line-height: 1.6;
+  white-space: normal;
+  text-align: left;
+  padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom);
+}
+.document nav {
+  position: static;
+  flex: none;
+  border-bottom: 1px solid var(--line);
+}
+.document nav :is(button, a) {
+  display: flex;
+  color: var(--accent);
 }
 dialog img {
   width: auto;
