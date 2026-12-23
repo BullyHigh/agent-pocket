@@ -323,6 +323,25 @@ const active = computed(
   () =>
     current.value?.state === 'active' || current.value?.state === 'attention',
 )
+const compactingThreads = ref(new Set<string>())
+const compacting = computed(() =>
+  compactingThreads.value.has(id.value) || current.value?.compact === 'running',
+)
+const canCompact = computed(() =>
+  config.value.writable && online.value && current.value?.compact !== 'queued' && !busy.value &&
+  !loading.value && !compacting.value && !!current.value?.latest,
+)
+async function compact(target: string, turn: string) {
+  if (!canCompact.value || target !== id.value || current.value?.latest !== turn)
+    throw new ApiError('会话已更新，请核对后重试。')
+  compactingThreads.value.add(target)
+  try {
+    return await api.compact(target, turn)
+  } finally {
+    if (id.value === target) await sync()
+    compactingThreads.value.delete(target)
+  }
+}
 // The server sends growing snapshots. A delayed frame may belong to an older turn.
 const visible = computed(() => {
   const partial = live.value
@@ -352,6 +371,7 @@ const runningTasks = computed(() => {
   if (!thread || !online.value || loading.value) return []
   const tasks = new Map((thread.tasks || []).map((task) => [task.id, task]))
   if (!thread.turn || !active.value) return [...tasks.values()]
+  const wrappers = new Set(thread.tasks?.map((task) => task.terminalId))
   const prefix = thread.turn + '/'
   const latest = snapshots.get(thread.id)?.items ?? items.value
   const commands = new Map(
@@ -366,6 +386,7 @@ const runningTasks = computed(() => {
   for (const m of commands.values()) {
     if (m.status !== 'inProgress' || !m.id.startsWith(prefix)) continue
     const key = m.id.slice(prefix.length)
+    if (wrappers.has(key)) continue
     if (m.batch) {
       tasks.delete(key)
       for (const entry of m.batch)
@@ -471,6 +492,7 @@ const canFollow = computed(
     !loading.value &&
     !!current.value?.turn &&
     !busy.value &&
+    !compacting.value &&
     online.value &&
     !pending.value,
 )
@@ -516,7 +538,7 @@ const pendingAgents = computed<Map<string, PendingAgent>>((previous) => {
   if (!thread || loading.value) return agents
   if (pending.value) return previous ?? agents
   for (const task of thread.tasks ?? []) {
-    if (!task.agent) continue
+    if (!task.agent || task.terminalId) continue
     const prior = previous?.get(task.id)
     if (prior) agents.set(task.id, { ...prior, task })
     else if (thread.turn && active.value)
@@ -1020,6 +1042,7 @@ function openCreated(target: string, sandbox?: string) {
 async function submit(mode: SendMode = 'start') {
   if (
     !config.value.writable ||
+    compacting.value ||
     busy.value ||
     loading.value ||
     !online.value ||
@@ -1295,6 +1318,7 @@ function resume(event?: Event) {
       !online.value ||
       active.value ||
       live.value ||
+      current.value?.compact ||
       current.value?.queue?.count ||
       current.value?.tasks?.length ||
       Date.now() - syncedAt.value >= 30_000)
@@ -1542,6 +1566,12 @@ onBeforeUnmount(() => {
     />
     <SettingsSheet
       v-if="sheet === 'settings'"
+      :key="id"
+      :thread="current"
+      :context="api.context"
+      :compact="config.writable ? compact : undefined"
+      :can-compact="canCompact"
+      :compacting="compacting"
       :load="usage.get"
       :cached="usage.peek()"
       :reset-quota="config.writable ? resetQuota : undefined"
@@ -1861,7 +1891,7 @@ onBeforeUnmount(() => {
           v-else
           class="icon send"
           :disabled="
-            loading || busy || !online || !hasInput || (!newChat && !current)
+            loading || busy || compacting || !online || !hasInput || (!newChat && !current)
           "
           aria-label="发送"
           @click="submit()"
@@ -1890,7 +1920,7 @@ onBeforeUnmount(() => {
           <ChevronUp />
         </button>
         <small v-if="current">{{
-          loading ? '同步中' : states[current.state] || current.state
+          loading ? '同步中' : compacting ? '压缩中' : states[current.state] || current.state
         }}</small>
         <button
           class="icon"

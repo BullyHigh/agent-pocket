@@ -44,6 +44,10 @@ async function refresh() {
       emit('denied', e)
       return
     }
+    if (props.task.startsWith('proc/') && e instanceof ApiError && e.code === 404 && detail.value) {
+      detail.value = { ...detail.value, status: 'unknown' }
+      return
+    }
     // A terminal can disappear just before its command enters the transcript.
     if (e instanceof ApiError && e.code === 404 && ++misses <= 2) {
       timer = window.setTimeout(refresh, 1000)
@@ -94,6 +98,7 @@ onBeforeUnmount(() => {
           class="markdown"
           v-html="renderMarkdown(detail.output)"
         ></div>
+        <p v-else-if="task.startsWith('proc/')">仅跟踪运行进程，无法读取单独的输出。</p>
         <p v-else-if="detail.batch">{{ running ? '并行任务运行中，等待汇总…' : '未能单独获取这项任务的输出' }}</p>
         <p v-else-if="running">运行中，等待输出…</p>
         <p v-else>没有记录可显示的输出</p>

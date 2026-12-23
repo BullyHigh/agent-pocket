@@ -1,10 +1,15 @@
 <script setup lang="ts">
-import { computed, ref, onMounted } from 'vue'
+import { computed, ref, onMounted, watch } from 'vue'
 import { ChevronRight, RefreshCw, Shield } from 'lucide-vue-next'
 import BottomSheet from './BottomSheet.vue'
-import { ApiError, type ResetOutcome, type UsageReport, type Client } from './api'
+import { ApiError, type ResetOutcome, type UsageReport, type Client, type ContextUsage, type Thread } from './api'
 
 const props = defineProps<{
+  thread?: Thread
+  context: Client['context']
+  compact?: Client['compact']
+  canCompact: boolean
+  compacting: boolean
   load: (force?: boolean) => Promise<UsageReport>
   cached?: UsageReport
   resetQuota?: Client['resetQuota']
@@ -21,6 +26,59 @@ const emit = defineEmits<{
   'update:expand': [value: boolean]
 }>()
 const report = ref(props.cached)
+const contextUsage = ref<ContextUsage | null>()
+const compactNotice = ref('')
+const compactMessages = {
+  queued: '已排队，会话空闲后自动压缩，可关闭页面。',
+  running: '正在压缩上下文…',
+  completed: '上下文已压缩',
+  failed: '压缩未完成',
+  unknown: '压缩结果待确认，请稍后刷新',
+}
+const statusMessage = computed(() =>
+  props.thread?.compact ? compactMessages[props.thread.compact] : compactNotice.value,
+)
+const contextFailed = ref(false)
+const space = computed(() => {
+  const usage = contextUsage.value
+  if (!usage || !(usage.limit > 0)) return
+  const remaining = Math.max(0, usage.limit - usage.used)
+  const usedPercent = Math.min(100, 100 * usage.used / usage.limit)
+  return { remaining, limit: usage.limit, usedPercent }
+})
+function tokens(n: number) {
+  return n < 1000 ? String(n) : (n / 1000).toFixed(1).replace(/\.0$/, '') + 'K'
+}
+let contextVersion = 0
+async function readContext() {
+  const version = ++contextVersion
+  const thread = props.thread
+  if (!thread?.latest || props.compacting) return
+  contextFailed.value = false
+  try {
+    const result = await props.context(thread.id)
+    if (version === contextVersion) contextUsage.value = result
+  } catch (e) {
+    if (version !== contextVersion) return
+    contextUsage.value = null
+    contextFailed.value = true
+    if (e instanceof ApiError && [401, 403].includes(e.code)) emit('denied', e)
+  }
+}
+watch([() => props.thread?.latest, () => props.thread?.state, () => props.compacting, () => props.thread?.compact],
+  () => void readContext(), { immediate: true })
+async function runCompact() {
+  if (!props.compact || !props.canCompact || !props.thread?.latest) return
+  compactNotice.value = ''
+  try {
+    const { status } = await props.compact(props.thread.id, props.thread.latest)
+    if (status !== 'queued' && status !== 'running') compactNotice.value = compactMessages[status]
+  } catch (e) {
+    if (e instanceof ApiError && [401, 403].includes(e.code)) emit('denied', e)
+    compactNotice.value = e instanceof ApiError && e.code === 409
+      ? e.message : '未能确认压缩结果，请稍后刷新'
+  }
+}
 const windows = computed(() =>
   (report.value?.windows ?? []).map((w) => ({
     ...w,
@@ -101,7 +159,7 @@ onMounted(() => refresh())
           class="icon"
           aria-label="刷新额度"
           :disabled="loading || resetting"
-          @click="refresh(true)"
+          @click="refresh(true); readContext()"
         >
           <RefreshCw />
         </button>
@@ -152,6 +210,43 @@ onMounted(() => refresh())
         </button>
       </div>
       <p v-if="notice" role="status">{{ notice }}</p>
+      <div v-if="thread?.latest" class="context">
+        <div class="line">
+          <strong>当前上下文</strong>
+          <strong v-if="space" class="context-usage">
+            <svg
+              viewBox="0 0 20 20"
+              fill="none"
+              role="meter"
+              aria-label="上下文已用比例"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              :aria-valuenow="space.usedPercent"
+            >
+              <circle cx="10" cy="10" r="8" stroke="var(--line)" />
+              <circle
+                cx="10" cy="10" r="8" stroke="currentColor"
+                pathLength="100"
+                :stroke-dasharray="`${space.usedPercent} 100`"
+                transform="rotate(-90 10 10)"
+              />
+            </svg>
+            已用 {{ Math.floor(space.usedPercent) }}%
+          </strong>
+        </div>
+        <div class="line">
+          <small v-if="space">剩余 {{ tokens(space.remaining) }} / {{ tokens(space.limit) }} tokens</small>
+          <small v-else>{{ contextFailed ? '读取失败，请刷新' : contextUsage === undefined ? '读取中…' : '暂无用量记录' }}</small>
+          <button
+            v-if="compact"
+            class="credits compact"
+            :disabled="!canCompact"
+            aria-label="压缩上下文 /compact"
+            @click="runCompact()"
+          >{{ thread.compact === 'queued' ? '压缩已排队' : compacting ? '压缩中…' : thread.turn ? '排队压缩 /compact' : '压缩 /compact' }}</button>
+        </div>
+        <small v-if="statusMessage" role="status">{{ statusMessage }}</small>
+      </div>
       <button v-if="canSetPermissions" class="line setting" @click="emit('permissions')">
         <span><Shield /> 权限模式</span><span>{{ permission }}<ChevronRight /></span>
       </button>
@@ -230,6 +325,27 @@ onMounted(() => refresh())
 .usage + .usage {
   margin-top: 10px;
 }
+.context {
+  border-top: 1px solid var(--line);
+  padding: 9px 0;
+}
+.context .line:last-of-type {
+  margin-top: 5px;
+}
+.compact {
+  font-size: 12px;
+  padding: 4px 10px;
+  flex-shrink: 0;
+}
+.context-usage {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.context-usage svg {
+  stroke-width: 3;
+}
+.context-usage,
 .usage strong {
   color: var(--accent);
 }

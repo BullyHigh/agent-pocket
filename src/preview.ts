@@ -82,6 +82,7 @@ const threads: Thread[] = rows.map(([title], n) => ({
   title,
   project: projects[n % 3],
   state: 'completed',
+  latest: 'demo-' + n,
   updated: now() - ([120, 2100, 5600][n] ?? (n - 2) * 86400),
   ...defaultChoice,
 }))
@@ -173,7 +174,15 @@ function updateQueue(thread: Thread, queue: Submit[]) {
 }
 const copy = <T>(x: T) => structuredClone(x)
 let cardAvailable = true
+const compacted = new Set<string>()
 export const preview: Client = {
+  async context(id) {
+    return { used: compacted.has(id) ? 12920 : 103360, limit: 258400 }
+  },
+  async compact(id) {
+    compacted.add(id)
+    return { status: 'completed' }
+  },
   async resetQuota() {
     if (!cardAvailable) return { outcome: 'noCredit' }
     cardAvailable = false
@@ -305,6 +314,7 @@ export const preview: Client = {
       turn = crypto.randomUUID()
     Object.assign(t, p.choice, {
       turn,
+      latest: turn,
       turnStartedAt: now(),
       state: 'active',
       updated: now(),

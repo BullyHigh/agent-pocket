@@ -40,6 +40,7 @@ export interface PermissionChoice {
 }
 export const defaultChoice = { model: 'gpt-6.3-astra', effort: 'high' }
 export interface RunningTask {
+  terminalId?: string
   id: string
   name: string
   agent: boolean
@@ -85,6 +86,7 @@ export interface Thread {
   turn?: string
   turnStartedAt?: number | null
   latest?: string
+  compact?: CompactStatus
   tasks?: RunningTask[]
   inserts?: Insertion[]
   sandbox?: string
@@ -186,7 +188,11 @@ export interface Submit extends PermissionChoice {
   request: string
   choice?: ModelChoice
 }
+export type ContextUsage = { used: number; limit: number }
+export type CompactStatus = 'queued' | 'running' | 'completed' | 'failed' | 'unknown'
 export interface Client {
+  context(id: string): Promise<ContextUsage | null>
+  compact(id: string, turn: string): Promise<{ status: CompactStatus }>
   usage(): Promise<UsageReport>
   resetQuota(): Promise<{ outcome: ResetOutcome }>
   config(): Promise<Config>
@@ -272,6 +278,8 @@ async function readPage(
 // for a manually confirmed retry, even if Settings has been reopened.
 let resetRequest: string | undefined
 const real: Client = {
+  context: (id) => get('threads/' + encodeURIComponent(id) + '/context'),
+  compact: (id, turn) => get('compact', { id, turn }),
   usage: () => get('usage?credits=true'),
   async resetQuota() {
     resetRequest ??= crypto.randomUUID()

@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from uuid import uuid4
 
 import pytest
@@ -9,8 +10,11 @@ from fastapi.testclient import TestClient
 from websockets.sync.server import unix_serve
 
 import bridge
+import live_cli
 import permissions
 import projects
+import rollout
+import server
 from server import ROOT, Settings, create_app
 
 ORIGIN = "http://127.0.0.1:8787"
@@ -26,7 +30,7 @@ def client(write=True, *, project_root=ROOT, **kwargs):
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
     monkeypatch.setattr(permissions, "STORE", tmp_path / "permissions")
-    monkeypatch.setattr(permissions, "SESSIONS", tmp_path / "sessions")
+    monkeypatch.setattr(rollout, "SESSIONS", tmp_path / "sessions")
     socket = tmp_path / "test.sock"
     monkeypatch.setattr(bridge, "SOCKET", socket)
     state = {
@@ -221,6 +225,29 @@ def fake(tmp_path, monkeypatch):
                         }
                     ]
                 }
+            if method == "thread/compact/start":
+                state["compact_params"] = params
+                # Early and unrelated notifications must not complete the request.
+                for name, data in [
+                    ("turn/completed", {"turn": {"id": "turn", "status": "failed"}}),
+                    ("thread/compacted", {"threadId": "other", "turnId": "other"}),
+                    (
+                        "item/started",
+                        {"turnId": "compact", "item": {"type": "contextCompaction"}},
+                    ),
+                    (
+                        "turn/completed",
+                        {
+                            "turn": {
+                                "id": "compact",
+                                "status": state.get("compact_status", "completed"),
+                            }
+                        },
+                    ),
+                ]:
+                    ws.send(
+                        json.dumps({"method": name, "params": {"threadId": ID, **data}})
+                    )
             if method == "turn/start":
                 state["turn_params"] = params
                 state["busy"] = True
@@ -1565,6 +1592,53 @@ def test_queue_survives_client_restart_and_temporary_list_failure(fake):
         )
 
 
+def test_nested_cli_workers_are_scoped_to_live_terminal(fake, monkeypatch, tmp_path):
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    monkeypatch.setattr(live_cli, "PROC", proc)
+    (proc / "stat").write_text("btime 100\n")
+
+    def worker(pid, call, tid=ID):
+        folder = proc / str(pid)
+        folder.mkdir()
+        (folder / "stat").write_text(f"{pid} (codex) " + "0 " * 19 + "10")
+        (folder / "comm").write_text("codex\n")
+        (folder / "environ").write_bytes(
+            f"CODEX_THREAD_ID={tid}\0CODEX_TOOL_CALL_ID={call}\0OTHER=hidden-value\0".encode()
+        )
+        (folder / "cmdline").write_bytes(
+            f"/bin/codex\0exec\0-m\0example\0任务 {pid}\npassword=hidden-value\0".encode()
+        )
+        return folder
+
+    first = worker(11, "wrap")
+    worker(12, "wrap")
+    worker(13, "wrap", "other")
+    worker(14, "finished")
+    worker(15, "direct")
+    fake["terminals"] = [
+        {"itemId": "wrap", "command": "python3 research.py"},
+        {"itemId": "direct", "command": "codex exec '直接调用'"},
+    ]
+    with client(write=False) as c:
+        url = f"/api/threads/{ID}"
+        tasks = c.get(url).json()["thread"]["tasks"]
+        assert len(tasks) == 3 and all(t["agent"] for t in tasks)
+        assert any(t["id"] == "direct" for t in tasks)
+        assert "hidden-value" not in str(tasks)
+        task = next(t for t in tasks if t["preview"].startswith("任务 11"))
+        assert task["terminalId"] == "wrap"
+        detail = c.get(url + "/agent", params={"task": task["id"]}).json()
+        assert "任务 11" in detail["input"] and "hidden-value" not in str(detail)
+        (first / "stat").write_text("11 (codex) " + "0 " * 19 + "20")
+        assert c.get(url + "/agent", params={"task": task["id"]}).status_code == 404
+        fake["terminals"].clear()
+        assert c.get(url + "/agent", params={"task": task["id"]}).status_code == 404
+        monkeypatch.setattr(live_cli, "PROC", tmp_path / "missing")
+        fake["terminals"] = [{"itemId": "shell", "command": "python3 task.py"}]
+        assert not c.get(url).json()["thread"]["tasks"][0]["agent"]
+
+
 def test_running_tasks_scoped_and_independent_of_chat_history(fake):
     child = {
         "id": "child",
@@ -1639,10 +1713,93 @@ def test_registered_project_and_permission_across_restart(fake):
         assert thread["lastSandbox"] == "workspaceWrite"
 
 
+def test_context_window_is_scoped_and_uses_last_inference(fake, tmp_path):
+    url = "/api/threads/" + ID + "/context"
+    rollout.SESSIONS.mkdir()
+    path = rollout.SESSIONS / f"rollout-date-{ID}.jsonl"
+    fake["path"] = str(path)
+    info = {
+        "model_context_window": 258400,
+        "last_token_usage": {"total_tokens": 12345},
+        "total_token_usage": {"total_tokens": 990000},
+    }
+    row = {"type": "event_msg", "payload": {"type": "token_count", "info": info}}
+    with client(write=False) as c:
+        assert c.get(url).json() is None
+        path.write_text(json.dumps(row) + '\n{"type":"event_msg",')
+        assert c.get(url).json() == {"used": 12345, "limit": 258400}
+        path.write_text(json.dumps(row) + '\n{"type":"compacted"}\n')
+        assert c.get(url).json() is None
+        path.unlink()
+        outside = tmp_path / path.name
+        outside.write_text(json.dumps(row))
+        path.symlink_to(outside)
+        assert c.get(url).json() is None
+        fake["cwd"] = "/other"
+        assert c.get(url).status_code == 404
+        assert "thread/resume" not in fake["calls"]
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed"])
+def test_compact_uses_native_request(fake, outcome):
+    fake["compact_status"] = outcome
+    with client() as c:
+        result = c.post(
+            "/api/compact", json={"id": ID, "turn": "turn"}, headers=HEADERS
+        )
+        assert result.json() == {"status": outcome}
+        assert fake["compact_params"] == {"threadId": ID}
+        assert fake["calls"].count("thread/compact/start") == 1
+        assert "turn/start" not in fake["calls"]
+
+
+@pytest.mark.parametrize("lost_scope", [False, True])
+def test_compact_queued_once_until_thread_idle(fake, monkeypatch, lost_scope):
+    monkeypatch.setattr(server, "COMPACT_POLL_SECONDS", 0.02)
+    fake["busy"] = True
+    url = f"/api/threads/{ID}"
+    with client(all_chats=True) as c:
+        for _ in range(2):
+            result = c.post(
+                "/api/compact", json={"id": ID, "turn": "turn"}, headers=HEADERS
+            )
+            assert result.json() == {"status": "queued"}
+        assert c.get(url).json()["thread"]["compact"] == "queued"
+        assert "thread/resume" not in fake["calls"]
+        assert "thread/compact/start" not in fake["calls"]
+        if lost_scope:
+            fake["cwd"] = "/elsewhere"
+        fake.update(busy=False, turn="next")
+        for _ in range(100):
+            time.sleep(0.02)
+            if c.get(url).json()["thread"]["compact"] == (
+                "failed" if lost_scope else "completed"
+            ):
+                break
+        else:
+            pytest.fail("queued compaction did not settle")
+        assert fake["calls"].count("thread/compact/start") == (0 if lost_scope else 1)
+        assert "turn/start" not in fake["calls"]
+
+
+def test_compact_rejects_readonly_stale_and_unlisted(fake):
+    def post():
+        return c.post("/api/compact", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+
+    with client(write=False) as c:
+        assert post().status_code == 403
+    with client(all_chats=True) as c:
+        fake.update(busy=True, turn="different")
+        assert post().status_code == 409
+        fake.update(turn="turn", listed=False)
+        assert post().status_code == 404
+    assert "thread/compact/start" not in fake["calls"]
+
+
 def test_external_permission_uses_scoped_context(fake, tmp_path):
     url = "/api/threads/" + ID
-    permissions.SESSIONS.mkdir()
-    path = permissions.SESSIONS / f"rollout-date-{ID}.jsonl"
+    rollout.SESSIONS.mkdir()
+    path = rollout.SESSIONS / f"rollout-date-{ID}.jsonl"
     fake["path"] = str(path)
 
     def row(turn, cwd=ROOT):
@@ -1748,8 +1905,8 @@ def test_pending_inserts_match_by_client_id_until_recorded(fake):
 
 
 def test_moved_permission_is_only_a_hint_on_first_open(fake, tmp_path):
-    permissions.SESSIONS.mkdir()
-    path = permissions.SESSIONS / f"rollout-date-{ID}.jsonl"
+    rollout.SESSIONS.mkdir()
+    path = rollout.SESSIONS / f"rollout-date-{ID}.jsonl"
     fake["path"] = str(path)
     context = {
         "turn_id": "turn",

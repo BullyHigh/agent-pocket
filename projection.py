@@ -21,6 +21,7 @@ from cli_loop import parse_loop, review_result
 __all__ = [
     "agent_text",
     "child_task",
+    "cli_args",
     "cli_detail",
     "command_detail",
     "project_item",
@@ -199,7 +200,7 @@ def _preview(text):
     return _clean_detail(line + ("…" if len(lines) > 1 else "")) or ""
 
 
-def _cli_details(args, *, loop_variable=None, python=False):
+def cli_args(args, *, loop_variable=None, python=False, literal=False):
     # Only accept a positional prompt after options we can parse unambiguously.
     for arg in args:
         if arg == "--":
@@ -265,7 +266,7 @@ def _cli_details(args, *, loop_variable=None, python=False):
     if mode:
         info.append(mode)
     # _invocations inserts a separator after each newline, including quoted ones.
-    if not python:
+    if not python and not literal:
         prompt = prompt.replace("\n;", "\n")
         if prompt != loop_variable and re.fullmatch(r"\$(?:\w+|\{\w+\})", prompt):
             # There is no shell environment in a saved command.
@@ -352,14 +353,14 @@ def _cli_call(script):
         return
     args = _python_argv(script)
     if args is not None:
-        if details := _cli_details(args, python=True):
+        if details := cli_args(args, python=True):
             return *details, True
         return
     for words in _invocations(script):
         if (
             words[0].rsplit("/", 1)[-1] == "codex"
             and words[1:2] == ["exec"]
-            and (details := _cli_details(words[2:]))
+            and (details := cli_args(words[2:]))
         ):
             return *details, False
 
@@ -470,7 +471,7 @@ def _operation(binary, args):
 def _batch(script):
     loop = parse_loop(script)
     if loop:
-        details = _cli_details([*loop.args, loop.variable], loop_variable=loop.variable)
+        details = cli_args([*loop.args, loop.variable], loop_variable=loop.variable)
         if details and details[1] == loop.variable:
             return loop, details[0]
     return None
