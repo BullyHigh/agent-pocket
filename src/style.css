@@ -269,6 +269,13 @@ aside {
 .switcher {
   height: 100%;
 }
+.chat-bar .icon {
+  width: auto;
+  min-width: 38px;
+  padding: 0 10px 0 5px;
+  gap: 11px;
+  border-radius: 8px;
+}
 .switcher {
   display: flex;
   align-items: center;

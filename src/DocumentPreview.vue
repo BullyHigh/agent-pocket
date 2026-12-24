@@ -28,7 +28,6 @@ async function staticPage(source: string) {
       'button',
       'select',
       'textarea',
-      'img',
       'video',
       'audio',
       'source',
@@ -36,11 +35,19 @@ async function staticPage(source: string) {
     FORBID_ATTR: ['download', 'target', 'srcset'],
   })
   if (!clean) throw new Error('Invalid HTML')
+  for (const image of clean.querySelectorAll('img')) {
+    if (
+      !/^data:image\/(?:png|jpe?g|gif|webp);base64,/i.test(
+        image.getAttribute('src') || '',
+      )
+    )
+      image.remove()
+  }
   // Bare fragments in srcdoc would resolve against the chat page.
   for (const a of clean.querySelectorAll('a[href^="#"]')) {
     a.setAttribute('href', 'about:srcdoc' + a.getAttribute('href'))
   }
-  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">${clean.outerHTML}`
+  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><style>img {max-width:100%;height:auto}</style>${clean.outerHTML}`
 }
 
 onMounted(async () => {
@@ -60,11 +67,20 @@ onMounted(async () => {
     }
     const source = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
     if (source.includes('\0')) throw new Error('binary')
-    // Large text files stay readable without parsing a whole document on mobile.
-    large.value = bytes.byteLength > 2 * 1024 * 1024
+    // An illustrated report can have very little markup and several MiB of photos.
+    const html = ext === 'html' || ext === 'htm'
+    const limit = 2 * 1024 * 1024
+    large.value =
+      bytes.byteLength > limit &&
+      (!html ||
+        new TextEncoder().encode(
+          source.replace(
+            /data:image\/(?:png|jpe?g|gif|webp);base64,[a-z\d+/=]+/gi,
+            '',
+          ),
+        ).length > limit)
     if (large.value) text.value = source
-    else if (ext === 'html' || ext === 'htm')
-      text.value = await staticPage(source)
+    else if (html) text.value = await staticPage(source)
     else if (ext === 'md' || ext === 'markdown')
       text.value = renderMarkdown(source)
     else text.value = source

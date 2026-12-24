@@ -8,12 +8,18 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import unquote
 from uuid import uuid4
 
 from fastapi import HTTPException
 
+if TYPE_CHECKING:
+    from recorded_images import Picture
+
 STORE = Path.home() / ".local/share/codex-web"
+CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+VISUALIZATIONS = CODEX_HOME / "visualizations"
 MAX_FILE = 25 * 1024 * 1024
 MARKER = "\n\n[Codex Web 附件]\n"
 IMAGE_SUFFIXES = {".png", ".jpeg", ".jpg", ".gif", ".webp"}
@@ -37,6 +43,13 @@ def image_type(data):
 
 def upload_dir(project):
     return STORE / "uploads" / hashlib.sha256(os.fsencode(project)).hexdigest()[:24]
+
+
+def delivery_path(thread_id, path):
+    """Only an explicitly exported copy can restore a link outside the roots."""
+    return (
+        STORE / "deliveries" / thread_id / hashlib.sha256(os.fsencode(path)).hexdigest()
+    )
 
 
 def save(project, name, data):
@@ -118,21 +131,30 @@ class Asset:
     data: str = ""
     index: int | None = None
     source: str | None = None
+    recording: "Picture | None" = None
+    delivery: Path | None = None
 
     def summary(self):
         return {"name": self.name, "image": self.image}
 
-    def read(self):
+    def read(self, *, download=False):
         try:
-            if self.path:
-                with open_owned(self.root, self.path) as f:
+            if self.root and self.path:
+                path = self.delivery or self.path
+                if (
+                    self.delivery
+                    and not download
+                    and self.path.suffix.lower() in (".html", ".htm")
+                ):
+                    preview = path.with_suffix(".preview")
+                    if preview.is_file():
+                        path = preview
+                with open_owned(self.root, path) as f:
                     data = f.read(MAX_FILE + 1)
             else:
-                encoded = (
-                    self.data.partition(",")[2]
-                    if self.data.startswith("data:")
-                    else self.data
-                )
+                encoded = self.recording.read() if self.recording else self.data
+                if encoded.startswith("data:"):
+                    encoded = encoded.partition(",")[2]
                 data = base64.b64decode(encoded, validate=True)
         except (ValueError, OSError, binascii.Error) as exc:
             raise HTTPException(404, "附件不可用或原文件已移除") from exc
@@ -144,7 +166,52 @@ class Asset:
         return data, mime or "application/octet-stream"
 
 
-def collect(item, project, projects, visible=None, *, registered_home=None):
+def _roots(path, kind, image, project, projects, registered_home, thread_id):
+    """Explicit deliveries and recordings do not widen the project's file scope."""
+    if path.is_relative_to(VISUALIZATIONS):
+        parts = path.relative_to(VISUALIZATIONS).parts
+        if (
+            kind in ("agentMessage", "imageView")
+            and image
+            and len(parts) >= 5
+            and parts[3] == thread_id
+            and re.fullmatch(r"\d{4}/\d{2}/\d{2}", "/".join(parts[:3]))
+        ):
+            yield VISUALIZATIONS
+        return
+
+    configured = project in projects.values()
+    if configured or kind == "agentMessage":
+        yield STORE / "outbox"
+    if configured:
+        yield Path("/mnt/data")
+        yield project
+        if image:
+            yield from (root for root in projects.values() if root != project)
+            yield Path("/tmp")
+            yield Path.home() / "scratch"
+            yield CODEX_HOME / "attachments"
+            yield CODEX_HOME / "generated_images"
+    elif (
+        registered_home is not None
+        and image
+        and kind in ("imageView", "agentMessage")
+        and path.is_relative_to(project)
+    ):
+        # Pin ancestors as well if an opened directory is swapped for a link.
+        yield registered_home
+
+
+def collect(
+    item,
+    project,
+    projects,
+    visible=None,
+    *,
+    registered_home=None,
+    thread_id=None,
+    recording=None,
+):
     """Use the same item order for compact history and individual downloads."""
     result = []
     uploads = upload_dir(project) if project is not None else None
@@ -172,50 +239,44 @@ def collect(item, project, projects, visible=None, *, registered_home=None):
                 return False
             path = imported
         image = picture or path.suffix.lower() in IMAGE_SUFFIXES
+        for index, asset in enumerate(result, 1):
+            if asset.path == path:
+                asset.image |= image
+                return index
+        # A tool snapshot reads only already-returned pixels from this thread.
+        # It never authorizes opening an unregistered path on disk.
+        if image and recording and not any(SENSITIVE.search(p) for p in path.parts):
+            picture = recording(path)
+            if picture:
+                result.append(Asset(path.name, True, path=path, recording=picture))
+                return len(result)
         roots = [uploads]
-        # A thread's cwd selects its upload bucket, not a new file-serving root.
-        configured = not upload and project in projects.values()
-        # Explicit deliveries belong to the authorized chat even when a
-        # directory rename leaves its project registration out of date.
-        if configured or kind == "agentMessage":
-            roots.append(STORE / "outbox")
-        if configured:
-            roots += [Path("/mnt/data"), project]
-            if image:
-                roots += [
-                    *projects.values(),
-                    Path("/tmp"),
-                    Path.home() / "scratch",
-                    Path.home() / ".codex/attachments",
-                    Path.home() / ".codex/generated_images",
-                ]
-        elif (
-            registered_home is not None
-            and image
-            and kind in ("imageView", "agentMessage")
-            and path.is_relative_to(project)
-        ):
-            # Walk from home so swapping a project ancestor for a
-            # symlink after registration cannot redirect the image read.
-            roots.append(registered_home)
+        if not upload:
+            roots.extend(
+                _roots(path, kind, image, project, projects, registered_home, thread_id)
+            )
         for root in roots:
             if not path.is_relative_to(root):
                 continue
             parts = path.relative_to(root).parts
             if not parts or any(p.startswith(".") for p in parts):
                 continue
-            if root == uploads and (
-                len(parts) != 2 or not re.fullmatch("[a-f0-9-]{36}", parts[0])
-            ):
+            if root == uploads:
+                if len(parts) != 2 or not re.fullmatch("[a-f0-9-]{36}", parts[0]):
+                    continue
+            elif any(SENSITIVE.search(p) for p in parts):
                 continue
-            if root != uploads and any(SENSITIVE.search(p) for p in parts):
-                continue
-            for index, asset in enumerate(result, 1):
-                if asset.path == path:
-                    asset.image |= image
-                    return index
             result.append(Asset(path.name, image, path, root))
             return len(result)
+        if (
+            kind == "agentMessage"
+            and thread_id
+            and not any(p.startswith(".") or SENSITIVE.search(p) for p in path.parts)
+        ):
+            copy = delivery_path(thread_id, path)
+            if copy.is_file():
+                result.append(Asset(path.name, image, path, STORE, delivery=copy))
+                return len(result)
         return False
 
     def inline(data, index=None, source=None, *, original=None):

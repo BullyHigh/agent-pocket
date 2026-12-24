@@ -40,6 +40,7 @@ export interface PermissionChoice {
 }
 export const defaultChoice = { model: 'gpt-6.3-astra', effort: 'high' }
 export interface RunningTask {
+  reportTurn?: string
   terminalId?: string
   id: string
   name: string
@@ -149,8 +150,10 @@ export interface Message {
   role: 'user' | 'assistant' | 'activity'
   text: string
   detail?: string
+  imageUnavailable?: boolean
   hasCommand?: boolean
   agentId?: string
+  agentReports?: Message[]
   task?: RunningTask
   batch?: RunningTask[]
   attachments?: Attachment[]

@@ -673,7 +673,7 @@ try {
   await manage.goto(
     'http://127.0.0.1:' + server.address().port + '/#/' + targetId,
   )
-  await manage.getByLabel('配置', { exact: true }).click()
+  await manage.locator('.chat-bar').getByText('运行中', { exact: true }).tap()
   await manage.getByText('剩余 94%').waitFor()
   await manage.getByText('剩余 300 / 400 tokens').waitFor()
   const ring = manage.getByRole('meter', { name: '上下文已用比例' })
@@ -1009,12 +1009,17 @@ try {
     questions: [{ title: '请选择颜色', options: ['蓝色', '绿色'] },
       { title: '补充说明', options: [] }] }]
   const replies = []
+  let rejectSkip = false
   let formSocket
   await formPage.routeWebSocket('**/api/live/*', (socket) => { formSocket = socket })
   await formPage.route('**/api/config', (r) => r.fulfill({
     json: { projects: ['example'], scope: 'test', writable: true },
   }))
   await formPage.route('**/api/send', (r) => {
+    if (rejectSkip) {
+      rejectSkip = false
+      return r.fulfill({ status: 409, json: { detail: '本次未发送' } })
+    }
     replies.push(r.request().postDataJSON())
     return r.fulfill({ json: { id: targetId, turn: 'turn' } })
   })
@@ -1049,7 +1054,27 @@ try {
   assert.deepEqual(replies[0].attachments, [])
   assert.equal(await ordinary.inputValue(), '原来的草稿')
   await formPage.getByText('draft.txt').waitFor()
+  const skip = answerButton('跳过')
+  assert.equal(await skip.count(), 0)
   messages.pop()
+  // A partial form can be skipped without sharing the selection or chat draft.
+  messages[0] = { ...messages[0], id: 'turn/another-form' }
+  formSocket.send(JSON.stringify(messages[0]))
+  const partialChoice = formPage.locator('.questions').filter({ has: skip }).getByText('绿色')
+  await partialChoice.tap()
+  rejectSkip = true
+  await skip.tap()
+  await formPage.getByText('本次未发送').waitFor()
+  assert.equal(await partialChoice.getAttribute('aria-pressed'), 'true')
+  await skip.evaluate(b => { b.click(); b.click() })
+  await formPage.getByText('已跳过').waitFor()
+  assert.equal(replies.length, 2)
+  assert.equal(replies[1].mode, 'steer')
+  assert.equal(replies[1].turn, 'turn')
+  assert.equal(replies[1].text, '跳过这份表单，不作选择。')
+  assert.deepEqual(replies[1].attachments, [])
+  assert.equal(await ordinary.inputValue(), '原来的草稿')
+  await formPage.getByText('draft.txt').waitFor()
   formThread.state = 'completed'
   delete formThread.turn
   await formPage.reload()
@@ -1057,17 +1082,23 @@ try {
   await notes.fill('深色')
   await answerButton('发送回答').tap()
   await formPage.getByText('已提交回答').waitFor()
-  assert.equal(replies[1].mode, 'start')
-  assert.equal(replies[1].text, '1. 红色\n2. 深色')
+  assert.equal(replies[2].mode, 'start')
+  assert.equal(replies[2].text, '1. 红色\n2. 深色')
+  await formPage.reload()
+  await skip.tap()
+  await formPage.getByText('已跳过').waitFor()
+  assert.equal(replies[3].mode, 'start')
+  assert.equal(replies[3].text, replies[1].text)
   formThread.latest = 'other'
   await formPage.reload()
   await answerButton('绿色').tap()
   await notes.fill('浅色')
   await answerButton('填入输入框').tap()
+  assert.equal(await skip.count(), 0)
   assert.equal(await ordinary.inputValue(), '原来的草稿\n1. 绿色\n2. 浅色')
-  assert.equal(replies.length, 2)
+  assert.equal(replies.length, 4)
   await formPage.close()
-  console.log('Mobile inline question choices, custom answers, draft and turn isolation OK')
+  console.log('Mobile inline question choices, skipping, retries, draft and turn isolation OK')
   const perms = await browser.newPage({ viewport: { width: 360, height: 780 } })
   perms.setDefaultTimeout(5000)
   let identity = 'one'
@@ -1368,6 +1399,12 @@ try {
     if (url.pathname === '/api/threads') return r.fulfill({ json: { threads: [thread] } })
     if (url.pathname.endsWith('/agent')) {
       const task = url.searchParams.get('task')
+      if (task === 'report/one') {
+        assert.equal(url.searchParams.get('turn'), 'turn')
+        return r.fulfill({ json: {
+          name: 'Flash', input: '检查报告', output: '报告已完成', status: 'completed',
+        } })
+      }
       if (task === 'batch/1/pair') {
         assert.equal(url.searchParams.get('turn'), 'turn')
         return r.fulfill({ json: {
@@ -1718,6 +1755,10 @@ try {
       role: 'assistant',
       phase: 'final_answer',
       text: '完整回复',
+      agentReports: ['one', 'two'].map(id => ({
+        id: 'turn/report/' + id, role: 'activity', text: '任务 ' + id,
+        agentId: 'report/' + id, status: 'completed',
+      })),
     },
     { id: 'next', role: 'user', text: '其他端消息' },
   )
@@ -1747,6 +1788,11 @@ try {
   await real.locator('.chat-bar').getByText('已完成').waitFor()
   assert.equal(await real.locator('.working').count(), 0)
   assert.deepEqual(await real.locator('.markdown').allInnerTexts(), ['继续检查', '完整回复'])
+  await real.getByText('子Agent · 2 项任务').click()
+  await real.getByText('任务 one', { exact: false }).click()
+  await agentPage.getByText('报告已完成').waitFor()
+  await agentPage.getByLabel('关闭子Agent 详情').click()
+  await agentPage.waitFor({ state: 'hidden' })
   assert.equal(await draft.inputValue(), '未发送的草稿')
   assert.equal(posts, 0)
   console.log('Foreground sync, deduplicated final answer, draft, no retry OK')
@@ -2301,7 +2347,10 @@ try {
   const contents = [
     '文本说明',
     '# 原稿标题',
-    '<style>h1{color:navy}</style><a href="#end">结尾</a><h1 style="margin-top:120vh" id="end">末章</h1><script>document.body.innerHTML=""</script>',
+    '<style>h1{color:navy}</style><a href="#end">结尾</a>' +
+      '<img src="data:image/png;base64,' + icon.toString('base64') + '">' +
+      '<img src="https://example.invalid/test.png"><img src="data:image/svg+xml;base64,AAAA">' +
+      '<h1 style="margin-top:120vh" id="end">末章</h1><script>document.body.innerHTML=""</script>',
     pdf,
     Buffer.from([0, 255]),
   ]
@@ -2479,6 +2528,7 @@ try {
   await files.keyboard.press('Escape')
   await files.getByLabel('预览 阅读版.html').click()
   const reader = fileDialog.frameLocator('iframe')
+  await reader.locator('img').evaluate(image => image.decode())
   await reader.getByText('结尾').click()
   await reader.getByText('末章').waitFor()
   assert.ok(await reader.locator('body').evaluate(el => el.ownerDocument.scrollingElement.scrollTop > 0))

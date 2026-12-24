@@ -7,12 +7,12 @@ const props = defineProps<{
   questions: Question[]
   mode?: 'steer' | 'start' | 'draft'
   disabled: boolean
-  sent: boolean
+  result?: 'answered' | 'skipped'
 }>()
 const actions = { steer: '插入本轮', start: '发送回答', draft: '填入输入框' }
 export type Answer = { text: string; custom: boolean }
 const answers = defineModel<Answer[]>({ default: () => [] })
-const emit = defineEmits<{ answer: [text: string] }>()
+const emit = defineEmits<{ answer: [text: string | null] }>()
 const ready = computed(() => props.questions.every((_, i) => answers.value[i]?.text.trim()))
 
 function choose(index: number, text: string, custom = false) {
@@ -21,7 +21,7 @@ function choose(index: number, text: string, custom = false) {
   answers.value = next
 }
 function submit() {
-  if (!ready.value || props.disabled || props.sent) return
+  if (!ready.value || props.disabled || props.result) return
   const lines = props.questions.map((_, i) => answers.value[i].text.trim())
   emit('answer', lines.length === 1 ? lines[0] : lines.map((v, i) => `${i + 1}. ${v}`).join('\n'))
 }
@@ -29,32 +29,45 @@ function submit() {
 
 <template>
   <div class="questions">
-    <fieldset v-for="(q, i) in questions" :key="i" :disabled="sent || disabled">
+    <fieldset v-for="(q, i) in questions" :key="i" :disabled="!!result || disabled">
       <legend>{{ q.title }}</legend>
-      <button
-        v-for="(option, j) in q.options"
-        :key="j"
-        type="button"
-        :aria-pressed="!answers[i]?.custom && answers[i]?.text === option"
-        @click="choose(i, option)"
-      >
-        {{ option }}
-        <Check v-if="!answers[i]?.custom && answers[i]?.text === option" aria-hidden="true" />
-      </button>
-      <textarea
-        v-if="mode && (!sent || answers[i]?.custom)"
-        rows="1"
-        :aria-label="q.title"
-        :placeholder="q.options.length ? '也可以自己填写' : '输入回答'"
-        :value="answers[i]?.custom ? answers[i].text : ''"
-        @input="choose(i, ($event.target as HTMLTextAreaElement).value, true)"
-      ></textarea>
+      <template v-if="result !== 'skipped'">
+        <button
+          v-for="(option, j) in q.options"
+          :key="j"
+          type="button"
+          :aria-pressed="!answers[i]?.custom && answers[i]?.text === option"
+          @click="choose(i, option)"
+        >
+          {{ option }}
+          <Check v-if="!answers[i]?.custom && answers[i]?.text === option" aria-hidden="true" />
+        </button>
+        <textarea
+          v-if="mode && (!result || answers[i]?.custom)"
+          rows="1"
+          :aria-label="q.title"
+          :placeholder="q.options.length ? '也可以自己填写' : '输入回答'"
+          :value="answers[i]?.custom ? answers[i].text : ''"
+          @input="choose(i, ($event.target as HTMLTextAreaElement).value, true)"
+        ></textarea>
+      </template>
     </fieldset>
     <div v-if="mode" class="submit">
-      <span v-if="sent" role="status">已提交回答</span>
-      <button v-else class="primary" :disabled="disabled || !ready" @click="submit">
-        {{ actions[mode] }}
-      </button>
+      <span v-if="result" role="status">{{ result === 'skipped' ? '已跳过' : '已提交回答' }}</span>
+      <template v-else>
+        <button
+          v-if="mode !== 'draft'"
+          type="button"
+          class="skip"
+          :disabled="disabled"
+          @click="emit('answer', null)"
+        >
+          跳过
+        </button>
+        <button type="button" class="primary" :disabled="disabled || !ready" @click="submit">
+          {{ actions[mode] }}
+        </button>
+      </template>
     </div>
   </div>
 </template>
@@ -123,8 +136,15 @@ textarea:focus {
   display: flex;
   justify-content: flex-end;
   align-items: center;
+  gap: 10px;
   margin-top: 8px;
   color: var(--muted);
   font-size: 13px;
+}
+.skip {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 7px;
+  background: #f5f7fa;
 }
 </style>

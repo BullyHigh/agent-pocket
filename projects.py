@@ -125,7 +125,7 @@ class Catalog:
         self.cfg.projects, self.cfg.project_ids = paths, ids
         self.downloads = downloads
 
-    def collect(self, item, project, visible=None):
+    def collect(self, item, project, visible=None, *, thread_id, recording=None):
         registered = project in self.cfg.projects.values()
         return attachments.collect(
             item,
@@ -133,6 +133,8 @@ class Catalog:
             self.downloads,
             visible,
             registered_home=HOME if registered else None,
+            thread_id=thread_id,
+            recording=recording,
         )
 
     def unregistered(self):

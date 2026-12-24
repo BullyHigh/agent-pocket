@@ -6,7 +6,7 @@ import { useRunClock } from './runClock'
 import type { RunningTask } from './api'
 
 const props = defineProps<{ tasks: RunningTask[]; syncedAt: number }>()
-const emit = defineEmits<{ agent: [id: string] }>()
+const emit = defineEmits<{ agent: [id: string, turn?: string] }>()
 const groups = computed(() =>
   [
     { agent: false, label: 'Bash', icon: Terminal },
@@ -76,7 +76,7 @@ function duration(task: RunningTask) {
         v-for="task in selected.entries"
         :key="task.id"
         class="entry"
-        @click="task.agent && emit('agent', task.id)"
+        @click="task.agent && emit('agent', task.id, task.reportTurn)"
       >
         <span class="identity">
           <strong>{{ task.name }}</strong>

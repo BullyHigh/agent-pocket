@@ -11,6 +11,7 @@ from pathlib import Path
 from fastapi import HTTPException
 from websockets.asyncio.client import unix_connect
 
+import agent_reports
 import attachments
 from live_cli import live_tasks
 from permissions import MODES, approval_mode
@@ -21,6 +22,7 @@ from projection import (
     command_detail,
     project_item,
 )
+from recorded_images import recordings
 
 SOCKET = (
     Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
@@ -271,9 +273,13 @@ async def command(rpc, tid, key):
     return command_detail(item)
 
 
-async def media(rpc, tid, key, index, project, catalog):
+async def media(rpc, tid, key, index, project, catalog, path=None):
     item = await stored_item(rpc, tid, key)
-    assets = catalog.collect(item, project)
+    turn = key.partition("/")[0]
+    pictures = await asyncio.to_thread(recordings, path, tid, [(turn, item)])
+    assets = catalog.collect(
+        item, project, thread_id=tid, recording=pictures.get((turn, item["id"]))
+    )
     if index < 0 or index >= len(assets):
         raise HTTPException(404, "未找到该附件")
     asset = assets[index]
@@ -281,7 +287,7 @@ async def media(rpc, tid, key, index, project, catalog):
         result = await rpc.call(
             "thread/images/read",
             threadId=tid,
-            turnId=key.partition("/")[0],
+            turnId=turn,
             itemId=item["id"],
             index=asset.index,
             sourceKey=asset.source,
@@ -290,8 +296,29 @@ async def media(rpc, tid, key, index, project, catalog):
     return asset
 
 
-async def history(rpc, tid, cursor, project=None, catalog=None):
+def _display(item, tid, turn, project, catalog, pictures):
+    visible = project_item(item)
+    if catalog is None or (not visible and item.get("type") != "functionCallOutput"):
+        return visible
+    assets = catalog.collect(
+        item,
+        project,
+        visible,
+        thread_id=tid,
+        recording=pictures.get((turn, item.get("id"))),
+    )
+    if assets:
+        if not visible:
+            visible = {"id": item["id"], "role": "activity", "text": "工具返回图片"}
+        visible["attachments"] = [asset.summary() for asset in assets]
+    elif item.get("type") == "imageView":
+        visible["imageUnavailable"] = True
+    return visible
+
+
+async def history(rpc, tid, cursor, project=None, catalog=None, path=None):
     entries, following = await _items(rpc, tid, cursor)
+    pictures = await asyncio.to_thread(recordings, path, tid, entries)
     out = []
     agents = {}
     for turn_id, item in entries:
@@ -310,19 +337,7 @@ async def history(rpc, tid, cursor, project=None, catalog=None):
                         model=model,
                         reasoningEffort=item.get("reasoningEffort") or effort,
                     )
-        visible = project_item(item)
-        if catalog is not None and (
-            visible or item.get("type") == "functionCallOutput"
-        ):
-            assets = catalog.collect(item, project, visible)
-            if assets:
-                if not visible:
-                    visible = {
-                        "id": item["id"],
-                        "role": "activity",
-                        "text": "工具返回图片",
-                    }
-                visible["attachments"] = [asset.summary() for asset in assets]
+        visible = _display(item, tid, turn_id, project, catalog, pictures)
         if visible:
             visible["id"] = turn_id + "/" + visible["id"]
             out.append(visible)
@@ -524,6 +539,14 @@ async def running_tasks(rpc, tid, projects, *, all_chats=False):
 
 async def agent_detail(rpc, tid, task, turn, projects, *, all_chats=False):
     await inspect_thread(rpc, tid, projects, all_chats=all_chats)
+    if task.startswith("report/"):
+        reports = await asyncio.to_thread(agent_reports.load, tid)
+        report = reports.get(task)
+        if report and turn == report.parent.partition("/")[0]:
+            parent = await stored_item(rpc, tid, report.parent)
+            if parent.get("type") == "agentMessage":
+                return report.detail()
+        raise HTTPException(404, "未找到这个子 Agent 的任务记录")
     if task.startswith("proc/"):
         rows = [
             row
@@ -870,10 +893,19 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
     approval = payload.approval or approval_mode(
         result.get("approvalPolicy"), result.get("approvalsReviewer")
     )
-    return tid, started["turn"]["id"], payload.sandbox or sandbox, approval, cwd
+    return (
+        tid,
+        started["turn"]["id"],
+        payload.sandbox or sandbox,
+        approval,
+        cwd,
+        result["thread"].get("path"),
+    )
 
 
-async def stream(rpc, tid, turn, publish, inbox=None):
+async def stream(
+    rpc, tid, turn, publish, inbox=None, *, project=None, catalog=None, path=None
+):
     # The submitting connection belongs to the worker, never to a browser tab.
     current = None
     loop = asyncio.get_running_loop()
@@ -907,7 +939,12 @@ async def stream(rpc, tid, turn, publish, inbox=None):
             current["text"] += p["delta"]
             publish(current)
         elif method in ("item/started", "item/completed"):
-            item = project_item(p["item"])
+            raw = p["item"]
+            if method == "item/completed" and catalog is not None:
+                pictures = await asyncio.to_thread(recordings, path, tid, [(turn, raw)])
+                item = _display(raw, tid, turn, project, catalog, pictures)
+            else:
+                item = project_item(raw)
             if not item:
                 continue
             item["id"] = turn + "/" + item["id"]

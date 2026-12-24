@@ -32,6 +32,7 @@ const error = ref('')
 const retry = ref(0)
 const group = ref<HTMLElement>()
 const grouped = computed(() => props.calls.length > 1)
+const reports = computed(() => props.calls.every(m => m.agentId?.startsWith('report/')))
 const collapsed = computed(() => grouped.value && !expanded.value)
 const rows = computed(() =>
   collapsed.value ? [props.calls.at(-1)!] : props.calls,
@@ -67,7 +68,7 @@ watch(
   { flush: 'post' },
 )
 function canOpen(call: Message) {
-  return !!(collapsed.value || call.agentId || call.hasCommand || call.detail || call.attachments?.length)
+  return !!(collapsed.value || call.agentId || call.hasCommand || call.detail || call.imageUnavailable || call.attachments?.length)
 }
 function toggle(call: Message) {
   if (collapsed.value) {
@@ -107,14 +108,16 @@ watch(
 <template>
   <div ref="group" class="tool-group">
     <button
-      v-if="grouped && expanded"
+      v-if="grouped && (expanded || reports)"
       class="tool-line"
-      aria-expanded="true"
-      @click="collapse"
+      :aria-expanded="expanded"
+      @click="expanded ? collapse() : expanded = true"
     >
-      <Terminal />工具调用 · {{ calls.length }} 条<ChevronRight />
+      <template v-if="reports"><AgentIcon />子Agent · {{ calls.length }} 项任务</template>
+      <template v-else><Terminal />工具调用 · {{ calls.length }} 条</template>
+      <ChevronRight />
     </button>
-    <div :class="{ children: grouped && expanded }">
+    <div v-if="!reports || !collapsed" :class="{ children: grouped && expanded }">
       <template v-for="m in rows" :key="m.id">
         <button
           class="tool-line"
@@ -128,7 +131,7 @@ watch(
           <span v-if="m.detail" class="summary">{{ m.detail }}</span>
           <span v-if="collapsed">· 等 {{ calls.length }} 条</span>
           <small
-            v-else-if="m.status && ((!m.agentId && expanded) || m.status !== 'completed')"
+            v-else-if="m.status && (reports || (!m.agentId && expanded) || m.status !== 'completed')"
             :class="m.status"
             >{{ states[m.status] }}</small
           >
@@ -140,6 +143,7 @@ watch(
             :message="m"
             :thread="thread"
           />
+          <span v-else-if="m.imageUnavailable">暂时没有可预览的图片。若任务已结束，请让 Agent 重新发送原图。</span>
           <pre v-else-if="!m.hasCommand">{{ m.detail }}</pre>
           <div v-else-if="error">
             {{ error }} <button @click="retry++">重试</button>

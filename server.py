@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
 from websockets.exceptions import WebSocketException
 
+import agent_reports
 import attachments
 import bridge
 import projects
@@ -401,7 +402,7 @@ def create_app(cfg: Settings):
         )
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         )
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
@@ -575,7 +576,7 @@ def create_app(cfg: Settings):
             turn = await bridge.latest(rpc, tid)
             summary = bridge.describe(t, cfg.projects, turn)
             root = Path(t["cwd"])
-            data = await bridge.history(rpc, tid, cursor, root, catalog)
+            data = await bridge.history(rpc, tid, cursor, root, catalog, t.get("path"))
             if not cursor:
                 if cfg.write:
                     if tid in compactions:
@@ -608,6 +609,9 @@ def create_app(cfg: Settings):
                     inserts.pop(key, None)
                 elif not cursor and key in inserts:
                     summary.setdefault("inserts", []).append(inserts[key])
+        reports = await asyncio.to_thread(agent_reports.load, tid)
+        if reports:
+            agent_reports.attach(reports, data["items"], None if cursor else summary)
         page = dict(thread=summary, **data)
         if cursor:
             return page
@@ -660,8 +664,10 @@ def create_app(cfg: Settings):
                 rpc, tid, cfg.projects, all_chats=cfg.all_chats
             )
             root = Path(t["cwd"])
-            asset = await bridge.media(rpc, tid, item, index, root, catalog)
-        data, mime = await asyncio.to_thread(asset.read)
+            asset = await bridge.media(
+                rpc, tid, item, index, root, catalog, t.get("path")
+            )
+        data, mime = await asyncio.to_thread(asset.read, download=download)
         disposition = "attachment" if download or not asset.image else "inline"
         return Response(
             data,
@@ -694,7 +700,7 @@ def create_app(cfg: Settings):
                         raise HTTPException(409, "仍有任务运行，请核对进度。")
                     if not p.id and catalog.selected(p.project) != paths.get(p.project):
                         raise HTTPException(409, "项目已变化，请重新选择目录。")
-                    tid, turn, sandbox, approval, cwd = await bridge.begin(
+                    tid, turn, sandbox, approval, cwd, path = await bridge.begin(
                         rpc,
                         p,
                         paths,
@@ -715,7 +721,16 @@ def create_app(cfg: Settings):
                     run.ready.set_result(
                         (200, {"id": tid, "turn": turn, "sandbox": sandbox})
                     )
-                await bridge.stream(rpc, tid, turn, run.publish, inbox)
+                await bridge.stream(
+                    rpc,
+                    tid,
+                    turn,
+                    run.publish,
+                    inbox,
+                    project=Path(cwd),
+                    catalog=catalog,
+                    path=path,
+                )
         except HTTPException as exc:
             run.ready.set_result((exc.status_code, {"detail": exc.detail}))
         except RPC_ERRORS as exc:

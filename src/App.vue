@@ -108,7 +108,7 @@ const findMessage = ref('')
 const seen = ref<Record<string, string>>({})
 // Rows unmount outside the scroll buffer. Keep answers with the other drafts.
 const questionDrafts = ref<Record<string, Answer[]>>({})
-const sentQuestions = ref(new Set<string>())
+const questionResults = ref(new Map<string, 'answered' | 'skipped'>())
 type Panel =
   'threads' | 'model' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval' | 'permissions'
 const sheet = ref<Panel>()
@@ -541,7 +541,7 @@ const pendingAgents = computed<Map<string, PendingAgent>>((previous) => {
   if (!thread || loading.value) return agents
   if (pending.value) return previous ?? agents
   for (const task of thread.tasks ?? []) {
-    if (!task.agent || task.terminalId) continue
+    if (!task.agent || task.terminalId || task.reportTurn) continue
     const prior = previous?.get(task.id)
     if (prior) agents.set(task.id, { ...prior, task })
     else if (thread.turn && active.value)
@@ -628,7 +628,7 @@ function problem(e: unknown) {
     e instanceof ApiError ? e.message : '连接中断，请检查网络或重新登录'
   if (e instanceof ApiError && [401, 403, 404].includes(e.code)) {
     questionDrafts.value = {}
-    sentQuestions.value.clear()
+    questionResults.value.clear()
     readVersion++
     listVersion++
     if (denied(e)) inserting.value = []
@@ -1126,13 +1126,14 @@ function questionMode(message: Message) {
   if (!turn || turnOf(message.id) !== turn + '/') return 'draft'
   return active.value ? 'steer' : 'start'
 }
-function answerQuestion(message: Message, text: string) {
+function answerQuestion(message: Message, text: string | null) {
   const mode = questionMode(message)
   if (!mode || busy.value || !current.value || pending.value) return
   const key = id.value + '/' + message.id
-  if (sentQuestions.value.has(key)) return
+  if (questionResults.value.has(key)) return
   // Older questions may belong to an unrelated task. Keep the reply editable.
   if (mode === 'draft') {
+    if (text === null) return
     draft.value = draft.value ? draft.value + '\n' + text : text
     nextTick(() => {
       resize()
@@ -1140,9 +1141,13 @@ function answerQuestion(message: Message, text: string) {
     })
     return
   }
-  void submit(mode, { key, text })
+  void submit(mode, {
+    key,
+    text: text ?? '跳过这份表单，不作选择。',
+    skipped: text === null,
+  })
 }
-async function submit(mode: SendMode = 'start', reply?: { key: string; text: string }) {
+async function submit(mode: SendMode = 'start', reply?: { key: string; text: string; skipped: boolean }) {
   if (
     !config.value.writable ||
     compacting.value ||
@@ -1206,7 +1211,8 @@ async function submit(mode: SendMode = 'start', reply?: { key: string; text: str
     })
     if (mode === 'start') delete choices.value[origin]
     if (reply) {
-      sentQuestions.value.add(reply.key)
+      questionResults.value.set(reply.key, reply.skipped ? 'skipped' : 'answered')
+      if (reply.skipped) delete questionDrafts.value[reply.key]
     } else if (mode === 'steer') {
       for (const f of selected) if (f.preview) URL.revokeObjectURL(f.preview)
     } else releaseFiles(origin)
@@ -1787,7 +1793,7 @@ onBeforeUnmount(() => {
               v-model="questionDrafts[id + '/' + m.id]"
               :questions="m.questions"
               :mode="questionMode(m)"
-              :sent="sentQuestions.has(id + '/' + m.id)"
+              :result="questionResults.get(id + '/' + m.id)"
               :disabled="!config.writable || busy || loading || !online || compacting || !!pending"
               @answer="answerQuestion(m, $event)"
             />
@@ -1803,6 +1809,15 @@ onBeforeUnmount(() => {
                 <Copy v-else />
               </button>
             </Attachments>
+            <ActivityGroup
+              v-if="m.agentReports?.length"
+              :calls="m.agentReports"
+              :expand="false"
+              :thread="id"
+              :load="api.command"
+              @agent="showAgent"
+              @denied="problem"
+            />
           </article>
         </template>
       </div>
@@ -2074,15 +2089,16 @@ onBeforeUnmount(() => {
           }}</strong>
           <ChevronUp />
         </button>
-        <small v-if="current">{{
-          loading ? '同步中' : compacting ? '压缩中' : states[current.state] || current.state
-        }}</small>
         <button
           class="icon"
           aria-label="配置"
+          :aria-describedby="current ? 'chat-status' : undefined"
           :disabled="!config.scope"
           @click="showSheet('settings')"
         >
+          <small v-if="current" id="chat-status">{{
+            loading ? '同步中' : compacting ? '压缩中' : states[current.state] || current.state
+          }}</small>
           <SlidersHorizontal />
         </button>
       </nav>

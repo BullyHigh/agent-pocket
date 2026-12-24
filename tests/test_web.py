@@ -607,7 +607,7 @@ def test_incremental_preview_reconnect(fake, monkeypatch):
     published = threading.Event()
     initial = {"id": "turn/m", "role": "assistant", "text": "😀你好"}
 
-    async def stream(rpc, tid, turn, publish, inbox):
+    async def stream(rpc, tid, turn, publish, inbox, **kwargs):
         publish(initial)
         await asyncio.to_thread(step.wait, 5)
         publish(dict(initial, text="😀你好，世界"))
@@ -2341,6 +2341,48 @@ def test_explicit_outbox_documents_survive_project_rename(
         assert c.get(url + "/media?item=t/m&index=0").status_code == 404
 
 
+def test_visualization_images_follow_thread_not_project(fake, tmp_path, monkeypatch):
+    import attachments
+
+    root = tmp_path / ".codex/visualizations"
+    monkeypatch.setattr(attachments, "VISUALIZATIONS", root)
+    day = root / "2026/12/23"
+    folder = day / ID
+    folder.mkdir(parents=True)
+    png = (ROOT / "public/icon-192.png").read_bytes()
+    paths = [folder / "phone-a.png", folder / "phone-b.png"]
+    for path in paths:
+        path.write_bytes(png)
+    other = day / str(uuid4()) / paths[0].name
+    other.parent.mkdir()
+    other.write_bytes(png)
+    doc = folder / "notes.md"
+    doc.write_text("not an image")
+    fake["cwd"] = str(tmp_path / "unregistered")
+    fake["items"] = [
+        {
+            "turnId": "t",
+            "item": {
+                "type": "agentMessage",
+                "id": "answer",
+                "text": f"![王庭]({paths[0]})\n![钟楼]({paths[1]})\n![其他]({other})\n[文档]({doc})",
+            },
+        }
+    ]
+    url = f"/api/threads/{ID}"
+    with client(all_chats=True) as c:
+        (item,) = c.get(url).json()["items"]
+        assert [a["name"] for a in item["attachments"]] == [p.name for p in paths]
+        assert str(paths[0]) not in item["text"] and str(paths[1]) not in item["text"]
+        media = url + "/media?item=t/answer&index="
+        for i in (0, 1):
+            assert c.get(media + str(i)).content == png
+        assert c.get(media + "2").status_code == 404
+        folder.rename(day / "moved")
+        folder.symlink_to(other.parent, target_is_directory=True)
+        assert c.get(media + "0").status_code == 404
+
+
 def test_opened_project_previews_its_tool_and_reply_images(fake, tmp_path, monkeypatch):
     monkeypatch.setattr(projects, "HOME", tmp_path)
     project = tmp_path / "projects" / "game"
@@ -2465,3 +2507,242 @@ def test_parallel_cli_terminal_and_history_use_same_ids(fake):
         assert c.get(second).json()["input"] == "检查样式"
         assert c.get(second.replace("batch/1/", "batch/2/")).status_code == 404
         assert c.get(second.replace("turn=turn", "turn=other")).status_code == 404
+
+
+def test_recorded_pictures_follow_tool_and_reply_without_access_to_disk(fake, tmp_path):
+    import base64
+
+    fake["cwd"] = str(tmp_path / "unregistered")
+    rollout.SESSIONS.mkdir()
+    log = rollout.SESSIONS / f"rollout-2026-12-24-{ID}.jsonl"
+    fake["path"] = str(log)
+    outside = tmp_path / "other project.png"
+    outside.write_bytes(b"changed on disk")
+    original = [b"\x89PNG\r\n\x1a\n" + bytes([i]) for i in (1, 2)]
+    paths = [outside, tmp_path / "gone.png"]
+    items = [
+        {"id": "one", "type": "imageView", "path": str(paths[0])},
+        {"id": "two", "type": "imageView", "path": str(paths[1])},
+        {"id": "reply", "type": "agentMessage", "text": f"![旧图]({outside})"},
+    ]
+    fake["items"] = [{"turnId": "t", "item": i} for i in items]
+    fake["items"].append({"turnId": "another", "item": items[-1]})
+
+    def event(item):
+        return {
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "thread_id": ID,
+                "turn_id": "t",
+                "item": item,
+            },
+        }
+
+    def response(**p):
+        return {"type": "response_item", "payload": p}
+
+    rows = [
+        response(type="custom_tool_call", name="exec", call_id="call"),
+        *[
+            event(dict(item, type="ImageView", path=path.as_uri()))
+            for item, path in zip(items[:2], paths)
+        ],
+    ]
+    output = response(
+        type="custom_tool_call_output",
+        call_id="call",
+        output=[
+            {
+                "type": "input_image",
+                "image_url": "data:image/png;base64," + base64.b64encode(b).decode(),
+            }
+            for b in original
+        ],
+    )
+    log.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows) + json.dumps(output)[:-1]
+    )
+    url = f"/api/threads/{ID}"
+    with client(all_chats=True) as c:
+
+        def media(key):
+            return c.get(url + "/media", params={"item": key, "index": 0})
+
+        assert media("t/one").status_code == 404
+        with log.open("a") as f:
+            f.write(
+                "}\n" + json.dumps(event(dict(items[-1], type="AgentMessage"))) + "\n"
+            )
+        page = {m["id"]: m for m in c.get(url).json()["items"]}
+        assert page["t/one"]["attachments"] == [{"image": True, "name": outside.name}]
+        assert page["t/reply"]["text"] == "旧图"
+        assert media("t/one").content == media("t/reply").content == original[0]
+        assert media("t/two").content == original[1]
+        assert media("another/reply").status_code == 404
+
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        rpc = AsyncMock()
+        rpc.event.side_effect = [
+            *[
+                {
+                    "method": "item/completed",
+                    "params": {"threadId": ID, "turnId": "t", "item": i},
+                }
+                for i in items
+            ],
+            {
+                "method": "turn/completed",
+                "params": {"threadId": ID, "turn": {"id": "t"}},
+            },
+        ]
+        seen = []
+        asyncio.run(
+            bridge.stream(
+                rpc,
+                ID,
+                "t",
+                seen.append,
+                project=tmp_path / "unregistered",
+                catalog=projects.Catalog(Settings(ORIGIN, {"web": ROOT})),
+                path=log,
+            )
+        )
+        assert seen == [page["t/" + i["id"]] for i in items]
+        log.unlink()
+        assert media("t/one").status_code == 404
+
+
+def test_unmatched_tool_outputs_are_not_previewed(fake, tmp_path):
+    fake["cwd"] = str(tmp_path / "unregistered")
+    rollout.SESSIONS.mkdir()
+    log = rollout.SESSIONS / f"rollout-test-{ID}.jsonl"
+    fake["path"] = str(log)
+    path = str(tmp_path / "not-published.png")
+    fake["items"] = [
+        {"turnId": "t", "item": {"id": "seen", "type": "imageView", "path": path}}
+    ]
+    url = f"/api/threads/{ID}"
+    image = {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+    with client(all_chats=True) as c:
+        for tid, call, count in [
+            (ID, "wrong", 1),
+            (ID, "same", 2),
+            (str(uuid4()), "same", 1),
+        ]:
+            rows = [
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "same",
+                    },
+                },
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "thread_id": tid,
+                        "turn_id": "t",
+                        "item": {"type": "ImageView", "id": "seen", "path": path},
+                    },
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call_output",
+                        "call_id": call,
+                        "output": [image] * count,
+                    },
+                },
+            ]
+            with log.open("a") as f:
+                for row in rows:
+                    f.write(json.dumps(row) + "\n")
+            assert c.get(url).json()["items"][0]["imageUnavailable"]
+            assert c.get(url + "/media?item=t/seen&index=0").status_code == 404
+
+
+def test_detached_reports_survive_parent_completion(fake, tmp_path, monkeypatch):
+    import attachments
+
+    monkeypatch.setattr(attachments, "STORE", tmp_path)
+    folder = tmp_path / "agent-reports"
+    folder.mkdir()
+    path = folder / f"{ID}.json"
+    task = {
+        "id": "job",
+        "parent": "t/answer",
+        "title": "溪石路面",
+        "name": "Flash",
+        "status": "inProgress",
+        "input": "模型任务",
+        "output": "",
+    }
+    fake["items"] = [
+        {
+            "turnId": "t",
+            "item": {"type": "agentMessage", "id": "answer", "text": "交件记录"},
+        }
+    ]
+    path.write_text(json.dumps([task]))
+    url = f"/api/threads/{ID}"
+    with client() as c:
+        assert c.get(url).json()["thread"]["tasks"][0]["id"] == "report/job"
+        task.update(status="completed", output="交件完成")
+        path.write_text(json.dumps([task]))
+        page = c.get(url).json()
+        assert not page["thread"].get("tasks")
+        assert "交件完成" not in str(page)
+        entry = page["items"][0]["agentReports"][0]
+        detail = url + "/agent?task=" + entry["agentId"]
+        assert c.get(detail + "&turn=t").json()["output"] == "交件完成"
+        assert c.get(detail + "&turn=wrong").status_code == 404
+        fake["items"] = []
+        assert c.get(detail + "&turn=t").status_code == 404
+
+
+def test_explicit_delivery_is_scoped_and_keeps_original_download(
+    fake, tmp_path, monkeypatch
+):
+    import attachments
+
+    monkeypatch.setattr(attachments, "STORE", tmp_path / ".store")
+    fake["cwd"] = str(tmp_path / "another")
+    path = tmp_path / "outside" / "画册.html"
+    path.parent.mkdir()
+    path.write_bytes(b"current file is not authorized")
+    fake["items"] = [
+        {
+            "turnId": "t",
+            "item": {
+                "type": "agentMessage",
+                "id": "m",
+                "text": f"[画册]({path}) [再读]({path})",
+            },
+        }
+    ]
+    other = attachments.delivery_path(str(uuid4()), path)
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"other thread")
+    url = f"/api/threads/{ID}"
+    media = url + "/media?item=t/m&index=0"
+    with client(all_chats=True) as c:
+        assert c.get(media).status_code == 404
+        copy = attachments.delivery_path(ID, path)
+        copy.parent.mkdir()
+        copy.write_bytes(b"delivered original")
+        preview = copy.with_suffix(".preview")
+        preview.write_bytes(b"static preview")
+        item = c.get(url).json()["items"][0]
+        assert item["text"] == "[画册](#attachment-1) [再读](#attachment-1)"
+        assert c.get(media).content == b"static preview"
+        assert c.get(media + "&download=true").content == b"delivered original"
+        preview.unlink()
+        assert c.get(media).content == b"delivered original"
+        copy.unlink()
+        copy.symlink_to(path)
+        assert c.get(media).status_code == 404
