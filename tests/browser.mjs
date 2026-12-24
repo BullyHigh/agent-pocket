@@ -2360,6 +2360,7 @@ try {
   }))
   const uploads = []
   const submissions = []
+  let missingImage = false
   await files.route('**/api/**', async (r) => {
     const req = r.request()
     const { pathname, searchParams } = new URL(req.url())
@@ -2387,6 +2388,8 @@ try {
         })
       }
     }
+    if (pathname.endsWith('/media') && missingImage && searchParams.get('item') === 'tool')
+      return r.fulfill({ status: 404, json: { detail: '原图已移除' } })
     if (pathname.endsWith('/media') && searchParams.get('item') === answer.id && !searchParams.has('download')) {
       const body = contents[Number(searchParams.get('index')) - 1]
       if (body) return r.fulfill({ body, headers: { 'Content-Disposition': 'attachment' } })
@@ -2424,6 +2427,7 @@ try {
           {
             ...answer,
             text: '这是蓝底的终端图标。[阅读原稿](#attachment-3)',
+            attachmentVersion: 'test-version',
             attachments: [pic, note, ...docs],
           },
         ],
@@ -2513,6 +2517,11 @@ try {
   )
   await files.getByLabel('关闭预览').click()
   const fileDialog = files.locator('dialog[open]')
+  missingImage = true
+  await files.locator('.tool-detail').getByLabel('预览 图标.png').click()
+  await fileDialog.getByRole('alert').filter({ hasText: '原图已移除' }).waitFor()
+  await files.getByLabel('关闭预览').click()
+  missingImage = false
   const unsolicited = []
   files.on('download', d => unsolicited.push(d))
   await files.getByLabel('预览 说明.txt').click()
@@ -2521,6 +2530,7 @@ try {
   assert.equal(await files.locator('.attachments').getByText('原稿.md').count(), 0)
   const inlineDownload = files.locator('.reply-body').getByLabel('下载 原稿.md')
   const downloadParams = new URL(await inlineDownload.getAttribute('href'), files.url()).searchParams
+  assert.equal(downloadParams.get('version'), 'test-version')
   assert.equal(downloadParams.get('index'), '2')
   assert.equal(downloadParams.get('download'), 'true')
   await files.getByText('阅读原稿.md', { exact: true }).click()

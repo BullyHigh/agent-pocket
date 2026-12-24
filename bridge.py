@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-import os
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,6 +12,7 @@ from websockets.asyncio.client import unix_connect
 
 import agent_reports
 import attachments
+from file_access import FilePolicy, codex_home
 from live_cli import live_tasks
 from permissions import MODES, approval_mode
 from projection import (
@@ -24,10 +24,7 @@ from projection import (
 )
 from recorded_images import recordings
 
-SOCKET = (
-    Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
-    / "app-server-control/app-server-control.sock"
-)
+SOCKET = codex_home() / "app-server-control/app-server-control.sock"
 MODEL = "gpt-6.3-astra"
 RPC_TIMEOUT_SECONDS = 18
 STATUS_CHECK_SECONDS = 30
@@ -273,52 +270,56 @@ async def command(rpc, tid, key):
     return command_detail(item)
 
 
-async def media(rpc, tid, key, index, project, catalog, path=None):
+def _attachments(item, turn, scope, pictures):
+    return attachments.collect(item, scope, pictures.get((turn, item.get("id"))))
+
+
+async def media(rpc, tid, key, index, scope, path, *, version=None):
     item = await stored_item(rpc, tid, key)
     turn = key.partition("/")[0]
-    pictures = await asyncio.to_thread(recordings, path, tid, [(turn, item)])
-    assets = catalog.collect(
-        item, project, thread_id=tid, recording=pictures.get((turn, item["id"]))
-    )
-    if index < 0 or index >= len(assets):
+    pictures = await recordings(path, tid, [(turn, item)])
+    parsed = _attachments(item, turn, scope, pictures)
+    if version is not None and version != parsed.version():
+        raise HTTPException(409, "附件列表已变化，请刷新会话后再打开")
+    if not 0 <= index < len(parsed.files):
         raise HTTPException(404, "未找到该附件")
-    asset = assets[index]
-    if asset.index is not None and not asset.data:
+    asset = parsed.files[index]
+    source = asset.select_source()
+    if isinstance(source, attachments.ImageRef):
         result = await rpc.call(
             "thread/images/read",
             threadId=tid,
             turnId=turn,
             itemId=item["id"],
-            index=asset.index,
-            sourceKey=asset.source,
+            index=source.index,
+            sourceKey=source.key,
         )
-        asset.data = result.get("url") or result.get("result") or ""
+        source = result.get("url") or result.get("result") or ""
+    asset.source = source
     return asset
 
 
-def _display(item, tid, turn, project, catalog, pictures):
+def _display(item, turn, scope, pictures):
     visible = project_item(item)
-    if catalog is None or (not visible and item.get("type") != "functionCallOutput"):
+    if scope is None or (not visible and item.get("type") != "functionCallOutput"):
         return visible
-    assets = catalog.collect(
-        item,
-        project,
-        visible,
-        thread_id=tid,
-        recording=pictures.get((turn, item.get("id"))),
-    )
-    if assets:
+    result = _attachments(item, turn, scope, pictures)
+    if result.files:
         if not visible:
             visible = {"id": item["id"], "role": "activity", "text": "工具返回图片"}
-        visible["attachments"] = [asset.summary() for asset in assets]
+        if result.text is not None:
+            visible["text"] = result.text
+        visible["attachments"] = [asset.summary() for asset in result.files]
+        if version := result.version():
+            visible["attachmentVersion"] = version
     elif item.get("type") == "imageView":
         visible["imageUnavailable"] = True
     return visible
 
 
-async def history(rpc, tid, cursor, project=None, catalog=None, path=None):
+async def history(rpc, tid, cursor, scope=None, path=None):
     entries, following = await _items(rpc, tid, cursor)
-    pictures = await asyncio.to_thread(recordings, path, tid, entries)
+    pictures = await recordings(path, tid, entries)
     out = []
     agents = {}
     for turn_id, item in entries:
@@ -337,7 +338,7 @@ async def history(rpc, tid, cursor, project=None, catalog=None, path=None):
                         model=model,
                         reasoningEffort=item.get("reasoningEffort") or effort,
                     )
-        visible = _display(item, tid, turn_id, project, catalog, pictures)
+        visible = _display(item, turn_id, scope, pictures)
         if visible:
             visible["id"] = turn_id + "/" + visible["id"]
             out.append(visible)
@@ -639,8 +640,9 @@ def input_preview(client_id, content, cwd):
     item = {"id": client_id, "type": "userMessage", "content": content}
     visible = project_item(item)
     # Queue previews only expose filenames, including local images from the CLI.
-    assets = attachments.collect(item, cwd, {"cwd": cwd}, visible)
-    files = [a.name for a in assets]
+    scope = FilePolicy(full=frozenset([cwd])).scope(cwd, "")
+    parsed = attachments.collect(item, scope)
+    files = [a.name for a in parsed.files]
     for part in content:
         if part["type"] in ("skill", "mention"):
             files.append(part["name"])
@@ -648,7 +650,7 @@ def input_preview(client_id, content, cwd):
             files.append("音频")
     return {
         "clientId": client_id,
-        "text": visible["text"],
+        "text": parsed.text if parsed.text is not None else visible["text"],
         "files": files,
     }
 
@@ -903,9 +905,7 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
     )
 
 
-async def stream(
-    rpc, tid, turn, publish, inbox=None, *, project=None, catalog=None, path=None
-):
+async def stream(rpc, tid, turn, publish, inbox=None, *, scope=None, path=None):
     # The submitting connection belongs to the worker, never to a browser tab.
     current = None
     loop = asyncio.get_running_loop()
@@ -940,9 +940,9 @@ async def stream(
             publish(current)
         elif method in ("item/started", "item/completed"):
             raw = p["item"]
-            if method == "item/completed" and catalog is not None:
-                pictures = await asyncio.to_thread(recordings, path, tid, [(turn, raw)])
-                item = _display(raw, tid, turn, project, catalog, pictures)
+            if method == "item/completed" and scope is not None:
+                pictures = await recordings(path, tid, [(turn, raw)])
+                item = _display(raw, turn, scope, pictures)
             else:
                 item = project_item(raw)
             if not item:

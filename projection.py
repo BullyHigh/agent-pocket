@@ -8,15 +8,14 @@ from __future__ import annotations
 
 import ast
 import json
-import os
 import re
 import shlex
 import tomllib
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
 from cli_loop import parse_loop, review_result
+from file_access import codex_home
 
 __all__ = [
     "agent_text",
@@ -265,7 +264,7 @@ def cli_args(args, *, loop_variable=None, python=False, literal=False):
     profile = values.get("-p") or values.get("--profile", "")
     defaults = {}
     if profile in _PROFILE_FILES and not ignore_config:
-        home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+        home = codex_home()
         defaults.update(_configured_defaults(home / _PROFILE_FILES[""]))
         if profile:
             defaults.update(_configured_defaults(home / _PROFILE_FILES[profile]))

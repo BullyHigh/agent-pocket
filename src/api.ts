@@ -151,6 +151,7 @@ export interface Message {
   text: string
   detail?: string
   imageUnavailable?: boolean
+  attachmentVersion?: string
   hasCommand?: boolean
   agentId?: string
   agentReports?: Message[]

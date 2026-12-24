@@ -3,7 +3,9 @@ import { onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { renderMarkdown } from './markdown'
 import PdfReader from './PdfReader.vue'
 
-const props = defineProps<{ name: string; src: string }>()
+const props = defineProps<{ name: string; src: string; image: boolean }>()
+const emit = defineEmits<{ loaded: [] }>()
+const photo = ref('')
 const ext = props.name.split('.').pop()?.toLowerCase()
 const error = ref('')
 const large = ref(false)
@@ -11,7 +13,20 @@ const shown = ref(100_000)
 const text = ref<string>()
 const pdf = shallowRef<ArrayBuffer>()
 const request = new AbortController()
-onBeforeUnmount(() => request.abort())
+onBeforeUnmount(() => {
+  request.abort()
+  if (photo.value) URL.revokeObjectURL(photo.value)
+})
+
+async function failure(response: Response) {
+  if (response.status === 401 || response.status === 403)
+    return '当前无法访问这个附件，请核对登录状态和会话权限。'
+  if ([404, 409, 413].includes(response.status)) {
+    const body = await response.json().catch(() => null)
+    if (typeof body?.detail === 'string') return body.detail
+  }
+  return '暂时无法读取文件，请关闭后重试。'
+}
 
 async function staticPage(source: string) {
   // Keep local tables of contents and typography, with no active content,
@@ -52,12 +67,14 @@ async function staticPage(source: string) {
 
 onMounted(async () => {
   try {
-    const response = await fetch(props.src, { signal: request.signal })
+    const response = await fetch(props.src, { signal: request.signal, redirect: 'error' })
     if (!response.ok) {
-      error.value =
-        response.status === 413
-          ? '文件超过 25 MiB'
-          : '暂时无法读取文件，请关闭后重试。'
+      error.value = await failure(response)
+      return
+    }
+    if (props.image) {
+      const blob = await response.blob()
+      if (!request.signal.aborted) photo.value = URL.createObjectURL(blob)
       return
     }
     const bytes = await response.arrayBuffer()
@@ -86,13 +103,22 @@ onMounted(async () => {
     else text.value = source
   } catch {
     if (!request.signal.aborted)
-      error.value = '无法预览此文件。需要原件时，请点右上角下载。'
+      error.value = props.image
+        ? '图片读取失败，请检查网络后重试。'
+        : '无法预览此文件。需要原件时，请点右上角下载。'
   }
 })
 </script>
 
 <template>
   <p v-if="error" role="alert">{{ error }}</p>
+  <img
+    v-else-if="photo"
+    :src="photo"
+    :alt="name"
+    @load="emit('loaded')"
+    @error="error = '浏览器无法显示这张图片，请检查图片格式或重新附图。'"
+  />
   <PdfReader v-else-if="pdf" :data="pdf" />
   <p v-else-if="text === undefined" role="status">正在读取文件…</p>
   <p v-else-if="!text">文件为空</p>
@@ -119,6 +145,16 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: calc(100dvh - 96px);
+  object-fit: contain;
+}
+p[role] {
+  color: inherit;
+}
 iframe,
 .reader {
   width: 100%;

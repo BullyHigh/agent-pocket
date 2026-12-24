@@ -509,7 +509,7 @@ def test_dynamic_list_is_not_expanded(values):
 
 def test_batch_output_only_from_matching_private_result(monkeypatch, tmp_path):
     import cli_loop
-    from attachments import open_owned
+    from file_access import open_owned
 
     command = """for task in '一' '二'; do
 out=$(mktemp /tmp/pocket-review.XXXXXX); echo "$out"; codex exec -o "$out" "$task" > "$out.log" 2>&1 &

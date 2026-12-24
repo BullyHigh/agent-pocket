@@ -9,7 +9,9 @@ import pytest
 from fastapi.testclient import TestClient
 from websockets.sync.server import unix_serve
 
+import attachments
 import bridge
+import file_access
 import live_cli
 import permissions
 import projects
@@ -29,6 +31,7 @@ def client(write=True, *, project_root=ROOT, **kwargs):
 
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
+    monkeypatch.setattr(file_access, "STORE", tmp_path / "store")
     monkeypatch.setattr(permissions, "STORE", tmp_path / "permissions")
     monkeypatch.setattr(rollout, "SESSIONS", tmp_path / "sessions")
     socket = tmp_path / "test.sock"
@@ -389,10 +392,7 @@ def test_all_chats_uses_current_account_for_lists_and_direct_access(fake, tmp_pa
         )
 
 
-def test_all_chats_continue_in_original_directory(fake, tmp_path, monkeypatch):
-    import attachments
-
-    monkeypatch.setattr(attachments, "STORE", tmp_path / "store")
+def test_all_chats_continue_in_original_directory(fake, tmp_path):
     fake.update(cwd=str(tmp_path), sandbox="readOnly")
     url = "/api/threads/" + ID
     with client(all_chats=True) as c:
@@ -418,7 +418,7 @@ def test_all_chats_continue_in_original_directory(fake, tmp_path, monkeypatch):
             == 200
         )
         content = fake["queue"][0]["input"]
-        assert str(attachments.upload_dir(tmp_path)) in content[0]["text"]
+        assert str(file_access.upload_dir(tmp_path)) in content[0]["text"]
         (entry,) = c.get(url).json()["thread"]["queue"]["items"]
         assert entry["files"] == ["test.txt"]
         cancel = {
@@ -1318,10 +1318,7 @@ def test_usage_reset_forwards_request_key_and_only_known_outcomes(fake):
         assert fake["calls"].count("account/rateLimitResetCredit/consume") == 5
 
 
-def test_upload_and_retrieve(fake, tmp_path, monkeypatch):
-    import attachments
-
-    monkeypatch.setattr(attachments, "STORE", tmp_path / "store")
+def test_upload_and_retrieve(fake, tmp_path):
     icon = (ROOT / "public/icon-192.png").read_bytes()
     fake["busy"] = True
     url = "/api/threads/" + ID
@@ -1389,15 +1386,13 @@ def test_upload_and_retrieve(fake, tmp_path, monkeypatch):
 def test_replayed_upload_images(fake, tmp_path, monkeypatch):
     import base64
 
-    import attachments
-
-    monkeypatch.setattr(attachments, "STORE", tmp_path)
+    monkeypatch.setattr(file_access, "STORE", tmp_path)
     png = (ROOT / "public/icon-192.png").read_bytes()
     first = attachments.save(ROOT, "shot.png", png)
     note = attachments.save(ROOT, "note.txt", b"text")
     second = attachments.save(ROOT, "shot.png", png + b"second")
     paths = [
-        attachments.upload_dir(ROOT) / f["id"] / f["name"]
+        file_access.upload_dir(ROOT) / f["id"] / f["name"]
         for f in (first, note, second)
     ]
     text = "查看" + attachments.MARKER + "\n".join(map(str, paths))
@@ -1440,9 +1435,6 @@ def test_replayed_upload_images(fake, tmp_path, monkeypatch):
 
 
 def test_upload_limits(fake, tmp_path, monkeypatch):
-    import attachments
-
-    monkeypatch.setattr(attachments, "STORE", tmp_path / "store")
     monkeypatch.setattr(attachments, "MAX_FILE", 4)
     url = "/api/uploads?project=web&name=test"
     with client(write=False) as c:
@@ -1461,8 +1453,6 @@ def test_tool_images_and_file_scope(fake, tmp_path):
     import base64
 
     from fastapi import HTTPException
-
-    import attachments
 
     icon = (ROOT / "public/icon-192.png").read_bytes()
     data = base64.b64encode(icon).decode()
@@ -1502,9 +1492,8 @@ def test_tool_images_and_file_scope(fake, tmp_path):
     def links(path):
         return attachments.collect(
             {"type": "agentMessage", "text": f"[下载]({path})"},
-            tmp_path,
-            {"web": tmp_path},
-        )
+            file_access.FilePolicy(full=frozenset([tmp_path])).scope(tmp_path, ID),
+        ).files
 
     for path in (
         "../file.txt",
@@ -1522,12 +1511,7 @@ def test_tool_images_and_file_scope(fake, tmp_path):
         links("fake.jpg")[0].read()
 
 
-def test_manage_queue_keeps_attachments_order_and_checks_version(
-    fake, tmp_path, monkeypatch
-):
-    import attachments
-
-    monkeypatch.setattr(attachments, "STORE", tmp_path / "store")
+def test_manage_queue_keeps_attachments_order_and_checks_version(fake, tmp_path):
     image = attachments.save(
         ROOT, "示例.png", (ROOT / "public/icon-192.png").read_bytes()
     )
@@ -1982,10 +1966,8 @@ def test_external_permission_uses_scoped_context(fake, tmp_path):
 
 
 def test_moved_upload_requires_project_local_copy(tmp_path, monkeypatch):
-    import attachments
-
-    monkeypatch.setattr(attachments, "STORE", tmp_path)
-    old = attachments.upload_dir(tmp_path / "old") / str(uuid4()) / "file.txt"
+    monkeypatch.setattr(file_access, "STORE", tmp_path)
+    old = file_access.upload_dir(tmp_path / "old") / str(uuid4()) / "file.txt"
     old.parent.mkdir(parents=True)
     old.write_bytes(b"old")
     new = tmp_path / "new"
@@ -1995,14 +1977,15 @@ def test_moved_upload_requires_project_local_copy(tmp_path, monkeypatch):
             {"type": "text", "text": "message" + attachments.MARKER + str(old)}
         ],
     }
-    assert not attachments.collect(item, new, {})
-    copy = attachments.upload_dir(new) / old.parent.name / old.name
+    scope = file_access.Scope(new, ID)
+    assert not attachments.collect(item, scope).files
+    copy = file_access.upload_dir(new) / old.parent.name / old.name
     copy.parent.mkdir(parents=True)
     copy.write_bytes(b"imported")
-    visible = {}
-    (asset,) = attachments.collect(item, new, {}, visible)
+    result = attachments.collect(item, scope)
+    (asset,) = result.files
     assert asset.read()[0] == b"imported"
-    assert visible["text"] == "message"
+    assert result.text == "message"
 
 
 def test_pending_inserts_match_by_client_id_until_recorded(fake):
@@ -2202,8 +2185,6 @@ def test_create_project_boundaries(fake, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("registered", [True, False])
 def test_open_existing_folder(fake, tmp_path, monkeypatch, registered):
-    import attachments
-
     parent = tmp_path / "projects"
     path = parent / "已有 项目" / "src"
     path.mkdir(parents=True)
@@ -2211,7 +2192,6 @@ def test_open_existing_folder(fake, tmp_path, monkeypatch, registered):
     (parent / "link").symlink_to(tmp_path)
     (parent / "file").touch()
     monkeypatch.setattr(projects, "HOME", tmp_path)
-    monkeypatch.setattr(attachments, "STORE", tmp_path / "store")
     fake["cwd"] = str(path)
     fake["projects"] = [
         {"id": "unrelated", "name": "other", "roots": [{"path": str(parent)}]}
@@ -2246,7 +2226,7 @@ def test_open_existing_folder(fake, tmp_path, monkeypatch, registered):
         assert c.post("/api/send", json=message, headers=HEADERS).status_code == 200
         assert fake["start_params"]["cwd"] == str(path)
         assert (
-            str(attachments.upload_dir(path)) in fake["turn_params"]["input"][0]["text"]
+            str(file_access.upload_dir(path)) in fake["turn_params"]["input"][0]["text"]
         )
         expected = next(
             p for p in fake["projects"] if p["roots"] == [{"path": str(path)}]
@@ -2304,14 +2284,12 @@ def test_register_existing_directory_does_not_serve_text_files(
 def test_explicit_outbox_documents_survive_project_rename(
     fake, tmp_path, monkeypatch, renamed
 ):
-    import attachments
-
-    monkeypatch.setattr(attachments, "STORE", tmp_path / ".store")
+    monkeypatch.setattr(file_access, "STORE", tmp_path / ".store")
     monkeypatch.setattr(projects, "HOME", tmp_path)
     project = tmp_path / "game"
     project.mkdir()
     fake["cwd"] = str(project)
-    folder = attachments.STORE / "outbox"
+    folder = file_access.STORE / "outbox"
     folder.mkdir(parents=True)
     script = folder / "剧本.md"
     script.write_text("# 报捷")
@@ -2342,10 +2320,8 @@ def test_explicit_outbox_documents_survive_project_rename(
 
 
 def test_visualization_images_follow_thread_not_project(fake, tmp_path, monkeypatch):
-    import attachments
-
     root = tmp_path / ".codex/visualizations"
-    monkeypatch.setattr(attachments, "VISUALIZATIONS", root)
+    monkeypatch.setattr(file_access, "VISUALIZATIONS", root)
     day = root / "2026/12/23"
     folder = day / ID
     folder.mkdir(parents=True)
@@ -2605,8 +2581,7 @@ def test_recorded_pictures_follow_tool_and_reply_without_access_to_disk(fake, tm
                 ID,
                 "t",
                 seen.append,
-                project=tmp_path / "unregistered",
-                catalog=projects.Catalog(Settings(ORIGIN, {"web": ROOT})),
+                scope=file_access.Scope(tmp_path / "unregistered", ID),
                 path=log,
             )
         )
@@ -2667,9 +2642,7 @@ def test_unmatched_tool_outputs_are_not_previewed(fake, tmp_path):
 
 
 def test_detached_reports_survive_parent_completion(fake, tmp_path, monkeypatch):
-    import attachments
-
-    monkeypatch.setattr(attachments, "STORE", tmp_path)
+    monkeypatch.setattr(file_access, "STORE", tmp_path)
     folder = tmp_path / "agent-reports"
     folder.mkdir()
     path = folder / f"{ID}.json"
@@ -2708,9 +2681,7 @@ def test_detached_reports_survive_parent_completion(fake, tmp_path, monkeypatch)
 def test_explicit_delivery_is_scoped_and_keeps_original_download(
     fake, tmp_path, monkeypatch
 ):
-    import attachments
-
-    monkeypatch.setattr(attachments, "STORE", tmp_path / ".store")
+    monkeypatch.setattr(file_access, "STORE", tmp_path / ".store")
     fake["cwd"] = str(tmp_path / "another")
     path = tmp_path / "outside" / "画册.html"
     path.parent.mkdir()
@@ -2725,14 +2696,14 @@ def test_explicit_delivery_is_scoped_and_keeps_original_download(
             },
         }
     ]
-    other = attachments.delivery_path(str(uuid4()), path)
+    other = file_access.delivery_path(str(uuid4()), path)
     other.parent.mkdir(parents=True)
     other.write_bytes(b"other thread")
     url = f"/api/threads/{ID}"
     media = url + "/media?item=t/m&index=0"
     with client(all_chats=True) as c:
         assert c.get(media).status_code == 404
-        copy = attachments.delivery_path(ID, path)
+        copy = file_access.delivery_path(ID, path)
         copy.parent.mkdir()
         copy.write_bytes(b"delivered original")
         preview = copy.with_suffix(".preview")
@@ -2746,3 +2717,31 @@ def test_explicit_delivery_is_scoped_and_keeps_original_download(
         copy.unlink()
         copy.symlink_to(path)
         assert c.get(media).status_code == 404
+
+
+def test_removed_delivery_cannot_shift_link_to_a_different_file(fake, tmp_path):
+    fake["cwd"] = str(tmp_path / "project")
+    original = tmp_path / "elsewhere"
+    paths = [original / subdir / "report.md" for subdir in ("first", "second")]
+    copies = [file_access.delivery_path(ID, path) for path in paths]
+    copies[0].parent.mkdir(parents=True)
+    for i, path in enumerate(copies):
+        path.write_text(str(i))
+    text = f"[甲]({paths[0]}) 和 [乙]({paths[1]})"
+    fake["items"] = [
+        {"turnId": "t", "item": {"type": "agentMessage", "id": "reply", "text": text}}
+    ]
+    url = f"/api/threads/{ID}"
+    with client(all_chats=True) as c:
+
+        def version():
+            return c.get(url).json()["items"][0]["attachmentVersion"]
+
+        query = {"item": "t/reply", "index": 0, "version": version()}
+        assert c.get(url + "/media", params=query).text == "0"
+        copies[0].unlink()
+        for download in (True, False):
+            stale = c.get(url + "/media", params=dict(query, download=download))
+            assert stale.status_code == 409
+            assert "content-disposition" not in stale.headers
+        assert c.get(url + "/media", params=dict(query, version=version())).text == "1"

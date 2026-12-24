@@ -4,6 +4,7 @@ ImageView contains a path but no imageRef. The matching tool output has the
 actual bytes. Keep only positions in memory, never grant access to the path.
 """
 
+import asyncio
 import json
 import os
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from threading import Lock
 from urllib.parse import unquote, urlsplit
 
 import rollout
-from attachments import open_owned
+from file_access import open_owned
 
 # A single tool may return several images. Never load unbounded JSONL records.
 MAX_ROW = 64 * 1024 * 1024
@@ -74,15 +75,16 @@ class Picture:
 
 
 class Index:
-    def __init__(self):
+    def __init__(self, file, tid):
+        self.file = file
+        self.tid = tid
         self.lock = Lock()
-        self.reset()
+        self.reset(None)
 
-    def reset(self):
-        self.identity = None
+    def reset(self, identity):
+        self.identity = identity
         self.end = 0
-        self.call = None
-        self.pending = []
+        self.begin_call(None)
         self.views = {}
         self.messages = {}
         self.paths = {}
@@ -97,78 +99,86 @@ class Index:
                 return picture
         return None
 
-    def consume(self, tid, file, line):
-        # Only parse relevant JSONL envelopes. Skip unrelated tool output,
-        # token counts and compactions (which may repeat entire image runs).
-        head = line[:512]
-        if b'"response_item"' in head:
-            if b'custom_tool_call_output"' in head or b'function_call_output"' in head:
-                call, views = self.call, self.pending
-                self.call, self.pending = None, []
-                if not call or not views:
-                    return
-                # The returned image parts follow the view calls within this
-                # invocation. Never zip a partial batch or cross call IDs.
-                if len(_images(json.loads(line), call)) != len(views):
-                    return
-                for i, (turn, key, path) in enumerate(views):
-                    pic = Picture(
-                        file, self.identity, self.end, len(line), call, len(views), i
-                    )
-                    self.views[turn, key, path] = pic
-                    self.paths.setdefault((turn, path), []).append(pic)
-            elif b'custom_tool_call"' in head or b'function_call"' in head:
-                p = json.loads(line)["payload"]
-                self.call = (
-                    p.get("call_id")
-                    if p.get("type") in ("custom_tool_call", "function_call")
-                    and p.get("name") in ("exec", "view_image")
-                    else None
-                )
-                self.pending = []
+    def begin_call(self, call):
+        self.call = call
+        self.pending = []
+
+    def finish_call(self, line):
+        call, views = self.call, self.pending
+        self.begin_call(None)
+        if not call or not views:
             return
-        if b'"event_msg"' not in head or b'"item_completed"' not in head:
+        # A complete batch in invocation order is required. Never publish part
+        # of a mismatched response or carry an unpaired view into another call.
+        if len(_images(json.loads(line), call)) != len(views):
             return
-        if b'"ImageView"' not in head and b'"AgentMessage"' not in head:
-            return
-        row = json.loads(line)
+        for i, (turn, key, path) in enumerate(views):
+            pic = Picture(
+                self.file, self.identity, self.end, len(line), call, len(views), i
+            )
+            self.views[turn, key, path] = pic
+            self.paths.setdefault((turn, path), []).append(pic)
+
+    def completed(self, row):
         p = row["payload"]
         if (
             row.get("type") != "event_msg"
             or p.get("type") != "item_completed"
-            or p.get("thread_id") != tid
+            or p.get("thread_id") != self.tid
         ):
-            self.call, self.pending = None, []
+            self.begin_call(None)
             return
         item, turn = p["item"], p["turn_id"]
         if item["type"] == "AgentMessage":
             self.messages[turn, item["id"]] = self.end
         elif item["type"] == "ImageView" and self.call:
+            if self.pending and self.pending[0][0] != turn:
+                self.begin_call(None)
+                return
             value = item["path"]
             if value.startswith("file:///"):
                 value = unquote(urlsplit(value).path)
-            if self.pending and self.pending[0][0] != turn:
-                self.call, self.pending = None, []
-                return
             self.pending.append((turn, item["id"], Path(value)))
 
-    def refresh(self, file, tid):
-        with self.lock, open_owned(rollout.SESSIONS, file) as f:
+    def consume(self, line):
+        # Filter envelopes before decoding. Some unrelated rows contain MiB
+        # of images repeated in compactions or tool output.
+        head = line[:512]
+        if b'"response_item"' in head:
+            if b'custom_tool_call_output"' in head or b'function_call_output"' in head:
+                self.finish_call(line)
+            elif b'custom_tool_call"' in head or b'function_call"' in head:
+                row = json.loads(line)
+                p = row["payload"]
+                matched = (
+                    row["type"] == "response_item"
+                    and p["type"] in ("custom_tool_call", "function_call")
+                    and p.get("name") in ("exec", "view_image")
+                )
+                self.begin_call(p.get("call_id") if matched else None)
+        elif (
+            b'"event_msg"' in head
+            and b'"item_completed"' in head
+            and (b'"ImageView"' in head or b'"AgentMessage"' in head)
+        ):
+            self.completed(json.loads(line))
+
+    def refresh(self):
+        with self.lock, open_owned(rollout.SESSIONS, self.file) as f:
             end = os.fstat(f.fileno()).st_size
             identity = _identity(f)
             if self.identity != identity or end < self.end:
-                self.reset()
-                self.identity = identity
+                self.reset(identity)
             f.seek(self.end)
             while self.end < end:
                 line = f.readline(MAX_ROW + 1)
                 if len(line) > MAX_ROW:
-                    self.call, self.pending = None, []
+                    self.begin_call(None)
                     while line and not line.endswith(b"\n"):
                         line = f.readline(256 * 1024)
                 elif line.endswith(b"\n"):
                     try:
-                        self.consume(tid, file, line)
+                        self.consume(line)
                     except (
                         ValueError,
                         KeyError,
@@ -176,7 +186,7 @@ class Index:
                         AttributeError,
                         RecursionError,
                     ):
-                        self.call, self.pending = None, []
+                        self.begin_call(None)
                 if not line.endswith(b"\n"):
                     break
                 self.end = f.tell()
@@ -184,15 +194,23 @@ class Index:
 
 @lru_cache(maxsize=12)
 def _index(file, tid):
-    return Index()
+    return Index(file, tid)
 
 
-def recordings(path, tid, entries):
-    if not path or not any(
-        item.get("type") == "imageView"
-        or (item.get("type") == "agentMessage" and "](" in (item.get("text") or ""))
-        for _, item in entries
-    ):
+def _candidate(item):
+    if not item.get("id"):
+        return False
+    if item.get("type") == "imageView":
+        return True
+    text = item.get("text")
+    return item.get("type") == "agentMessage" and isinstance(text, str) and "](" in text
+
+
+async def recordings(path, tid, entries):
+    if not path:
+        return {}
+    candidates = [(turn, item) for turn, item in entries if _candidate(item)]
+    if not candidates:
         return {}
     file = Path(path)
     if not file.is_relative_to(rollout.SESSIONS) or not file.match(
@@ -201,11 +219,10 @@ def recordings(path, tid, entries):
         return {}
     index = _index(file, tid)
     try:
-        index.refresh(file, tid)
+        await asyncio.to_thread(index.refresh)
     except (OSError, ValueError):
         return {}
     return {
         (turn, item["id"]): partial(index.lookup, turn, item)
-        for turn, item in entries
-        if item.get("type") in ("imageView", "agentMessage") and item.get("id")
+        for turn, item in candidates
     }

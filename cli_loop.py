@@ -6,7 +6,7 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
-from attachments import open_owned
+from file_access import open_owned
 
 
 @dataclass

@@ -143,7 +143,7 @@ watch(
             :message="m"
             :thread="thread"
           />
-          <span v-else-if="m.imageUnavailable">暂时没有可预览的图片。若任务已结束，请让 Agent 重新发送原图。</span>
+          <span v-else-if="m.imageUnavailable">没有匹配的看图记录，当前会话也无法读取原路径。任务结束后若仍看不到，请让 Agent 重新附图。</span>
           <pre v-else-if="!m.hasCommand">{{ m.detail }}</pre>
           <div v-else-if="error">
             {{ error }} <button @click="retry++">重试</button>

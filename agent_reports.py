@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, TypeAdapter
 
-import attachments
+import file_access
 from projection import agent_text
 
 
@@ -41,9 +41,9 @@ MAX_REPORT_BYTES = 2 * 1024 * 1024
 def load(tid):
     # Only the verified thread ID selects a file. Report content cannot
     # redirect a read to a script, log, another project or another thread.
-    path = attachments.STORE / "agent-reports" / f"{tid}.json"
+    path = file_access.STORE / "agent-reports" / f"{tid}.json"
     try:
-        with attachments.open_owned(attachments.STORE, path) as f:
+        with file_access.open_owned(file_access.STORE, path) as f:
             data = f.read(MAX_REPORT_BYTES + 1)
         if len(data) > MAX_REPORT_BYTES:
             return {}

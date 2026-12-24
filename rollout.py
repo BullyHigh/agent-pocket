@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 
-SESSIONS = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "sessions"
+from file_access import codex_home
+
+SESSIONS = codex_home() / "sessions"
 
 
 def recent_entries(path, tid, markers):

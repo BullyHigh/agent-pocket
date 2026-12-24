@@ -7,8 +7,8 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-import attachments
 import bridge
+from file_access import FilePolicy
 
 HOME = Path.home()
 
@@ -86,11 +86,11 @@ class Catalog:
         self.cfg = cfg
         self.fixed = cfg.projects.copy()
         self.ids = cfg.project_ids.copy()
-        self.downloads = self.fixed
+        self.access = FilePolicy.from_projects(self.fixed.values(), (), HOME)
 
     def restore(self, entries):
         paths, ids = self.fixed.copy(), self.ids.copy()
-        downloads = self.fixed.copy()
+        validated = []
         aliases = {path: name for name, path in paths.items()}
         # Project list order changes with recent activity. Keep aliases
         # stable when multiple projects have the same display name.
@@ -113,29 +113,9 @@ class Catalog:
                     paths[name] = path
                     aliases[path] = name
                 ids.setdefault(name, entry["id"])
-                # Keep the original download scope for projects created by
-                # Pocket. Other registered projects have a narrower scope below.
-                if (
-                    (entry.get("metadata") or {}).get("agentPocket") == "1"
-                    and len(entry["roots"]) == 1
-                    and path.parent == HOME / "projects"
-                    and entry["name"] == path.name
-                ):
-                    downloads[name] = path
+                validated.append((path, entry))
         self.cfg.projects, self.cfg.project_ids = paths, ids
-        self.downloads = downloads
-
-    def collect(self, item, project, visible=None, *, thread_id, recording=None):
-        registered = project in self.cfg.projects.values()
-        return attachments.collect(
-            item,
-            project,
-            self.downloads,
-            visible,
-            registered_home=HOME if registered else None,
-            thread_id=thread_id,
-            recording=recording,
-        )
+        self.access = FilePolicy.from_projects(self.fixed.values(), validated, HOME)
 
     def unregistered(self):
         return {

@@ -576,7 +576,9 @@ def create_app(cfg: Settings):
             turn = await bridge.latest(rpc, tid)
             summary = bridge.describe(t, cfg.projects, turn)
             root = Path(t["cwd"])
-            data = await bridge.history(rpc, tid, cursor, root, catalog, t.get("path"))
+            data = await bridge.history(
+                rpc, tid, cursor, catalog.access.scope(root, tid), t.get("path")
+            )
             if not cursor:
                 if cfg.write:
                     if tid in compactions:
@@ -657,7 +659,13 @@ def create_app(cfg: Settings):
         return await asyncio.to_thread(attachments.save, root, name, body)
 
     @app.get("/api/threads/{thread}/media")
-    async def media(thread: UUID, item: str, index: int, download: bool = False):
+    async def media(
+        thread: UUID,
+        item: str,
+        index: int,
+        download: bool = False,
+        version: str | None = None,
+    ):
         tid = str(thread)
         async with bridge.connect(experimental=True) as rpc:
             t = await bridge.inspect_thread(
@@ -665,7 +673,13 @@ def create_app(cfg: Settings):
             )
             root = Path(t["cwd"])
             asset = await bridge.media(
-                rpc, tid, item, index, root, catalog, t.get("path")
+                rpc,
+                tid,
+                item,
+                index,
+                catalog.access.scope(root, tid),
+                t.get("path"),
+                version=version,
             )
         data, mime = await asyncio.to_thread(asset.read, download=download)
         disposition = "attachment" if download or not asset.image else "inline"
@@ -727,8 +741,7 @@ def create_app(cfg: Settings):
                     turn,
                     run.publish,
                     inbox,
-                    project=Path(cwd),
-                    catalog=catalog,
+                    scope=catalog.access.scope(Path(cwd), tid),
                     path=path,
                 )
         except HTTPException as exc:

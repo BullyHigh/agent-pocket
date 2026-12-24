@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, shallowRef } from 'vue'
 import { Download, FileText, X } from 'lucide-vue-next'
-import DocumentPreview from './DocumentPreview.vue'
+import AttachmentPreview from './AttachmentPreview.vue'
 import { renderReply } from './markdown'
 import type { Message } from './api'
 
@@ -11,7 +11,6 @@ const props = defineProps<{
   reply?: boolean
 }>()
 const dialog = ref<HTMLDialogElement>()
-const selected = ref<number>()
 const failed = ref<Record<string, boolean>>({})
 const files = computed(() =>
   (props.message.attachments || []).map((a, i) => {
@@ -19,6 +18,8 @@ const files = computed(() =>
       item: props.message.id,
       index: String(i),
     })
+    if (props.message.attachmentVersion)
+      query.set('version', props.message.attachmentVersion)
     const src =
       a.previewUrl ||
       '/api/threads/' + encodeURIComponent(props.thread) + '/media?' + query
@@ -45,11 +46,12 @@ function openAttachment(event: MouseEvent) {
   event.preventDefault()
   show(Number(link.dataset.attachment) - 1)
 }
-const current = computed(() =>
-  selected.value == null ? null : files.value[selected.value],
-)
+// Keep the tapped file and its download address together across a page refresh.
+const current = shallowRef<(typeof files.value)[number]>()
 function show(i: number) {
-  selected.value = i
+  const file = files.value[i]
+  if (!file) return
+  current.value = file
   dialog.value?.showModal()
 }
 </script>
@@ -102,11 +104,11 @@ function show(i: number) {
     </div>
   </div>
   <dialog
-    v-if="files.length"
+    v-if="files.length || current"
     ref="dialog"
     :aria-label="current?.image ? '图片预览' : '文件预览'"
     :class="{ document: current && !current.image }"
-    @close="selected = undefined"
+    @close="current = undefined"
     @click.self="dialog?.close()"
   >
     <template v-if="current">
@@ -120,17 +122,12 @@ function show(i: number) {
           ><Download
         /></a>
       </nav>
-      <img
-        v-if="current.image"
-        :src="current.src"
-        :alt="current.name + ' · 图片不可用'"
-        @load="failed[current.src] = false"
-      />
-      <DocumentPreview
-        v-else
+      <AttachmentPreview
         :key="current.src"
         :name="current.name"
         :src="current.src"
+        :image="current.image"
+        @loaded="failed[current.src] = false"
       />
     </template>
   </dialog>
@@ -265,13 +262,6 @@ dialog.document {
 .document nav :is(button, a) {
   display: flex;
   color: var(--accent);
-}
-dialog img {
-  width: auto;
-  height: auto;
-  max-width: 100%;
-  max-height: calc(100dvh - 96px);
-  object-fit: contain;
 }
 nav {
   position: absolute;
