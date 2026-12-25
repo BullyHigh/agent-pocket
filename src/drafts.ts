@@ -37,7 +37,7 @@ export function useDrafts(chosen: Ref<string>, busy: Ref<boolean>) {
     chosen.value = directory
   }
 
-  // Steering clears the editor optimistically. Wait for confirmation before
+  // Sending clears the editor optimistically. Wait for confirmation before
   // removing its durable copy, including when the network drops mid-request.
   watch([drafts, chosen, busy], () => {
     if (!prefix || busy.value) return

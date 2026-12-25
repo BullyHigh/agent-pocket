@@ -1,5 +1,8 @@
+import { displayReply, type QuestionReply } from './questionReplies'
+
 export interface Config {
   projects: string[]
+  projectPaths?: Record<string, string>
   canBrowse?: boolean
   unregistered?: Record<string, string>
   writable: boolean
@@ -11,7 +14,14 @@ export interface Directory {
   path: string
   directories: string[]
   project: string | null
+  trash?: TrashTarget
 }
+export interface TrashTarget {
+  path: string
+  identity: string
+  projectId: string | null
+}
+export type TrashResult = Pick<Config, 'projects' | 'projectPaths' | 'unregistered'> & { warning?: string }
 export interface ModelOption {
   id: string
   name: string
@@ -159,6 +169,7 @@ export interface Message {
   batch?: RunningTask[]
   attachments?: Attachment[]
   questions?: Question[]
+  replies?: QuestionReply[]
   phase?: string
   status?: 'inProgress' | 'completed' | 'failed' | 'declined'
 }
@@ -214,6 +225,7 @@ export interface Client {
   config(): Promise<Config>
   openProject(path: string, name?: string): Promise<{ name: string }>
   browse(path?: string): Promise<Directory>
+  trash(target: TrashTarget): Promise<TrashResult>
   models(): Promise<ModelOption[]>
   list(
     search: string,
@@ -316,11 +328,16 @@ const real: Client = {
   config: () => get('config'),
   openProject: (path, name) => get('projects', { path, name }),
   browse: (path) => get('directories', { path }),
+  trash: (target) => get('directories/trash', { ...target, confirmed: true }),
   models: () => get('models'),
   list: (search, project, cursor, fullText) =>
     get('threads?' + new URLSearchParams({ search, project, cursor, ...(fullText ? { fullText: 'true' } : {}) })),
   markRead: (id, revision) => get('read-state', { id, revision }),
-  read: readPage,
+  async read(id, cursor, base, checkPermission) {
+    const page = await readPage(id, cursor, base, checkPermission)
+    if (page !== base) page.items = page.items.map(displayReply)
+    return page
+  },
   agent: (id, task, turn) =>
     get('threads/' + encodeURIComponent(id) + '/agent?' + new URLSearchParams({ task, turn })),
   command: (id, item) =>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, watch } from 'vue'
-import { ChevronRight, RefreshCw, Shield } from 'lucide-vue-next'
+import { ChevronRight, Clock3, RefreshCw, Shield } from 'lucide-vue-next'
 import BottomSheet from './BottomSheet.vue'
 import { ApiError, type ResetOutcome, type UsageReport, type Client, type ContextUsage, type Thread } from './api'
 
@@ -10,6 +10,7 @@ const props = defineProps<{
   compact?: Client['compact']
   canCompact: boolean
   compacting: boolean
+  compactStatus?: Thread['compact'] | 'sending'
   load: (force?: boolean) => Promise<UsageReport>
   cached?: UsageReport
   resetQuota?: Client['resetQuota']
@@ -36,7 +37,8 @@ const compactMessages = {
   unknown: '压缩结果待确认，请稍后刷新',
 }
 const statusMessage = computed(() =>
-  props.thread?.compact ? compactMessages[props.thread.compact] : compactNotice.value,
+  props.compactStatus === 'sending' ? '' :
+    props.compactStatus ? compactMessages[props.compactStatus] : compactNotice.value,
 )
 const contextFailed = ref(false)
 const space = computed(() => {
@@ -243,7 +245,12 @@ onMounted(() => refresh())
             :disabled="!canCompact"
             aria-label="压缩上下文 /compact"
             @click="runCompact()"
-          >{{ thread.compact === 'queued' ? '压缩已排队' : compacting ? '压缩中…' : thread.turn ? '排队压缩 /compact' : '压缩 /compact' }}</button>
+          >
+            <Clock3 v-if="compactStatus === 'sending'" :size="13" aria-label="等待送达" />
+            {{ compactStatus === 'queued' ? '压缩已排队' :
+              compactStatus === 'sending' && thread.turn ? '正在排队…' :
+              compacting ? '压缩中…' : thread.turn ? '排队压缩 /compact' : '压缩 /compact' }}
+          </button>
         </div>
         <small v-if="statusMessage" role="status">{{ statusMessage }}</small>
       </div>
@@ -333,6 +340,9 @@ onMounted(() => refresh())
   margin-top: 5px;
 }
 .compact {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 12px;
   padding: 4px 10px;
   flex-shrink: 0;

@@ -7,6 +7,12 @@ const demoFolders: Record<string, string[]> = {
   '~/projects/示例': ['笔记本'],
 }
 const projectPaths = new Map(projects.map(name => ['~/projects/' + name, name]))
+function directoryOptions() {
+  return {
+    projects: [...projects],
+    projectPaths: Object.fromEntries(Array.from(projectPaths, ([path, name]) => [name, path])),
+  }
+}
 const rows = [
   [
     '优化城市搜索体验',
@@ -237,10 +243,24 @@ export const preview: Client = {
     )
   },
   async config() {
-    return { projects: [...projects], writable: true, scope: 'demo', canBrowse: true, canSetPermissions: true }
+    return { ...directoryOptions(), writable: true, scope: 'demo', canBrowse: true, canSetPermissions: true }
   },
   async browse(path = '~/projects') {
-    return { path, directories: demoFolders[path] || [], project: projectPaths.get(path) ?? null }
+    const project = projectPaths.get(path) ?? null
+    return { path, directories: demoFolders[path] || [], project,
+      trash: path === '~' || path === '~/projects' ? undefined : { path, projectId: project, identity: path } }
+  },
+  async trash({ path }) {
+    if ([...projectPaths.keys()].some(p => p.startsWith(path + '/')))
+      throw new ApiError('目录内还有其他 Codex 项目，请先单独处理。')
+    const project = projectPaths.get(path)
+    if (project) projects.splice(projects.indexOf(project), 1)
+    projectPaths.delete(path)
+    const i = path.lastIndexOf('/')
+    const parent = path.slice(0, i)
+    demoFolders[parent] = demoFolders[parent].filter((name) => name !== path.slice(i + 1))
+    delete demoFolders[path]
+    return directoryOptions()
   },
   async openProject(path, folder) {
     if (folder) {
@@ -331,7 +351,7 @@ export const preview: Client = {
       sandbox: p.sandbox ?? t.sandbox ?? 'workspaceWrite',
       approval: p.approval ?? t.approval ?? 'onRequest',
     })
-    messages[id].push({ id: turn, role: 'user', text: p.text, attachments })
+    messages[id].push({ id: turn, clientId: p.request, role: 'user', text: p.text, attachments })
     const msg: Message = { role: 'assistant', text: '', id: turn + 'reply' }
     const answer =
       '收到。这是一次 **模拟回复**，你可以试试停止生成、复制内容，或返回列表切换会话。\n\n消息只保留在当前页面，刷新后清空。'

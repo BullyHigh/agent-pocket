@@ -492,6 +492,21 @@ async def _rows(rpc, method, **params):
         seen.add(cursor)
 
 
+async def check_directory_idle(rpc, path, running):
+    async for thread in _rows(
+        rpc,
+        "thread/list",
+        modelProviders=[],
+        sourceKinds=[],
+        useStateDbOnly=True,
+        limit=100,
+    ):
+        if thread["status"]["type"] != "active" and thread["id"] not in running:
+            continue
+        if Path(thread["cwd"]).resolve().is_relative_to(path):
+            raise HTTPException(409, "目录内还有运行中的任务，请等任务结束后再操作。")
+
+
 async def running_tasks(rpc, tid, projects, *, all_chats=False):
     """Current terminals and direct children, independent of history pages."""
     tasks = {}
@@ -880,7 +895,11 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
             or (payload.text.strip() or "附件消息").splitlines()[0][:40]
         )
         await rpc.call("thread/name/set", threadId=tid, name=title)
-    params = {"threadId": tid, "input": content}
+    params = {
+        "threadId": tid,
+        "input": content,
+        "clientUserMessageId": str(payload.request),
+    }
     if payload.id:
         # Resuming an already loaded thread can ignore configuration overrides.
         # Apply explicit changes atomically with the next direct turn instead.

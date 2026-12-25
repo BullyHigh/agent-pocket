@@ -5,14 +5,16 @@ import type { Question } from './api'
 
 const props = defineProps<{
   questions: Question[]
-  mode?: 'steer' | 'start' | 'draft'
+  mode?: 'steer' | 'start'
+  earlier?: boolean
   disabled: boolean
   result?: 'answered' | 'skipped'
+  recorded?: boolean
 }>()
-const actions = { steer: '插入本轮', start: '发送回答', draft: '填入输入框' }
+const actions = { steer: '插入本轮', start: '发送回答' }
 export type Answer = { text: string; custom: boolean }
 const answers = defineModel<Answer[]>({ default: () => [] })
-const emit = defineEmits<{ answer: [text: string | null] }>()
+const emit = defineEmits<{ answer: [answers: string[] | null]; draft: [answers: string[]] }>()
 const ready = computed(() => props.questions.every((_, i) => answers.value[i]?.text.trim()))
 
 function choose(index: number, text: string, custom = false) {
@@ -20,10 +22,11 @@ function choose(index: number, text: string, custom = false) {
   next[index] = { text, custom }
   answers.value = next
 }
-function submit() {
+function submit(draft = false) {
   if (!ready.value || props.disabled || props.result) return
   const lines = props.questions.map((_, i) => answers.value[i].text.trim())
-  emit('answer', lines.length === 1 ? lines[0] : lines.map((v, i) => `${i + 1}. ${v}`).join('\n'))
+  if (draft) emit('draft', lines)
+  else emit('answer', lines)
 }
 </script>
 
@@ -31,7 +34,7 @@ function submit() {
   <div class="questions">
     <fieldset v-for="(q, i) in questions" :key="i" :disabled="!!result || disabled">
       <legend>{{ q.title }}</legend>
-      <template v-if="result !== 'skipped'">
+      <template v-if="!recorded && result !== 'skipped'">
         <button
           v-for="(option, j) in q.options"
           :key="j"
@@ -56,7 +59,6 @@ function submit() {
       <span v-if="result" role="status">{{ result === 'skipped' ? '已跳过' : '已提交回答' }}</span>
       <template v-else>
         <button
-          v-if="mode !== 'draft'"
           type="button"
           class="skip"
           :disabled="disabled"
@@ -64,7 +66,10 @@ function submit() {
         >
           跳过
         </button>
-        <button type="button" class="primary" :disabled="disabled || !ready" @click="submit">
+        <button v-if="earlier" type="button" :disabled="disabled || !ready" @click="submit(true)">
+          填入输入框
+        </button>
+        <button type="button" class="primary" :disabled="disabled || !ready" @click="submit()">
           {{ actions[mode] }}
         </button>
       </template>
@@ -134,6 +139,7 @@ textarea:focus {
 }
 .submit {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
   gap: 10px;
