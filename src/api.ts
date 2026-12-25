@@ -300,6 +300,12 @@ async function readPage(
 // A lost response may follow a successful redemption. Keep the same key
 // for a manually confirmed retry, even if Settings has been reopened.
 let resetRequest: string | undefined
+
+// Only the opt-in browser-key entry loads the signing helper.
+declare const PocketKey:
+  | { authenticate(socket: WebSocket, url: URL): void }
+  | undefined
+
 const real: Client = {
   context: (id) => get('threads/' + encodeURIComponent(id) + '/context'),
   compact: (id, turn) => get('compact', { id, turn }),
@@ -381,6 +387,7 @@ const real: Client = {
       url.searchParams.set('delta', '1')
       if (preview) url.searchParams.set('since', preview.cursor)
       ws = new WebSocket(url)
+      if (typeof PocketKey !== 'undefined') PocketKey.authenticate(ws, url)
       ws.onopen = () => {
         // A dropped socket can miss a whole turn before its first preview.
         if (interrupted && !preview) update(null)

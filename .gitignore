@@ -9,3 +9,11 @@ dist-demo/
 .ruff_cache/
 /serve.conf
 /dist-check*/
+
+# Local browser enrollment state and TLS material
+*.sqlite3
+*.sqlite3-*
+*.key
+*.pem
+*.p12
+*.pfx

@@ -3,7 +3,7 @@ name = "agent-pocket"
 version = "0.1.0"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["fastapi>=0.115,<1", "uvicorn[standard]>=0.34,<1", "websockets>=15,<18", "pyjwt[crypto]>=2.10,<3"]
+dependencies = ["cryptography", "fastapi>=0.115,<1", "uvicorn[standard]>=0.34,<1", "websockets>=15,<18", "pyjwt[crypto]>=2.10,<3"]
 
 [dependency-groups]
 dev = ["httpx2>=2,<3", "pytest>=8,<10", "ruff>=0.12"]
