@@ -438,7 +438,18 @@ try {
   assert.equal(await input.inputValue(), 'draft')
   await directory.tap()
   assert.equal(await directories.locator('[aria-current="true"]').innerText(), '笔记本')
-  await directories.getByRole('button', { name: 'photo-tools' }).tap()
+  const trashButton = directories.getByLabel('删除目录 笔记本')
+  await trashButton.tap()
+  const trashDialog = page.getByRole('dialog', { name: '移到回收站' })
+  await trashDialog.getByText('~/projects/示例/笔记本', { exact: true }).waitFor()
+  await snapshot('confirm-trash')
+  await trashDialog.getByText('取消').tap()
+  await trashButton.tap()
+  await trashDialog.getByText('确认移到回收站').tap()
+  await directories.getByText(/已移到回收站/).waitFor()
+  assert.equal(await trashButton.count(), 0)
+  assert.equal(await directories.locator('[aria-current="true"]').count(), 0)
+  await directories.getByRole('button', { name: 'photo-tools', exact: true }).tap()
   await directories.waitFor({ state: 'hidden' })
   await directory.tap()
   assert.equal(
@@ -496,6 +507,7 @@ try {
   await input.fill('排队消息')
   await page.getByRole('button', { name: '排队', exact: true }).click()
   await page.getByText(/已排队 1 条/).waitFor()
+  await page.locator('.queued').filter({ hasText: '排队消息' }).waitFor()
   await page.locator('.user').filter({ hasText: '排队消息' }).waitFor()
   await page.locator('.chat-bar').getByText('已完成').waitFor()
   assert.ok(
@@ -594,7 +606,8 @@ try {
   let unavailable = false
   let withCards = true
   let used = 6
-  let compactState
+  let compactState, releaseQueuedCompact
+  const queuedCompactAck = new Promise((resolve) => { releaseQueuedCompact = resolve })
   let contextUsed = 100
   const resets = []
   let finishReset
@@ -611,8 +624,10 @@ try {
     if (path === '/api/threads/' + targetId + '/context') return r.fulfill({ json: { used: contextUsed, limit: 400 } })
     if (path === '/api/compact') {
       assert.deepEqual(r.request().postDataJSON(), { id: targetId, turn: 't' })
-      compactState = 'queued'
-      return r.fulfill({ json: { status: compactState } })
+      return queuedCompactAck.then(() => {
+        compactState = 'queued'
+        return r.fulfill({ json: { status: compactState } })
+      })
     }
     if (path === '/api/usage/reset') {
       assert.equal(r.request().method(), 'POST')
@@ -680,6 +695,8 @@ try {
   assert.equal(await ring.getAttribute('aria-valuenow'), '25')
   const queueCompact = manage.getByLabel('压缩上下文 /compact')
   await queueCompact.click()
+  await queueCompact.getByLabel('等待送达').waitFor()
+  releaseQueuedCompact()
   await manage.getByText('压缩已排队').waitFor()
   assert.ok(await queueCompact.isDisabled())
   await manage.getByRole('button', { name: '重置卡 2 张' }).click()
@@ -872,6 +889,23 @@ try {
     ['cancel', 'second', 'b', 't'],
     ['steer', 'first', 'c', 't'],
   ])
+  let releaseQueueSend
+  const queueSendAck = new Promise((resolve) => { releaseQueueSend = resolve })
+  await manage.route('**/api/send', async (r) => {
+    const body = r.request().postDataJSON()
+    assert.equal(body.mode, 'queue')
+    await queueSendAck
+    inbox.push({ id: body.request, version: body.text, text: body.text, files: [] })
+    return r.fulfill({ json: { id: targetId, turn: 't' } })
+  })
+  await composer.fill('排队确认')
+  await manage.getByRole('button', { name: '排队', exact: true }).click()
+  const queuedCopy = manage.locator('.feed .user').filter({ hasText: '排队确认' })
+  await queuedCopy.waitFor()
+  assert.equal(await composer.inputValue(), '')
+  releaseQueueSend()
+  await bar.getByText('排队确认').waitFor()
+  assert.equal(await queuedCopy.count(), 0)
   const waiting = manage.locator('.inserting')
   await waiting.getByText('等待插入').waitFor()
   assert.match(await waiting.innerText(), /先看改动.*说明.txt/s)
@@ -1050,7 +1084,18 @@ try {
   assert.equal(replies.length, 1)
   assert.equal(replies[0].mode, 'steer')
   assert.equal(replies[0].turn, 'turn')
-  assert.equal(replies[0].text, '1. 蓝色\n2. 浅色')
+  function formAnswers(index, key) {
+    const [open, body, close] = replies[index].text.trim().split('\n')
+    assert.equal(open, '<send_user_message_question_reply>')
+    assert.equal(close, '</send_user_message_question_reply>')
+    return JSON.parse(body).map((row, i) => {
+      assert.equal(row.questionItemId, JSON.stringify(['request_user_input_async', key, i]))
+      assert.equal(row.question, messages[0].questions[i].title)
+      return row.answer
+    })
+  }
+  assert.deepEqual(formAnswers(0, 'q'), ['蓝色', '浅色'])
+  await formPage.locator('.user').getByText('1. 蓝色 2. 浅色').waitFor()
   assert.deepEqual(replies[0].attachments, [])
   assert.equal(await ordinary.inputValue(), '原来的草稿')
   await formPage.getByText('draft.txt').waitFor()
@@ -1071,7 +1116,7 @@ try {
   assert.equal(replies.length, 2)
   assert.equal(replies[1].mode, 'steer')
   assert.equal(replies[1].turn, 'turn')
-  assert.equal(replies[1].text, '跳过这份表单，不作选择。')
+  assert.deepEqual(formAnswers(1, 'another-form'), Array(2).fill('跳过这份表单，不作选择。'))
   assert.deepEqual(replies[1].attachments, [])
   assert.equal(await ordinary.inputValue(), '原来的草稿')
   await formPage.getByText('draft.txt').waitFor()
@@ -1083,7 +1128,7 @@ try {
   await answerButton('发送回答').tap()
   await formPage.getByText('已提交回答').waitFor()
   assert.equal(replies[2].mode, 'start')
-  assert.equal(replies[2].text, '1. 红色\n2. 深色')
+  assert.deepEqual(formAnswers(2, 'another-form'), ['红色', '深色'])
   await formPage.reload()
   await skip.tap()
   await formPage.getByText('已跳过').waitFor()
@@ -1094,9 +1139,19 @@ try {
   await answerButton('绿色').tap()
   await notes.fill('浅色')
   await answerButton('填入输入框').tap()
-  assert.equal(await skip.count(), 0)
+  await skip.waitFor()
   assert.equal(await ordinary.inputValue(), '原来的草稿\n1. 绿色\n2. 浅色')
   assert.equal(replies.length, 4)
+  // Read the submitted reply as a different client would, in a later turn.
+  messages.push({ id: 'other/native', role: 'user', text: replies[2].text })
+  await formPage.reload()
+  await formPage.getByText('已提交回答').waitFor()
+  assert.equal(await skip.count(), 0)
+  assert.doesNotMatch(await formPage.locator('.feed').innerText(), /questionItemId/)
+  messages[1].text = replies[3].text
+  await formPage.reload()
+  await formPage.getByText('已跳过').waitFor()
+  assert.equal(await skip.count(), 0)
   await formPage.close()
   console.log('Mobile inline question choices, skipping, retries, draft and turn isolation OK')
   const perms = await browser.newPage({ viewport: { width: 360, height: 780 } })
@@ -1979,20 +2034,27 @@ try {
     ...prior, id: targetId, title: '刚创建的会话',
     sandbox: 'dangerFullAccess', approval: 'never',
   }
-  let sends = 0, reads = 0
+  let sends = 0, reads = 0, firstRequest = ''
+  let releaseFirstSend
+  const firstSendAck = new Promise((resolve) => { releaseFirstSend = resolve })
   await fresh.routeWebSocket('**/api/live/*', () => {})
-  await fresh.route('**/api/**', (r) => {
+  await fresh.route('**/api/**', async (r) => {
     const path = new URL(r.request().url()).pathname
     if (path === '/api/config')
       return r.fulfill({ json: { projects: ['project', 'other'], writable: true, scope: 'fresh', canSetPermissions: true } })
     if (path === '/api/threads') return r.fulfill({ json: { threads: [prior] } })
     if (path === '/api/send') {
+      const body = r.request().postDataJSON()
       sends++
+      if (sends === 1) {
+        firstRequest = body.request
+        await firstSendAck
+      }
       return r.fulfill({ json: { id: created.id, turn: 'first' } })
     }
     if (path.endsWith(created.id)) {
       if (++reads <= 2) return r.fulfill({ status: 404, json: { detail: '当前账号下找不到该会话' } })
-      return r.fulfill({ json: { thread: created, items: [{ id: 'u', role: 'user', text: '第一条消息' }] } })
+      return r.fulfill({ json: { thread: created, items: [{ id: 'first/u', clientId: firstRequest, role: 'user', text: '第一条消息' }] } })
     }
     return r.fulfill({ json: { thread: prior, items: [] } })
   })
@@ -2012,12 +2074,17 @@ try {
   await fresh.getByLabel('消息', { exact: true }).fill('第一条消息')
   const firstSend = fresh.waitForRequest('**/api/send')
   await fresh.getByLabel('发送', { exact: true }).click()
+  const firstPreview = fresh.locator('.feed .user').filter({ hasText: '第一条消息' })
+  await firstPreview.waitFor()
+  assert.equal(await fresh.getByLabel('消息', { exact: true }).inputValue(), '')
   const firstPayload = (await firstSend).postDataJSON()
   assert.deepEqual(firstPayload.choice, { model: prior.model, effort: prior.effort })
   assert.equal(firstPayload.project, 'other')
   assert.equal(firstPayload.sandbox, prior.sandbox)
   assert.equal(firstPayload.approval, prior.approval)
-  await fresh.locator('.user').filter({ hasText: '第一条消息' }).waitFor()
+  releaseFirstSend()
+  await fresh.locator('.chat-bar').getByText(created.title, { exact: true }).waitFor()
+  assert.equal(await firstPreview.count(), 1)
   assert.equal(new URL(fresh.url()).hash, '#/' + created.id)
   assert.equal(await fresh.evaluate(() => localStorage.getItem('last.fresh')), created.id)
   await fresh.getByLabel('切换会话', { exact: true }).click()
@@ -2030,7 +2097,7 @@ try {
   const inherited = (await inheritedSend).postDataJSON()
   assert.equal(inherited.sandbox, created.sandbox)
   assert.equal(inherited.approval, created.approval)
-  await fresh.locator('.user').filter({ hasText: '第一条消息' }).waitFor()
+  await fresh.locator('.chat-bar').getByText(created.title, { exact: true }).waitFor()
   assert.equal(sends, 2)
   await fresh.getByLabel('切换会话', { exact: true }).click()
   await fresh.getByText('新建', { exact: true }).click()
@@ -2223,6 +2290,8 @@ try {
   await phone.routeWebSocket('**/api/live/*', () => {})
   const phoneOther = { ...other, state: 'completed', latest: 'older', unreadRevision: 'r1' }
   const readMarks = [], sent = []
+  let releasePhoneSend
+  const phoneSendAck = new Promise((resolve) => { releasePhoneSend = resolve })
   let identityKey = 'phone'
   await phone.route('**/api/**', async (r) => {
     const u = new URL(r.request().url())
@@ -2240,6 +2309,7 @@ try {
     }
     if (u.pathname === '/api/send') {
       sent.push(r.request().postDataJSON().text)
+      await phoneSendAck
       return r.fulfill({ json: { id: known.id, turn: 'latest' } })
     }
     if (u.pathname.endsWith(phoneOther.id)) {
@@ -2273,6 +2343,9 @@ try {
   assert.equal(await phone.getByLabel('未读', { exact: true }).count(), 0)
   await phone.locator('.row').filter({ hasText: known.title }).click()
   await phone.getByLabel('发送', { exact: true }).click()
+  await phone.locator('.feed .user').filter({ hasText: '未发的文字😀' }).waitFor()
+  assert.equal(await editor.inputValue(), '')
+  releasePhoneSend()
   await phone.waitForFunction(() => {
     const field = document.querySelector('.composer textarea')
     return field && !field.readOnly && !field.value
@@ -2580,6 +2653,7 @@ try {
   await files.getByText(/请重试/).waitFor()
   assert.equal(await files.locator('.picked button').count(), 2)
   await sendFiles.click()
+  await files.waitForFunction(() => !document.querySelector('.composer textarea').readOnly)
   await files.locator('.picked').waitFor({ state: 'hidden' })
   assert.deepEqual(uploads, [
     [pic.name, icon],

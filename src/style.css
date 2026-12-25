@@ -400,7 +400,7 @@ aside {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.inserting small {
+.outgoing small {
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -409,10 +409,10 @@ aside {
   font-size: 12px;
   margin-top: 3px;
 }
-.inserting svg {
+.outgoing svg {
   flex-shrink: 0;
 }
-.inserting button {
+.outgoing button {
   color: var(--accent);
   padding: 4px;
 }
@@ -540,6 +540,14 @@ code {
   display: inline-block;
   font-variant-numeric: tabular-nums;
   padding: 3px 6px;
+}
+.compact-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-inline-start: 6px;
+  color: var(--muted);
+  font-size: 12px;
 }
 footer {
   padding: 3px 5px 0;

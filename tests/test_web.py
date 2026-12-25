@@ -3,6 +3,7 @@
 import json
 import threading
 import time
+from urllib.parse import unquote
 from uuid import uuid4
 
 import pytest
@@ -103,6 +104,14 @@ def fake(tmp_path, monkeypatch):
                 }
             if method == "project/list":
                 result = {"data": state.get("projects", [])}
+            if method == "project/delete":
+                assert experimental
+                if state.get("reject_delete"):
+                    ws.send(json.dumps({"id": req["id"], "error": {"code": -32600}}))
+                    continue
+                state["projects"] = [
+                    p for p in state["projects"] if p["id"] != params["projectId"]
+                ]
             if method == "project/create":
                 project = dict(params, id=str(uuid4()))
                 state.setdefault("projects", []).append(project)
@@ -691,6 +700,7 @@ def test_stream_then_interrupt_only_the_original_turn(fake, new):
             "sandboxPolicy",
         }.intersection(fake["turn_params"])
         assert fake["turn_params"]["input"][0]["text"] == data["text"]
+        assert fake["turn_params"]["clientUserMessageId"] == data["request"]
         if new:
             assert fake["turn_params"]["effort"] == "high"
         else:
@@ -2436,6 +2446,140 @@ def test_browser_scope_and_replaced_directory(fake, tmp_path, monkeypatch):
         msg = dict(payload(), project=opened["name"])
         assert c.post("/api/send", json=msg, headers=HEADERS).status_code == 409
         assert "thread/start" not in fake["calls"]
+
+
+def test_trash_confirmed_project_and_restore_files(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local/share"))
+    path = tmp_path / "projects" / "测试 目录"
+    path.mkdir(parents=True)
+    (path / ".hidden").write_text("保留内容")
+    trash = tmp_path / ".local/share/Trash"
+    label = "~/projects/测试 目录"
+    url = "/api/directories/trash"
+    with client(all_chats=True) as c:
+        c.post(
+            "/api/projects", json={"path": label}, headers=HEADERS
+        ).raise_for_status()
+        assert c.get("/api/config").json()["projectPaths"] == {path.name: label}
+        target = c.post(
+            "/api/directories", json={"path": label}, headers=HEADERS
+        ).json()["trash"]
+        assert (
+            c.post(url, json=dict(target, confirmed=False), headers=HEADERS).status_code
+            == 400
+        )
+        assert path.is_dir()
+        data = dict(target, confirmed=True)
+        result = c.post(url, json=data, headers=HEADERS)
+        assert result.json()["projects"] == ["web"]
+        assert not fake["projects"] and not path.exists()
+        assert "thread/archive" not in fake["calls"]
+        (info,) = (trash / "info").iterdir()
+        lines = info.read_text().splitlines()
+        original = unquote(next(line[5:] for line in lines if line.startswith("Path=")))
+        assert original == str(path)
+        (trash / "files" / info.stem).rename(original)
+        assert (path / ".hidden").read_text() == "保留内容"
+        # A stale confirmation must not move a restored directory a second time.
+        assert c.post(url, json=data, headers=HEADERS).status_code == 409
+        assert path.is_dir()
+
+
+def test_trash_boundaries_and_active_descendant(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local/share"))
+    path = tmp_path / "work"
+    path.mkdir()
+    fixed = tmp_path / "service" / "app"
+    fixed.mkdir(parents=True)
+    url = "/api/directories/trash"
+    with client(all_chats=True, project_root=fixed) as c:
+
+        def browse(label):
+            return c.post(
+                "/api/directories", headers=HEADERS, json={"path": label}
+            ).json()
+
+        target = dict(browse("~/work")["trash"], confirmed=True)
+        for label in ("~", "~/service", "~/service/app"):
+            assert "trash" not in browse(label)
+            assert (
+                c.post(url, json=dict(target, path=label), headers=HEADERS).status_code
+                == 409
+            )
+        fake.update(busy=True, cwd=str(path / "sub"))
+        assert c.post(url, json=target, headers=HEADERS).status_code == 409
+        fake["busy"] = False
+        path.rename(tmp_path / "old")
+        path.mkdir()
+        assert c.post(url, json=target, headers=HEADERS).status_code == 409
+        path.rmdir()
+        path.symlink_to(tmp_path / "old")
+        assert c.post(url, json=target, headers=HEADERS).status_code == 409
+        assert (tmp_path / "old").is_dir()
+    for options in [{"write": False, "all_chats": True}, {"all_chats": False}]:
+        with client(**options) as c:
+            assert c.post(url, json=target, headers=HEADERS).status_code == 403
+    assert "project/delete" not in fake["calls"]
+
+
+def test_trash_rechecks_project_ownership_after_confirmation(
+    fake, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local/share"))
+    path = tmp_path / "work"
+    (path / "nested").mkdir(parents=True)
+    root = {"path": str(path)}
+    project = {"id": "original", "name": "work", "roots": [root]}
+    fake["projects"] = [project]
+    with client(all_chats=True) as c:
+        target = c.post(
+            "/api/directories", headers=HEADERS, json={"path": "~/work"}
+        ).json()["trash"]
+        other = dict(project, id="other")
+        nested = {"path": str(path / "nested")}
+        for entries in (
+            [project, dict(other, roots=[nested])],
+            [project, other],
+            [dict(project, roots=[root, {"path": str(tmp_path / "elsewhere")}])],
+            [other],
+        ):
+            fake["projects"] = entries
+            response = c.post(
+                "/api/directories/trash",
+                headers=HEADERS,
+                json=dict(target, confirmed=True),
+            )
+            assert response.status_code == 409
+            assert path.is_dir()
+    assert "project/delete" not in fake["calls"]
+
+
+def test_trash_unregistered_and_partial_delete(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local/share"))
+    fake["reject_delete"] = True
+    with client(all_chats=True) as c:
+        for parent in ("one", "two"):
+            folder = tmp_path / parent / "empty"
+            folder.mkdir(parents=True)
+            data = {"path": f"~/{parent}/empty"}
+            if parent == "two":
+                c.post("/api/projects", json=data, headers=HEADERS).raise_for_status()
+            target = c.post("/api/directories", json=data, headers=HEADERS).json()[
+                "trash"
+            ]
+            result = c.post(
+                "/api/directories/trash",
+                headers=HEADERS,
+                json=dict(target, confirmed=True),
+            )
+            assert result.json()["projects"] == ["web"]
+            assert ("warning" in result.json()) == (parent == "two")
+        assert len(list((tmp_path / ".local/share/Trash/files").iterdir())) == 2
+        assert fake["calls"].count("project/delete") == 1
 
 
 def test_folder_creation_in_place_and_same_basename(fake, tmp_path, monkeypatch):

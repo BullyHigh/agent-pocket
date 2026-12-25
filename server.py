@@ -180,6 +180,13 @@ class DirectoryQuery(BaseModel):
     path: str | None = None
 
 
+class TrashDirectory(BaseModel):
+    path: str
+    identity: str
+    projectId: str | None
+    confirmed: StrictBool
+
+
 class ModelChoice(BaseModel):
     model: str
     effort: str
@@ -414,14 +421,17 @@ def create_app(cfg: Settings):
         ).hexdigest()[:16]
         await sync_projects()
         return {
-            "projects": list(cfg.projects),
+            **(
+                catalog.options()
+                if can_create
+                else {"projects": list(cfg.projects), "unregistered": {}}
+            ),
             "writable": cfg.write,
             "canSetPermissions": cfg.write,
             "hasCliIcon": CLI_ICON.is_file(),
             "scope": scope,
             "canCreateProject": can_create,
             "canBrowse": can_create,
-            "unregistered": catalog.unregistered() if can_create else {},
         }
 
     @app.get("/api/cli-icon")
@@ -432,7 +442,20 @@ def create_app(cfg: Settings):
 
     @app.post("/api/directories")
     def directories(query: DirectoryQuery):
-        return projects.browse(cfg, query.path)
+        return projects.browse(cfg, query.path, catalog.fixed.values())
+
+    @app.post("/api/directories/trash")
+    async def trash_directory(target: TrashDirectory):
+        if not can_create:
+            raise HTTPException(403, "当前服务未开放目录管理")
+        if not target.confirmed:
+            raise HTTPException(400, "请先确认要移到回收站的目录。")
+        async with project_lock, start_lock:
+            warning = await catalog.trash(target, active.keys() | compactions.keys())
+            options = catalog.options()
+            if warning:
+                options["warning"] = warning
+            return options
 
     @app.post("/api/projects")
     async def open_project(p: OpenProject):

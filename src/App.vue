@@ -31,6 +31,7 @@ import QueueSheet from './QueueSheet.vue'
 import RunningTasks from './RunningTasks.vue'
 import ApprovalSheet from './ApprovalSheet.vue'
 import QuestionCard, { type Answer } from './QuestionCard.vue'
+import { answeredForms, answerText, encodeReply } from './questionReplies'
 import AgentPage from './AgentPage.vue'
 import SyncStatus from './SyncStatus.vue'
 import ActivityGroup from './ActivityGroup.vue'
@@ -50,16 +51,17 @@ import {
   type Client,
   type Config,
   type Thread,
+  type TrashTarget,
   type Message,
   type RunningTask,
   type Page,
-  type Insertion,
   type QueueAction,
   type SendMode,
   type Picked,
 } from './api'
 import { cacheFor } from './cache'
 import { useDrafts } from './drafts'
+import { useOutgoing } from './outgoing'
 import { pinReadingPosition, useScrollback } from './scrollback'
 let api: Client,
   closeLive = () => {},
@@ -109,6 +111,7 @@ const seen = ref<Record<string, string>>({})
 // Rows unmount outside the scroll buffer. Keep answers with the other drafts.
 const questionDrafts = ref<Record<string, Answer[]>>({})
 const questionResults = ref(new Map<string, 'answered' | 'skipped'>())
+const answered = computed(() => answeredForms(items.value, current.value?.inserts))
 type Panel =
   'threads' | 'model' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval' | 'permissions'
 const sheet = ref<Panel>()
@@ -120,42 +123,15 @@ watch(expand, (v) => localStorage.setItem('chat.expand', String(v)))
 const hasUpdates = ref(false)
 const firstQueued = computed(() => current.value?.queue?.items?.[0])
 const pending = ref<Page>()
-// Pending inserts are not history. Keep them out of snapshots, scrollback
-// cursors and search, and never match identical messages by their text.
-type PendingInsert = Insertion & { thread: string; turn: string }
-const inserting = ref<PendingInsert[]>([])
-const waiting = computed(() =>
-  inserting.value.filter((m) => m.thread === id.value),
-)
-function dismissInsert(thread: string, clientId: string) {
-  inserting.value = inserting.value.filter(
-    (m) => m.thread !== thread || m.clientId !== clientId,
-  )
-}
-function reconcileInserts(page: Page, more: boolean) {
-  const { id: thread, turn, latest, inserts } = page.thread
-  if (!more && turn && inserts) {
-    for (const m of inserts) {
-      if (!waiting.value.some((entry) => entry.clientId === m.clientId))
-        inserting.value.push({ ...m, thread, turn })
-    }
-  }
-  if (!waiting.value.length) return
-  const confirmed = new Set(
-    page.items.filter((m) => m.role === 'user').map((m) => m.clientId),
-  )
-  inserting.value = inserting.value.filter(
-    (m) =>
-      m.thread !== thread ||
-      (!confirmed.has(m.clientId) && (more || !latest || m.turn === latest)),
-  )
-}
+const outgoing = useOutgoing(id)
+const { waiting } = outgoing
 async function changeQueue(action: QueueAction) {
   const item = current.value?.queue?.items.find((m) => m.id === action.item)
   if (action.action !== 'steer' || !item || !action.turn)
     return api.changeQueue(action)
   const clientId = item.clientId || item.id
-  inserting.value.push({
+  const entry = outgoing.add({
+    mode: 'steer',
     thread: action.id,
     turn: action.turn,
     clientId,
@@ -165,8 +141,9 @@ async function changeQueue(action: QueueAction) {
   nextTick(bottom)
   try {
     await api.changeQueue(action)
+    entry.sending = false
   } catch (e) {
-    dismissInsert(action.id, clientId)
+    outgoing.dismiss(action.id, clientId)
     throw e
   }
 }
@@ -250,8 +227,22 @@ async function openProject(path: string, name?: string) {
     config.value = {
       ...config.value,
       projects: projects.includes(result.name) ? projects : [...projects, result.name],
+      projectPaths: config.value.projectPaths && !projects.includes(result.name)
+        ? { ...config.value.projectPaths, [result.name]: name ? path + '/' + name : path }
+        : config.value.projectPaths,
       unregistered,
     }
+  }
+  return result
+}
+async function trashDirectory(target: TrashTarget) {
+  const scope = config.value.scope
+  const result = await api.trash(target)
+  if (scope === config.value.scope) {
+    const { warning: notice, ...options } = result
+    config.value = { ...config.value, ...options }
+    if (!options.projects.includes(project.value)) project.value = ''
+    if (!options.projects.includes(chosen.value)) chosen.value = ''
   }
   return result
 }
@@ -323,24 +314,33 @@ function removeFile(i: number) {
   if (f.preview) URL.revokeObjectURL(f.preview)
 }
 const newChat = computed(() => id.value === 'new')
+const welcome = computed(() => newChat.value && !waiting.value.length)
 const active = computed(
   () =>
     current.value?.state === 'active' || current.value?.state === 'attention',
 )
-const compactingThreads = ref(new Set<string>())
+const compactingThreads = ref(new Map<string, 'sending' | 'queued' | 'running'>())
+const compactStatus = computed(() => {
+  const local = compactingThreads.value.get(id.value)
+  const remote = current.value?.compact
+  return remote === 'queued' || remote === 'running' ? remote : local ?? remote
+})
 const compacting = computed(() =>
-  compactingThreads.value.has(id.value) || current.value?.compact === 'running',
+  compactStatus.value === 'sending' || compactStatus.value === 'running',
 )
 const canCompact = computed(() =>
-  config.value.writable && online.value && current.value?.compact !== 'queued' && !busy.value &&
+  config.value.writable && online.value && compactStatus.value !== 'queued' && !busy.value &&
   !loading.value && !compacting.value && !!current.value?.latest,
 )
 async function compact(target: string, turn: string) {
   if (!canCompact.value || target !== id.value || current.value?.latest !== turn)
     throw new ApiError('会话已更新，请核对后重试。')
-  compactingThreads.value.add(target)
+  compactingThreads.value.set(target, 'sending')
   try {
-    return await api.compact(target, turn)
+    const result = await api.compact(target, turn)
+    if (result.status === 'queued' || result.status === 'running')
+      compactingThreads.value.set(target, result.status)
+    return result
   } finally {
     if (id.value === target) await sync()
     compactingThreads.value.delete(target)
@@ -631,8 +631,7 @@ function problem(e: unknown) {
     questionResults.value.clear()
     readVersion++
     listVersion++
-    if (denied(e)) inserting.value = []
-    else inserting.value = inserting.value.filter((m) => m.thread !== id.value)
+    outgoing.clear(denied(e) ? undefined : id.value)
     snapshots.clear()
     resetHistory()
     paging.value = loading.value = false
@@ -884,7 +883,7 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
       indexing = undefined
       listen(id.value)
     }
-    reconcileInserts(p, more)
+    outgoing.reconcile(p, more)
     if (!more) {
       // An unchanged (204) response also confirms the current thread is fresh.
       syncedAt.value = Date.now()
@@ -1120,34 +1119,26 @@ function openCreated(target: string, sandbox?: string) {
   history.replaceState({}, '', '#/' + target)
   open(target, { sandbox })
 }
-function questionMode(message: Message) {
-  if (!config.value.writable) return
-  const turn = active.value ? current.value?.turn : current.value?.latest
-  if (!turn || turnOf(message.id) !== turn + '/') return 'draft'
-  return active.value ? 'steer' : 'start'
-}
-function answerQuestion(message: Message, text: string | null) {
-  const mode = questionMode(message)
-  if (!mode || busy.value || !current.value || pending.value) return
-  const key = id.value + '/' + message.id
-  if (questionResults.value.has(key)) return
-  // Older questions may belong to an unrelated task. Keep the reply editable.
-  if (mode === 'draft') {
-    if (text === null) return
-    draft.value = draft.value ? draft.value + '\n' + text : text
-    nextTick(() => {
-      resize()
-      input.value?.focus()
-    })
-    return
-  }
-  void submit(mode, {
-    key,
-    text: text ?? '跳过这份表单，不作选择。',
-    skipped: text === null,
+function draftAnswer(answers: string[]) {
+  const text = answerText(answers)
+  draft.value = draft.value ? draft.value + '\n' + text : text
+  nextTick(() => {
+    resize()
+    input.value?.focus()
   })
 }
-async function submit(mode: SendMode = 'start', reply?: { key: string; text: string; skipped: boolean }) {
+function answerQuestion(message: Message, answers: string[] | null) {
+  if (!message.questions || busy.value || !current.value || pending.value) return
+  const key = id.value + '/' + message.id
+  if (questionResults.value.has(key) || answered.value.has(message.id)) return
+  void submit(active.value ? 'steer' : 'start', {
+    key,
+    text: encodeReply(message.id, message.questions, answers),
+    preview: answerText(answers),
+    skipped: answers === null,
+  })
+}
+async function submit(mode: SendMode = 'start', reply?: { key: string; text: string; preview: string; skipped: boolean }) {
   if (
     !config.value.writable ||
     compacting.value ||
@@ -1176,48 +1167,48 @@ async function submit(mode: SendMode = 'start', reply?: { key: string; text: str
   warning.value = ''
   const request = crypto.randomUUID()
   const selected = reply ? [] : files.value
-  if (mode === 'steer') {
-    inserting.value.push({
-      thread: origin,
-      turn: current.value!.turn!,
-      clientId: request,
-      text,
-      files: selected.map(({ file }) => file.name),
-    })
-    if (!reply) {
-      delete drafts.value[origin]
-      delete fileDrafts.value[origin]
-    }
-    nextTick(() => {
-      resize()
-      bottom()
-    })
+  const entry = outgoing.add({
+    thread: origin,
+    mode,
+    turn: mode === 'start' ? undefined : current.value?.turn,
+    clientId: request,
+    text: reply?.preview ?? text,
+    files: selected.map(({ file }) => file.name),
+  })
+  if (!reply) {
+    delete drafts.value[origin]
+    delete fileDrafts.value[origin]
   }
+  nextTick(() => {
+    if (g !== generation) return
+    resize()
+    bottom()
+  })
   try {
     const r = await api.send({
       files: selected,
       mode,
-      turn: mode === 'start' ? undefined : current.value?.turn,
+      turn: entry.turn,
       id: newChat.value ? undefined : origin,
       project: newChat.value ? chosen.value : current.value!.project,
       title:
         newChat.value && !text.trim()
-          ? files.value[0].file.name.slice(0, 80)
+          ? selected[0].file.name.slice(0, 80)
           : '',
       text,
       request,
       choice: mode === 'start' ? model : undefined,
       ...(mode === 'start' && canSetPermissions.value ? permissions : {}),
     })
+    entry.thread = r.id
+    entry.turn = r.turn
+    entry.sending = false
     if (mode === 'start') delete choices.value[origin]
     if (reply) {
       questionResults.value.set(reply.key, reply.skipped ? 'skipped' : 'answered')
       if (reply.skipped) delete questionDrafts.value[reply.key]
-    } else if (mode === 'steer') {
+    } else {
       for (const f of selected) if (f.preview) URL.revokeObjectURL(f.preview)
-    } else releaseFiles(origin)
-    if (!reply && (drafts.value[origin] || '') === text) {
-      delete drafts.value[origin]
       if (origin === 'new' && g === generation) chosen.value = ''
     }
     if (g !== generation) return
@@ -1233,12 +1224,10 @@ async function submit(mode: SendMode = 'start', reply?: { key: string; text: str
       await sync()
     }
   } catch (e) {
-    if (mode === 'steer') {
-      dismissInsert(origin, request)
-      if (!reply) {
-        drafts.value[origin] = text
-        fileDrafts.value[origin] = selected
-      }
+    outgoing.dismiss(origin, request)
+    if (!reply && config.value.scope) {
+      drafts.value[origin] = text
+      fileDrafts.value[origin] = selected
     }
     if (g !== generation) return
     if (denied(e)) return problem(e)
@@ -1455,6 +1444,7 @@ function resume(event?: Event) {
       !online.value ||
       active.value ||
       live.value ||
+      waiting.value.length ||
       current.value?.compact ||
       current.value?.queue?.count ||
       current.value?.tasks?.length ||
@@ -1687,6 +1677,8 @@ onBeforeUnmount(() => {
     <ProjectSheet
       v-if="sheet === 'directory' && newChat"
       :projects="config.projects"
+      :project-paths="config.projectPaths"
+      :trash="config.projectPaths && online ? trashDirectory : undefined"
       :chosen="chosen"
       :unregistered="config.unregistered"
       :open-project="config.canBrowse && online ? openProject : undefined"
@@ -1726,6 +1718,7 @@ onBeforeUnmount(() => {
       :compact="config.writable ? compact : undefined"
       :can-compact="canCompact"
       :compacting="compacting"
+      :compact-status="compactStatus"
       :load="usage.get"
       :cached="usage.peek()"
       :reset-quota="config.writable ? resetQuota : undefined"
@@ -1739,7 +1732,7 @@ onBeforeUnmount(() => {
     />
     <section
       :key="id"
-      v-show="!newChat"
+      v-show="!welcome"
       ref="feed"
       class="feed"
       :style="{
@@ -1753,7 +1746,7 @@ onBeforeUnmount(() => {
       <div v-if="paging && !sheet" class="reading" role="status">
         正在加载更早消息…
       </div>
-      <p class="hint" v-if="loading && !current">正在读取消息…</p>
+      <p class="hint" v-if="loading && !current && !waiting.length">正在读取消息…</p>
       <p class="hint" v-else-if="!id && online">暂无会话，点击底部切换项目</p>
       <div
         v-for="m in blocks"
@@ -1792,9 +1785,12 @@ onBeforeUnmount(() => {
               :key="id + '/' + m.id"
               v-model="questionDrafts[id + '/' + m.id]"
               :questions="m.questions"
-              :mode="questionMode(m)"
-              :result="questionResults.get(id + '/' + m.id)"
+              :mode="config.writable ? (active ? 'steer' : 'start') : undefined"
+              :earlier="turnOf(m.id) !== (current?.turn || current?.latest) + '/'"
+              :result="answered.get(m.id) ?? questionResults.get(id + '/' + m.id)"
+              :recorded="answered.has(m.id)"
               :disabled="!config.writable || busy || loading || !online || compacting || !!pending"
+              @draft="draftAnswer"
               @answer="answerQuestion(m, $event)"
             />
             <Attachments :message="m" :thread="id" :reply="!m.questions?.length">
@@ -1821,19 +1817,26 @@ onBeforeUnmount(() => {
           </article>
         </template>
       </div>
-      <div v-for="m in waiting" :key="m.clientId" class="chat-row inserting">
+      <div v-for="m in waiting" :key="m.clientId" class="chat-row outgoing"
+        :class="{ inserting: m.mode === 'steer' }">
         <div class="user">
           <span v-if="m.text" v-text="m.text"></span>
           <small v-if="m.files.length">
             <Paperclip :size="13" />{{ m.files.join('、') }}
           </small>
         </div>
-        <small role="status" v-if="!current || current.turn === m.turn">
+        <small v-if="m.sending" role="status" aria-label="等待送达">
+          <Clock3 :size="14" />{{ m.mode === 'queue' ? '正在排队' : '发送中' }}
+        </small>
+        <small v-else-if="m.mode !== 'steer'" role="status">
+          <Check :size="14" />{{ m.mode === 'queue' ? '已排队' : '已送达' }}
+        </small>
+        <small role="status" v-else-if="!current || current.turn === m.turn">
           <Clock3 :size="13" />等待插入
         </small>
         <small role="status" v-else>
           本轮已结束，插入未确认
-          <button @click="dismissInsert(m.thread, m.clientId)">收起</button>
+          <button @click="outgoing.dismiss(m.thread, m.clientId)">收起</button>
         </small>
       </div>
       <div v-if="active" class="working">
@@ -1845,6 +1848,11 @@ onBeforeUnmount(() => {
           :online="online"
         />
       </div>
+      <small v-if="compactStatus === 'sending' || compactStatus === 'queued'" class="compact-hint" role="status">
+        <Clock3 v-if="compactStatus === 'sending'" :size="13" aria-label="等待送达" />
+        <Check v-else :size="13" />
+        {{ compactStatus === 'queued' ? '已排队压缩' : '正在提交压缩' }}
+      </small>
     </section>
     <ApprovalSheet
       v-if="sheet === 'approval' && current && config.writable"
@@ -1877,8 +1885,8 @@ onBeforeUnmount(() => {
       @denied="problem"
       @close="closeSheet()"
     />
-    <footer ref="footer" :class="{ 'keyboard-open': keyboardOpen, welcome: newChat }">
-      <PocketLogo v-if="newChat" />
+    <footer ref="footer" :class="{ 'keyboard-open': keyboardOpen, welcome }">
+      <PocketLogo v-if="welcome" />
       <button
         class="down icon"
         :class="{ updated: hasUpdates }"
@@ -1944,7 +1952,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <button
-        v-if="newChat"
+        v-if="welcome"
         class="directory-trigger"
         :disabled="busy"
         aria-label="工作目录"
@@ -2069,9 +2077,7 @@ onBeforeUnmount(() => {
           <ArrowUp :size="22" />
         </button>
       </div>
-      <small v-if="busy">{{
-        files.length ? '正在发送附件…' : '正在处理…'
-      }}</small>
+      <small v-if="busy && !waiting.length && !loading">正在处理…</small>
       <small v-else-if="!config.writable && online">只读模式</small>
       <nav class="chat-bar" aria-label="会话导航">
         <button
@@ -2097,7 +2103,7 @@ onBeforeUnmount(() => {
           @click="showSheet('settings')"
         >
           <small v-if="current" id="chat-status">{{
-            loading ? '同步中' : compacting ? '压缩中' : states[current.state] || current.state
+            loading ? '同步中' : compactStatus === 'running' ? '压缩中' : states[current.state] || current.state
           }}</small>
           <SlidersHorizontal />
         </button>

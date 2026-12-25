@@ -6,8 +6,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import HTTPException
+from websockets.exceptions import WebSocketException
 
 import bridge
+import directory_trash
 from file_access import FilePolicy
 
 HOME = Path.home()
@@ -40,7 +42,7 @@ def directory(cfg, label):
         raise HTTPException(409, "目录已移动或无法访问，请重新选择。")
 
 
-def browse(cfg, label):
+def browse(cfg, label, fixed=()):
     if label is None:
         parent = HOME / "projects"
         label = "~/projects" if parent.is_dir() and not parent.is_symlink() else "~"
@@ -53,8 +55,26 @@ def browse(cfg, label):
             ),
             key=str.casefold,
         )
+        identity = directory_trash.identity(os.fstat(fd))
     project = next((k for k, v in cfg.projects.items() if v == path), None)
-    return {"path": label, "directories": names, "project": project}
+    result = {"path": label, "directories": names, "project": project}
+    if not protected(path, fixed):
+        result["trash"] = {
+            "path": label,
+            "identity": identity,
+            "projectId": cfg.project_ids.get(project),
+        }
+    return result
+
+
+def protected(path, fixed):
+    app = Path(__file__).resolve().parent
+    return (
+        path == HOME
+        or app.is_relative_to(path)
+        or path.is_relative_to(app)
+        or any(root.is_relative_to(path) for root in fixed)
+    )
 
 
 async def registered(rpc):
@@ -126,6 +146,58 @@ class Catalog:
             and path.is_relative_to(HOME)
             and all(map(visible, path.relative_to(HOME).parts))
         }
+
+    def options(self):
+        return {
+            "projects": list(self.cfg.projects),
+            "unregistered": self.unregistered(),
+            "projectPaths": {
+                name: label_for(path)
+                for name, path in self.cfg.projects.items()
+                if not protected(path, self.fixed.values())
+            },
+        }
+
+    async def trash(self, target, running):
+        with directory(self.cfg, target.path) as (fd, path):
+            if protected(path, self.fixed.values()):
+                raise HTTPException(409, "服务依赖此目录，不能移到回收站。")
+            if directory_trash.identity(os.fstat(fd)) != target.identity:
+                raise HTTPException(409, "目录已变化，请重新打开并确认。")
+        async with bridge.connect(experimental=True) as rpc:
+            entries = await registered(rpc)
+            matches = []
+            for entry in entries:
+                for root in entry["roots"]:
+                    other = Path(root["path"])
+                    if other == path:
+                        matches.append(entry)
+                    elif other.is_relative_to(path):
+                        raise HTTPException(
+                            409, "目录内还有其他 Codex 项目，请先单独处理。"
+                        )
+            if len(matches) > 1 or (matches and len(matches[0]["roots"]) > 1):
+                raise HTTPException(
+                    409, "目录关联多个项目或工作目录，请先在电脑上确认。"
+                )
+            project_id = matches[0]["id"] if matches else None
+            if project_id != target.projectId:
+                self.restore(entries)
+                raise HTTPException(409, "项目登记已变化，请重新打开并确认。")
+            await bridge.check_directory_idle(rpc, path, running)
+            parent = target.path.rsplit("/", 1)[0]
+            with directory(self.cfg, parent) as (fd, _):
+                directory_trash.move(fd, path, target.identity)
+            # Even if the delete acknowledgement is lost, the old directory
+            # must no longer be selectable. Never retry a filesystem move.
+            self.restore([e for e in entries if e["id"] != project_id])
+            if project_id:
+                try:
+                    await rpc.call("project/delete", projectId=project_id)
+                except (bridge.RpcError, WebSocketException, OSError):
+                    return (
+                        "目录已移到回收站，Codex 项目移除结果未确认，请核对项目列表。"
+                    )
 
     def selected(self, name):
         path = self.cfg.projects.get(name)
