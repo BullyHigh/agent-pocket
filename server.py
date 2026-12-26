@@ -59,6 +59,7 @@ class Settings:
     serve_ips: tuple[str, ...] = ()
     project_ids: dict[str, str] = field(default_factory=dict)
     all_chats: bool = False
+    browser_auth: Path | None = None
 
     def __post_init__(self):
         self.keys = None
@@ -66,7 +67,25 @@ class Settings:
             not p.is_absolute() or not p.is_dir() for p in self.projects.values()
         ):
             raise ValueError("请指定已有项目目录")
-        if self.serve_socket or self.serve_login or self.serve_ips:
+        if self.browser_auth is not None:
+            if (
+                self.serve_socket
+                or self.serve_login
+                or self.serve_ips
+                or self.team
+                or self.audience
+                or self.email
+            ):
+                raise ValueError("浏览器密钥模式需独立运行，不能混用其他认证方式")
+            if not re.fullmatch(
+                r"https://[a-z0-9.-]+(?::[1-9][0-9]{0,4})?", self.origin
+            ):
+                raise ValueError("浏览器密钥模式需要完整的 HTTPS 来源")
+            if urlsplit(self.origin).port == 443:
+                raise ValueError("WEB_ORIGIN 应省略默认端口")
+            if self.browser_auth.resolve().is_relative_to((ROOT / "dist").resolve()):
+                raise ValueError("授权目录不能位于静态资源目录")
+        elif self.serve_socket or self.serve_login or self.serve_ips:
             if (
                 self.team
                 or self.audience
@@ -102,6 +121,9 @@ class Settings:
             raise ValueError("本机模式仅支持回环地址")
 
     async def authorize(self, req):
+        if self.browser_auth is not None:
+            # Set only by BrowserGate after verifying the signed request.
+            return float("inf") if req.scope.get("ap_verified") else 0
         h = req.headers
         host = urlsplit(self.origin).netloc
         if self.serve_socket:
@@ -1032,6 +1054,16 @@ def create_app(cfg: Settings):
             pass
 
     app.mount("/", StaticFiles(directory=ROOT / "dist", html=True))
+    if cfg.browser_auth is not None:
+        from browser_auth.gateway import BrowserGate
+
+        app.add_middleware(
+            BrowserGate,
+            origin=cfg.origin,
+            directory=cfg.browser_auth,
+            dist=ROOT / "dist",
+            max_upload=attachments.MAX_FILE,
+        )
     return app
 
 
@@ -1059,7 +1091,27 @@ if __name__ == "__main__":
     parser.add_argument("--serve-socket", type=Path)
     parser.add_argument("--serve-login", default="")
     parser.add_argument("--serve-ip", action="append", default=[])
+    browser = parser.add_argument_group("独立 HTTPS 浏览器密钥入口")
+    browser.add_argument(
+        "--browser-auth", type=Path, metavar="DIR", help="浏览器授权目录"
+    )
+    browser.add_argument("--tls-cert", type=Path)
+    browser.add_argument("--tls-key", type=Path)
+    browser.add_argument("--bind-host", help="独立 HTTPS 监听地址，默认仅本机")
     args = parser.parse_args()
+    tls = {}
+    if args.browser_auth is not None:
+        if not args.tls_cert or not args.tls_key:
+            parser.error("浏览器密钥入口必须同时指定 --tls-cert 和 --tls-key")
+        tls = {
+            "ssl_certfile": str(args.tls_cert),
+            "ssl_keyfile": str(args.tls_key),
+            "ws_max_size": 2048,
+            "limit_concurrency": 96,
+            "timeout_graceful_shutdown": 7,
+        }
+    elif args.bind_host is not None or args.tls_cert or args.tls_key:
+        parser.error("独立监听和 TLS 参数需要 --browser-auth")
     ids = {name: pid for _, name, pid in args.codex_project}
     dirs = {
         name: Path(path).resolve(strict=True) for path, name, _ in args.codex_project
@@ -1084,12 +1136,14 @@ if __name__ == "__main__":
         serve_ips=tuple(args.serve_ip),
         project_ids=ids,
         all_chats=args.all_chats,
+        browser_auth=args.browser_auth,
     )
     uvicorn.run(
         create_app(settings),
-        host="127.0.0.1",
+        host=args.bind_host or "127.0.0.1",
         port=args.port,
         uds=str(settings.serve_socket) if settings.serve_socket else None,
         proxy_headers=False,
         access_log=False,
+        **tls,
     )

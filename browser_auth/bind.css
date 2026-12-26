@@ -1,0 +1,83 @@
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0;
+  background: #f4f6f5;
+  color: #15282b;
+  font:
+    16px/1.65 system-ui,
+    sans-serif;
+  display: grid;
+  place-items: center;
+  min-height: 100svh;
+}
+main {
+  padding: 28px;
+  width: min(100%, 432px);
+}
+small {
+  font-weight: 600;
+  color: #067355;
+  letter-spacing: 0.04em;
+}
+h1 {
+  font-size: 32px;
+  letter-spacing: -0.04em;
+  margin: 6px 0 12px;
+}
+p {
+  margin: 12px 0 18px;
+  color: #506566;
+}
+button,
+input,
+a {
+  display: block;
+  font: inherit;
+  border-radius: 12px;
+  padding: 14px;
+  width: 100%;
+  margin: 8px 0;
+}
+input {
+  background: white;
+  border: 1px solid #99abaa;
+  color: inherit;
+  letter-spacing: 0.06em;
+}
+button,
+a {
+  cursor: pointer;
+  color: white;
+  background: #09654e;
+  border: 0;
+  font-weight: 600;
+  text-align: center;
+  text-decoration: none;
+}
+button:disabled {
+  opacity: 0.55;
+}
+summary {
+  color: #12644b;
+  cursor: pointer;
+  font-weight: 600;
+}
+details {
+  margin: 22px 0;
+}
+details p,
+label,
+#reference {
+  font-size: 14px;
+}
+#message {
+  overflow-wrap: anywhere;
+}
+#message.error {
+  color: #a1341b;
+}

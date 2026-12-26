@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#f4f6f5" />
+    <title>Agent Pocket · 浏览器授权</title>
+    <link rel="stylesheet" href="/_device/bind.css" />
+    <script defer src="/_device/key.js"></script>
+    <script defer src="/_device/bind.js"></script>
+  </head>
+  <body>
+    <main>
+      <small>AGENT POCKET</small>
+      <h1>Agent Pocket</h1>
+      <noscript>请在手机 Chrome 中开启 JavaScript。</noscript>
+      <p id="message" role="status">正在检查浏览器授权…</p>
+      <form id="pair" hidden novalidate>
+        <label for="pin">一次性绑定码</label>
+        <input
+          id="pin"
+          inputmode="numeric"
+          autocomplete="off"
+          placeholder="输入 16 位数字"
+          maxlength="24"
+          required
+        />
+        <button id="add" type="submit">授权此浏览器</button>
+      </form>
+      <a href="/" id="home" hidden>打开 Agent Pocket</a>
+      <p id="reference" hidden></p>
+      <details>
+        <summary>有关浏览器授权</summary>
+        <p>
+          绑定后，这个浏览器可以直接读写 Agent
+          Pocket。只在你自己的手机上操作，并设置可靠的锁屏。请勿使用无痕模式。
+        </p>
+        <p>
+          私钥保存在当前浏览器。清除网站数据或更换浏览器后需要重新授权。手机丢失时请从可信入口停用此浏览器。
+        </p>
+      </details>
+    </main>
+  </body>
+</html>
