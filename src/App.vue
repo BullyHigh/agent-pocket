@@ -1318,17 +1318,15 @@ function viewportChanged() {
   // Ignore the smaller changes caused by Chrome's address bar.
   keyboardOpen.value =
     navigator.maxTouchPoints > 0 && fullHeight - innerHeight > 120
-  // The keyboard candidate bar may disappear and reappear for every dictated phrase.
-  // Keep the smaller reading area until the keyboard closes or changes size.
   const node = feed.value
-  if (keyboardOpen.value && node && document.activeElement === input.value) {
-    const available = innerHeight - node.offsetTop
-    const previous = keyboardFeedHeight.value
-    keyboardFeedHeight.value = previous && available - previous <= 64
-      ? Math.min(previous, available)
-      : available
-  } else {
+  const previous = keyboardFeedHeight.value
+  if (!keyboardOpen.value || !node || document.activeElement !== input.value) {
     keyboardFeedHeight.value = undefined
+  } else if (previous !== undefined) {
+    // During typing, keep messages still when the candidate strip toggles.
+    const available = innerHeight - node.offsetTop
+    if (available < previous || available - previous > 64)
+      keyboardFeedHeight.value = available
   }
   // Measure only after the keyboard layout has been applied.
   if (!nativeSizing) nextTick(resize)
@@ -1338,6 +1336,11 @@ const nativeSizing = CSS.supports('field-sizing', 'content')
 function resize(event?: Event) {
   const el = input.value
   if (!el) return
+  // Chrome can briefly report a shorter viewport while opening the keyboard.
+  // Start tracking candidate strip changes only on the first edit after opening.
+  if (!el.value) keyboardFeedHeight.value = undefined
+  else if (event?.type === 'input' && keyboardOpen.value && !newChat.value)
+    keyboardFeedHeight.value ??= feed.value?.clientHeight
   if (!newChat.value && event instanceof InputEvent && event.isComposing) {
     // scrollHeight includes the tentative text and is at least the current
     // inner height. Grow on wrap, then wait for commit or cancel to shrink.
@@ -1994,6 +1997,7 @@ onBeforeUnmount(() => {
             @paste="paste"
             rows="1"
             @focus="scroll"
+            @blur="keyboardFeedHeight = undefined"
             @compositionend="resize"
             @input="resize"
             ref="input"

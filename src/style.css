@@ -1,4 +1,6 @@
 :root {
+  /* Keep native scrolling in both directions without zooming the viewport. */
+  touch-action: pan-x pan-y;
   font-family: system-ui, 'Noto Sans SC', sans-serif;
   color: #1c2027;
   background: #eef1f5;

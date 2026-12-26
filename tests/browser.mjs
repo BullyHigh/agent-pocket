@@ -123,18 +123,31 @@ try {
   // Focus alone and small browser chrome changes shouldn't hide navigation.
   await page.setViewportSize({ width: 390, height: 780 })
   await switcher.waitFor()
-  await page.setViewportSize({ width: 390, height: 450 })
-  await switcher.waitFor({ state: 'hidden' })
+  const chat = page.locator('.feed')
+  const lastRow = chat.locator('.chat-row').last()
+  const settle = (target = page) => target.evaluate(() => new Promise((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(resolve)),
+  ))
+  // Chrome can give back some height as the keyboard finishes opening.
+  const openKeyboard = async () => {
+    const gap = () => lastRow.evaluate((row) =>
+      document.querySelector('.composer').getBoundingClientRect().top -
+      row.getBoundingClientRect().bottom)
+    await page.setViewportSize({ width: 390, height: 420 })
+    await switcher.waitFor({ state: 'hidden' })
+    await settle()
+    const before = await gap()
+    await page.setViewportSize({ width: 390, height: 450 })
+    await settle()
+    assert.ok(Math.abs(await gap() - before) <= 1, 'keyboard left a gap above the composer')
+  }
+  await openKeyboard()
   assert.equal(await height(), box.height)
   await snapshot('keyboard')
   await page.keyboard.type('test')
   assert.equal(await input.inputValue(), 'test')
   assert.equal(await height(), box.height)
   // A small scroll is still inside the usual auto-follow threshold.
-  const chat = page.locator('.feed')
-  const settle = () => page.evaluate(() => new Promise((resolve) =>
-    requestAnimationFrame(() => requestAnimationFrame(resolve)),
-  ))
   await settle()
   const reading = await chat.evaluate((el) => {
     el.scrollTop -= 32
@@ -187,7 +200,6 @@ try {
   const pinnedPosition = await chat.evaluate((el) => el.scrollTop)
   // An unconfirmed phrase should wrap before the user selects a candidate.
   const dictation = await page.context().newCDPSession(page)
-  const lastRow = chat.locator('.chat-row').last()
   const setComposition = async (text) => {
     await dictation.send('Input.imeSetComposition', {
       text, selectionStart: text.length, selectionEnd: text.length,
@@ -244,6 +256,9 @@ try {
   await switcher.waitFor()
   assert.ok(await input.evaluate((el) => el === document.activeElement))
   assert.equal(await input.inputValue(), 'test')
+  await openKeyboard()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await switcher.waitFor()
   await input.fill('')
   await models.locator('b').tap()
   await page.getByLabel('搜索模型').waitFor()
@@ -2569,12 +2584,35 @@ try {
   }
   if (process.env.SHOTS)
     await files.screenshot({ path: process.env.SHOTS + '/gallery.png' })
+  const touch = await files.context().newCDPSession(files)
+  const fingers = (type, ...points) => touch.send('Input.dispatchTouchEvent', {
+    type,
+    touchPoints: points.map(([x, y], id) => ({ x, y, id })),
+  })
+  const pinch = async () => {
+    // Start either side of the narrow portrait image, inside the preview.
+    await fingers('touchStart', [155, 370], [235, 370])
+    for (const gap of [60, 80, 100, 120])
+      await fingers('touchMove', [195 - gap, 370], [195 + gap, 370])
+    await fingers('touchEnd')
+    await settle(files)
+    assert.equal(await files.evaluate(() => visualViewport.scale), 1)
+  }
+  await pinch()
   await gallery.getByLabel('预览 ' + photos[1].name).click()
   const original = files.locator('dialog[open] img')
   await original.evaluate((img) => img.decode())
   const full = await original.boundingBox()
   assert.ok(Math.abs(full.height / full.width - 10) < 0.05)
-  await files.getByLabel('关闭预览').click()
+  await pinch()
+  const zoomed = await original.boundingBox()
+  assert.ok(zoomed.height > full.height)
+  await fingers('touchStart', [195, 370])
+  await fingers('touchMove', [195, 270])
+  await fingers('touchEnd')
+  assert.ok((await original.boundingBox()).y < zoomed.y)
+  await touch.detach()
+  await files.getByLabel('关闭预览').tap()
   await gallery.evaluate((el) => {
     el.scrollLeft = el.scrollWidth
   })
