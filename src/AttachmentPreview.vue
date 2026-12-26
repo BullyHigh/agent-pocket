@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { renderMarkdown } from './markdown'
+import ImageViewer from './ImageViewer.vue'
 import PdfReader from './PdfReader.vue'
 
 const props = defineProps<{ name: string; src: string; image: boolean }>()
-const emit = defineEmits<{ loaded: [] }>()
+const emit = defineEmits<{ loaded: []; close: [] }>()
 const photo = ref('')
 const ext = props.name.split('.').pop()?.toLowerCase()
 const error = ref('')
@@ -112,10 +113,11 @@ onMounted(async () => {
 
 <template>
   <p v-if="error" role="alert">{{ error }}</p>
-  <img
+  <ImageViewer
     v-else-if="photo"
     :src="photo"
     :alt="name"
+    @close="emit('close')"
     @load="emit('loaded')"
     @error="error = '浏览器无法显示这张图片，请检查图片格式或重新附图。'"
   />
@@ -145,13 +147,6 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-img {
-  width: auto;
-  height: auto;
-  max-width: 100%;
-  max-height: calc(100dvh - 96px);
-  object-fit: contain;
-}
 p[role] {
   color: inherit;
 }

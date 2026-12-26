@@ -127,6 +127,7 @@ function show(i: number) {
         :name="current.name"
         :src="current.src"
         :image="current.image"
+        @close="dialog?.close()"
         @loaded="failed[current.src] = false"
       />
     </template>
@@ -232,7 +233,9 @@ dialog {
   height: 100dvh;
   max-width: none;
   max-height: none;
-  padding: 0;
+  /* Reserve the toolbar height on both sides to keep the photo centered. */
+  padding: calc(48px + env(safe-area-inset-top)) 0
+    calc(48px + env(safe-area-inset-bottom));
   border: 0;
   background: #131720;
   color: #fff;
@@ -260,7 +263,6 @@ dialog.document {
   border-bottom: 1px solid var(--line);
 }
 .document nav :is(button, a) {
-  display: flex;
   color: var(--accent);
 }
 nav {
@@ -271,6 +273,7 @@ nav {
 }
 nav button,
 nav a {
+  display: flex;
   padding: 13px;
   color: white;
 }
