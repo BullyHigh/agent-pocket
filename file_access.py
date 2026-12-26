@@ -31,11 +31,19 @@ def delivery_path(thread_id, path):
     )
 
 
-def open_owned(root, path):
+def _visible_file(parts, *, project_link):
+    # Only the container is hidden. Require a visible worktree name and
+    # at least one file component below it, never a sibling in .tmp.
+    if project_link and parts[:2] == (".tmp", "worktrees") and len(parts) >= 4:
+        parts = parts[2:]
+    return bool(parts) and not any(part.startswith(".") for part in parts)
+
+
+def open_owned(root, path, *, project_link=False):
     # Resolve every component relative to a pinned directory. Reject symlinks,
     # devices, pipes and hard links even if a file changed since rendering.
     parts = path.relative_to(root).parts
-    if not parts or any(part.startswith(".") for part in parts):
+    if not _visible_file(parts, project_link=project_link):
         raise FileNotFoundError
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(root, flags | os.O_DIRECTORY)
@@ -67,12 +75,13 @@ class LocalFile:
     root: Path
     path: Path
     preview: Path | None = None
+    project_link: bool = False
 
     def read(self, limit, download):
         path = self.path
         if not download and self.preview and self.preview.is_file():
             path = self.preview
-        with open_owned(self.root, path) as f:
+        with open_owned(self.root, path, project_link=self.project_link) as f:
             return f.read(limit)
 
 
@@ -186,12 +195,15 @@ class Scope:
             if not path.is_relative_to(root):
                 continue
             relative = path.relative_to(root)
-            if (
-                relative.parts
-                and not any(p.startswith(".") for p in relative.parts)
-                and not sensitive(relative)
-            ):
-                return LocalFile(root, path)
+            project_link = (
+                kind == "agentMessage"
+                and root == self.project
+                and root in self.policy.full
+            )
+            if _visible_file(
+                relative.parts, project_link=project_link
+            ) and not sensitive(relative):
+                return LocalFile(root, path, project_link=project_link)
         if (
             kind == "agentMessage"
             and self.thread_id
