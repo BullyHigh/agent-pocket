@@ -1459,6 +1459,37 @@ def test_upload_limits(fake, tmp_path, monkeypatch):
         assert "thread/start" not in fake["calls"]
 
 
+def test_reply_links_inside_project_worktree(fake, tmp_path):
+    project = tmp_path / "project"
+    tree = ".tmp/worktrees/feature"
+    record = f"{tree}/docs/records/report.md"
+    guide = f"{tree}/docs/guides/guide.md"
+    for path in (record, guide):
+        (project / path).parent.mkdir(parents=True)
+        (project / path).write_text(path)
+    fake["cwd"] = str(project)
+    text = f"[报告]({record}) · [指南]({guide})"
+    fake["items"] = [
+        {"turnId": "t", "item": {"type": "agentMessage", "id": "m", "text": text}}
+    ]
+    url = f"/api/threads/{ID}"
+    with client(project_root=project) as c:
+        (item,) = c.get(url).json()["items"]
+        assert item["text"] == "[报告](#attachment-1) · [指南](#attachment-2)"
+        params = {"item": "t/m", "version": item["attachmentVersion"]}
+        for index, path in enumerate((record, guide)):
+            for download in (False, True):
+                response = c.get(
+                    url + "/media", params=dict(params, index=index, download=download)
+                )
+                assert response.content == path.encode()
+
+        # Even the hidden container must be opened relative to the project.
+        moved = (project / ".tmp").rename(tmp_path / "moved")
+        (project / ".tmp").symlink_to(moved, target_is_directory=True)
+        assert c.get(url + "/media", params=dict(params, index=0)).status_code == 404
+
+
 def test_tool_images_and_file_scope(fake, tmp_path):
     import base64
 
