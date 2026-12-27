@@ -3,7 +3,7 @@
 import json
 import threading
 import time
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 from uuid import uuid4
 
 import pytest
@@ -32,6 +32,7 @@ def client(write=True, *, project_root=ROOT, **kwargs):
 
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_POCKET_ALL_FILES", raising=False)
     monkeypatch.setattr(file_access, "STORE", tmp_path / "store")
     monkeypatch.setattr(permissions, "STORE", tmp_path / "permissions")
     monkeypatch.setattr(rollout, "SESSIONS", tmp_path / "sessions")
@@ -479,7 +480,7 @@ def test_renamed_thread_reconciles_only_the_same_directory(fake, tmp_path):
         c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
 
 
-def test_all_chats_embedded_images_without_local_file_access(fake, tmp_path):
+def test_all_chats_alone_does_not_grant_unregistered_file_access(fake, tmp_path):
     fake["cwd"] = str(tmp_path)
     (tmp_path / "report.txt").write_text("local file")
     fake["items"] = [
@@ -503,6 +504,7 @@ def test_all_chats_embedded_images_without_local_file_access(fake, tmp_path):
         user, answer = c.get(url).json()["items"]
         assert user["attachments"][0]["image"]
         assert "attachments" not in answer
+        assert answer["attachmentLinks"] == {"report.txt": None}
         assert c.get(url + "/media?item=t/u&index=0").content == b"\x89PNG\r\n\x1a\n"
         assert c.get(url + "/media?item=t/a&index=0").status_code == 404
 
@@ -1363,8 +1365,8 @@ def test_upload_and_retrieve(fake, tmp_path):
         ]
         r = c.get(url)
         user, assistant = r.json()["items"]
-        assert user["text"] == "" and assistant["text"] == "收到"
-        assert str(tmp_path) not in r.text
+        assert user["text"] == "" and assistant["text"] == f"![收到]({path})"
+        assert str(tmp_path) not in json.dumps(user)
         assert user["attachments"] == [
             {"name": "清单.txt", "image": False},
             {"name": "截图 (1).png", "image": True},
@@ -1475,7 +1477,8 @@ def test_reply_links_inside_project_worktree(fake, tmp_path):
     url = f"/api/threads/{ID}"
     with client(project_root=project) as c:
         (item,) = c.get(url).json()["items"]
-        assert item["text"] == "[报告](#attachment-1) · [指南](#attachment-2)"
+        assert item["text"] == text
+        assert item["attachmentLinks"] == {record: 0, guide: 1}
         params = {"item": "t/m", "version": item["attachmentVersion"]}
         for index, path in enumerate((record, guide)):
             for download in (False, True):
@@ -1533,7 +1536,7 @@ def test_tool_images_and_file_scope(fake, tmp_path):
     def links(path):
         return attachments.collect(
             {"type": "agentMessage", "text": f"[下载]({path})"},
-            file_access.FilePolicy(full=frozenset([tmp_path])).scope(tmp_path, ID),
+            file_access.Scope(tmp_path, ID, project_files=True),
         ).files
 
     for path in (
@@ -2294,31 +2297,84 @@ def test_open_configured_folder_reuses_alias_after_restart(fake, tmp_path, monke
         c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
 
 
-def test_register_existing_directory_does_not_serve_text_files(
-    fake, tmp_path, monkeypatch
-):
+def test_opened_directory_serves_documents_and_audio(fake, tmp_path, monkeypatch):
     monkeypatch.setattr(projects, "HOME", tmp_path)
-    path = tmp_path / "projects" / "docs"
-    path.mkdir(parents=True)
-    (path / "test.txt").write_text("test")
-    fake["cwd"] = str(path)
-    fake["items"] = [
-        {
-            "turnId": "turn",
-            "item": {
-                "type": "agentMessage",
-                "id": "answer",
-                "text": "[file](test.txt)",
-            },
-        }
-    ]
+    path = tmp_path / "projects" / "sample"
+    docs = path / "docs"
+    docs.mkdir(parents=True)
+    report = docs / "交接报告.md"
+    report.write_text("# 交接报告")
+    params = docs / "录音参数.json"
+    params.write_text("{}")
+    sample = path / "样本.wav"
+    sample.write_bytes(b"RIFF")
+    text = (
+        f"- [项目交接]({report})\n- [参数 JSON](docs/{params.name})\n- [试听]({sample})"
+    )
+    fake.update(
+        cwd=str(path),
+        items=[
+            {"turnId": "t", "item": {"type": "agentMessage", "id": "m", "text": text}}
+        ],
+    )
     with client(all_chats=True) as c:
-        assert c.post(
-            "/api/projects", json={"path": "~/projects/docs"}, headers=HEADERS
-        ).is_success
+        c.post(
+            "/api/projects", json={"path": "~/projects/sample"}, headers=HEADERS
+        ).raise_for_status()
         url = f"/api/threads/{ID}"
-        assert not c.get(url).json()["items"][0].get("attachments")
-        assert c.get(url + "/media?item=turn/answer&index=0").status_code == 404
+        (item,) = c.get(url).json()["items"]
+        assert item["text"] == text
+        assert item["attachmentLinks"] == {
+            quote(str(report)): 0,
+            quote(f"docs/{params.name}"): 1,
+            quote(str(sample)): 2,
+        }
+        for index, file in enumerate((report, params, sample)):
+            assert item["attachments"][index]["name"] == file.name
+            for download in (False, True):
+                assert (
+                    c.get(
+                        url + "/media",
+                        params={
+                            "item": "t/m",
+                            "index": index,
+                            "version": item["attachmentVersion"],
+                            "download": download,
+                        },
+                    ).content
+                    == file.read_bytes()
+                )
+
+
+def test_personal_files_in_read_only_unregistered_chat(fake, tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("AGENT_POCKET_ALL_FILES", "1")
+    cwd = tmp_path / "unregistered"
+    cwd.mkdir()
+    report = tmp_path / "readme.md"
+    report.write_bytes(b"report")
+    os.mkfifo(cwd / "pipe")
+    text = "[报告](../readme.md) [移除](gone.txt) [非文件](pipe)"
+    fake.update(
+        cwd=str(cwd),
+        items=[
+            {"turnId": "t", "item": {"type": "agentMessage", "id": "m", "text": text}}
+        ],
+    )
+    url = f"/api/threads/{ID}"
+    with client(all_chats=True, write=False) as c:
+        item = c.get(url).json()["items"][0]
+        media = url + "/media?item=t/m&version=" + item["attachmentVersion"] + "&index="
+        assert c.get(media + "0").content == report.read_bytes()
+        assert c.get(media + "1").status_code == 404
+        assert c.get(media + "2").status_code == 422
+        assert c.get(media + f"1&path={quote(str(report))}").status_code == 404
+        monkeypatch.setattr(attachments, "MAX_FILE", 3)
+        assert c.get(media + "0").status_code == 413
+        assert c.get(media + "0&download=true").content == report.read_bytes()
+        fake["items"][0]["item"]["text"] = "[变更](gone.txt)"
+        assert c.get(media + "0").status_code == 409
 
 
 @pytest.mark.parametrize("renamed", [False, True])
@@ -2349,10 +2405,7 @@ def test_explicit_outbox_documents_survive_project_rename(
             fake["cwd"] = str(project.rename(tmp_path / "renamed"))
         (item,) = c.get(url).json()["items"]
         assert [a["name"] for a in item["attachments"]] == [script.name, pdf.name]
-        assert (
-            item["text"]
-            == "[原稿](#attachment-1) · [排版](#attachment-2) · [再读](#attachment-1)"
-        )
+        assert item["text"] == message
         assert c.get(url + "/media?item=t/m&index=0").content == script.read_bytes()
         assert c.get(url + "/media?item=t/m&index=1").content == pdf.read_bytes()
         script.unlink()
@@ -2390,7 +2443,12 @@ def test_visualization_images_follow_thread_not_project(fake, tmp_path, monkeypa
     with client(all_chats=True) as c:
         (item,) = c.get(url).json()["items"]
         assert [a["name"] for a in item["attachments"]] == [p.name for p in paths]
-        assert str(paths[0]) not in item["text"] and str(paths[1]) not in item["text"]
+        assert item["attachmentLinks"] == {
+            str(paths[0]): 0,
+            str(paths[1]): 1,
+            str(other): None,
+            str(doc): None,
+        }
         media = url + "/media?item=t/answer&index="
         for i in (0, 1):
             assert c.get(media + str(i)).content == png
@@ -2428,7 +2486,7 @@ def test_opened_project_previews_its_tool_and_reply_images(fake, tmp_path, monke
         ).is_success
         fake["busy"] = True
         items = {m["id"]: m for m in c.get(url).json()["items"]}
-        assert items["t/link"]["text"] == "图"
+        assert items["t/link"]["text"] == f"![图]({image})"
         for key in ("seen", "link"):
             assert items["t/" + key]["attachments"] == [
                 {"name": "study.png", "image": True}
@@ -2727,7 +2785,7 @@ def test_recorded_pictures_follow_tool_and_reply_without_access_to_disk(fake, tm
             )
         page = {m["id"]: m for m in c.get(url).json()["items"]}
         assert page["t/one"]["attachments"] == [{"image": True, "name": outside.name}]
-        assert page["t/reply"]["text"] == "旧图"
+        assert page["t/reply"]["text"] == items[-1]["text"]
         assert media("t/one").content == media("t/reply").content == original[0]
         assert media("t/two").content == original[1]
         assert media("another/reply").status_code == 404
@@ -2884,7 +2942,8 @@ def test_explicit_delivery_is_scoped_and_keeps_original_download(
         preview = copy.with_suffix(".preview")
         preview.write_bytes(b"static preview")
         item = c.get(url).json()["items"][0]
-        assert item["text"] == "[画册](#attachment-1) [再读](#attachment-1)"
+        assert item["attachmentLinks"] == {quote(str(path)): 0}
+        assert len(item["attachments"]) == 1
         assert c.get(media).content == b"static preview"
         assert c.get(media + "&download=true").content == b"delivered original"
         preview.unlink()

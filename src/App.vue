@@ -1365,10 +1365,7 @@ const copiedReply = ref('')
 let copyTimer = 0
 async function copyReply(message: Message) {
   try {
-    const text = message.attachments?.length
-      ? message.text.replace(/\[([^\]\n]*)\]\(#attachment-\d+\)/g, '$1')
-      : message.text
-    await navigator.clipboard.writeText(text)
+    await navigator.clipboard.writeText(message.text)
     clearTimeout(copyTimer)
     copiedReply.value = message.id
     copyTimer = window.setTimeout(() => (copiedReply.value = ''), 1400)

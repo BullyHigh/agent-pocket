@@ -161,6 +161,7 @@ export interface Message {
   text: string
   detail?: string
   imageUnavailable?: boolean
+  attachmentLinks?: Record<string, number | null>
   attachmentVersion?: string
   hasCommand?: boolean
   agentId?: string

@@ -19,7 +19,7 @@ from uuid import UUID, uuid4
 import jwt
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
 from websockets.exceptions import WebSocketException
@@ -30,6 +30,7 @@ import bridge
 import projects
 import rollout
 from approvals import Inbox
+from file_access import LocalFile, Scope
 from permissions import Permissions
 
 COMPACT_POLL_SECONDS = 3
@@ -59,6 +60,9 @@ class Settings:
     serve_ips: tuple[str, ...] = ()
     project_ids: dict[str, str] = field(default_factory=dict)
     all_chats: bool = False
+    all_files: bool = field(
+        default_factory=lambda: os.getenv("AGENT_POCKET_ALL_FILES") == "1"
+    )
 
     def __post_init__(self):
         self.keys = None
@@ -330,11 +334,31 @@ class PageVersions:
         return JSONResponse(dict(page, version=version))
 
 
+class FileDownload(StreamingResponse):
+    def __init__(self, stream, headers):
+        self.stream = stream
+        chunks = iter(lambda: stream.read(256 * 1024), b"")
+        super().__init__(chunks, media_type="application/octet-stream", headers=headers)
+
+    async def __call__(self, scope, receive, send):
+        # A client can disconnect before the first chunk is requested.
+        with self.stream:
+            await super().__call__(scope, receive, send)
+
+
 def create_app(cfg: Settings):
     catalog = projects.Catalog(cfg)
     project_lock = asyncio.Lock()
     can_create = cfg.write and cfg.all_chats
     checked_at = None
+
+    def files_for(cwd: Path, tid: str):
+        return Scope(
+            cwd,
+            tid,
+            project_files=cwd in cfg.projects.values(),
+            all_files=cfg.all_files,
+        )
 
     async def sync_projects():
         nonlocal checked_at
@@ -409,7 +433,7 @@ def create_app(cfg: Settings):
         )
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            "default-src 'self'; img-src 'self' blob: data:; media-src blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         )
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
@@ -600,7 +624,7 @@ def create_app(cfg: Settings):
             summary = bridge.describe(t, cfg.projects, turn)
             root = Path(t["cwd"])
             data = await bridge.history(
-                rpc, tid, cursor, catalog.access.scope(root, tid), t.get("path")
+                rpc, tid, cursor, files_for(root, tid), t.get("path")
             )
             if not cursor:
                 if cfg.write:
@@ -700,20 +724,20 @@ def create_app(cfg: Settings):
                 tid,
                 item,
                 index,
-                catalog.access.scope(root, tid),
+                files_for(root, tid),
                 t.get("path"),
                 version=version,
             )
-        data, mime = await asyncio.to_thread(asset.read, download=download)
         disposition = "attachment" if download or not asset.image else "inline"
-        return Response(
-            data,
-            media_type=mime,
-            headers={
-                "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(asset.name, safe='')}",
-                "Cross-Origin-Resource-Policy": "same-origin",
-            },
-        )
+        headers = {
+            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(asset.name, safe='')}",
+            "Cross-Origin-Resource-Policy": "same-origin",
+        }
+        if download and isinstance(asset.source, LocalFile):
+            stream = await asyncio.to_thread(asset.open_file, download=True)
+            return FileDownload(stream, headers)
+        data, mime = await asyncio.to_thread(asset.read)
+        return Response(data, media_type=mime, headers=headers)
 
     async def perform(p, run):
         created = []
@@ -764,7 +788,7 @@ def create_app(cfg: Settings):
                     turn,
                     run.publish,
                     inbox,
-                    scope=catalog.access.scope(Path(cwd), tid),
+                    scope=files_for(Path(cwd), tid),
                     path=path,
                 )
         except HTTPException as exc:

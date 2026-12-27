@@ -490,6 +490,10 @@ article {
 .markdown a {
   color: var(--accent);
 }
+.markdown .file-denied {
+  color: var(--muted);
+  font-size: 0.9em;
+}
 .markdown .inline-file {
   display: inline-flex;
   max-width: 100%;

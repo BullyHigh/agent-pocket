@@ -2417,6 +2417,7 @@ try {
   await context.close()
   console.log('Parallel startup, retry and config denial OK')
   const files = await browser.newPage({
+    permissions: ['clipboard-write', 'clipboard-read'],
     viewport: { width: 360, height: 740 },
     isMobile: true,
     hasTouch: true,
@@ -2427,7 +2428,8 @@ try {
   const icon = readFileSync('dist/icon-192.png')
   const pic = { name: '图标.png', image: true }
   const note = { name: '说明.txt', image: false }
-  const docs = ['原稿.md', '阅读版.html', '报告.pdf', '压缩包.zip'].map(name => ({ name, image: false }))
+  const replyWithFiles = '这是蓝底的终端图标。[阅读原稿](docs/原稿.md#正文) · [试听](demo.wav)'
+  const docs = ['原稿.md', '阅读版.html', '报告.pdf', '压缩包.zip', 'demo.wav'].map(name => ({ name, image: false }))
   const printed = await browser.newPage()
   await printed.setContent('<p>first page</p><p style="break-before:page">last page</p>')
   const pdf = await printed.pdf()
@@ -2441,6 +2443,8 @@ try {
       '<h1 style="margin-top:120vh" id="end">末章</h1><script>document.body.innerHTML=""</script>',
     pdf,
     Buffer.from([0, 255]),
+    // 16 silent samples of 8-bit PCM in a WAV container.
+    Buffer.from('UklGRjQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YRAAAACAgICAgICAgICAgICAgICA', 'base64'),
   ]
   const photos = [1, 2, 3, 4].map((i) => ({
     image: true,
@@ -2514,7 +2518,8 @@ try {
           },
           {
             ...answer,
-            text: '这是蓝底的终端图标。[阅读原稿](#attachment-3)',
+            text: replyWithFiles,
+            attachmentLinks: { [encodeURI('docs/原稿.md#正文')]: 2, 'demo.wav': 6 },
             attachmentVersion: 'test-version',
             attachments: [pic, note, ...docs],
           },
@@ -2644,6 +2649,14 @@ try {
   assert.equal(downloadParams.get('version'), 'test-version')
   assert.equal(downloadParams.get('index'), '2')
   assert.equal(downloadParams.get('download'), 'true')
+  await files.getByLabel('复制回复', { exact: true }).click()
+  await files.getByLabel('已复制回复').waitFor()
+  assert.equal(await files.evaluate(() => navigator.clipboard.readText()), replyWithFiles)
+  await files.getByText('试听.wav', { exact: true }).click()
+  await files.waitForFunction(
+    () => document.querySelector('dialog[open] audio')?.duration > 0,
+  )
+  await files.getByLabel('关闭预览').click()
   await files.getByText('阅读原稿.md', { exact: true }).click()
   await fileDialog.getByRole('heading', { name: '原稿标题' }).waitFor()
   await files.keyboard.press('Escape')
