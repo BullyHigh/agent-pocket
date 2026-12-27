@@ -1,5 +1,6 @@
 """Local policy and parsing, without a running Codex server."""
 
+from urllib.parse import quote
 from uuid import uuid4
 
 import attachments
@@ -18,48 +19,59 @@ def test_upload_list_must_be_valid_as_a_whole(tmp_path, monkeypatch):
     assert not result.files
 
 
-def test_registration_does_not_grant_general_file_access(tmp_path):
-    configured = tmp_path / "configured"
-    opened = tmp_path / "projects" / "existing"
-    created = tmp_path / "projects" / "created"
-    different = tmp_path / "projects" / "renamed"
+def test_reply_links_follow_markdown_and_keep_code_examples_literal(tmp_path):
+    scope = file_access.Scope(tmp_path, "t", all_files=True)
+    text = """
+- [`交接.md`](docs/中文.md#L3)
+- [复查][ref]
+- [例子](<docs/语音 参数.json>)
+- [试听](docs/样本 (1).wav)
+- [附件](sandbox:/mnt/data/a%23b.pdf)
+- [外部](https://example.com/a.pdf) [远程](file://other/path)
+- [网页](//example.com/doc) [锚点](#table)
+- `[代码](inline.md)`
 
-    def entry(path, origin, name=None):
-        return path, {
-            "name": name or path.name,
-            "roots": [{"path": str(path)}],
-            "metadata": {"agentPocket": origin},
-        }
+~~~md
+[围栏](fenced.md)
+~~~
 
-    policy = file_access.FilePolicy.from_projects(
-        [configured],
-        [entry(opened, "opened"), entry(created, "1"), entry(different, "1", "old")],
-        tmp_path,
-    )
-    for project in (configured, opened, created, different):
-        scope = policy.scope(project, "thread")
-        assert scope.resolve(project / "photo.jpg", "imageView", True)
-        doc = scope.resolve(project / "report.md", "agentMessage", False)
-        assert bool(doc) == (project in (configured, created))
-    assert not policy.scope(opened, "thread").resolve(
-        created / "one.png", "imageView", True
-    )
+    [缩进](indent.md)
+
+[ref]: docs/%E4%B8%AD%E6%96%87.md "同一文件"
+"""
+    parsed = attachments.collect({"type": "agentMessage", "text": text}, scope)
+    assert [asset.name for asset in parsed.files] == [
+        "中文.md",
+        "语音 参数.json",
+        "样本 (1).wav",
+        "a#b.pdf",
+    ]
+    assert parsed.links == {
+        quote("docs/中文.md") + "#L3": 0,
+        quote("docs/中文.md"): 0,
+        quote("docs/语音 参数.json"): 1,
+        quote("docs/样本 (1).wav", safe="/()"): 2,
+        "sandbox:/mnt/data/a%23b.pdf": 3,
+    }
 
 
-def test_worktree_links_require_current_project_file_access(tmp_path):
-    project = tmp_path / "project"
-    other = tmp_path / "other"
-    policy = file_access.FilePolicy(full=frozenset([project, other]))
-    scope = policy.scope(project, "thread")
+def test_personal_files_follow_the_service_user(tmp_path):
+    scope = file_access.Scope(tmp_path, "t", all_files=True)
+    root = tmp_path / ".hidden"
+    root.mkdir()
+    target = root / "secret.txt"
+    target.write_text("content")
+    link = tmp_path / "link"
+    link.symlink_to(root)
+    for path in (target, link / target.name):
+        item = {"type": "agentMessage", "text": f"[读]({path.as_uri()})"}
+        assert attachments.collect(item, scope).files[0].read()[0] == b"content"
+
+
+def test_scoped_projects_keep_worktree_and_path_boundaries(tmp_path):
+    scope = file_access.Scope(tmp_path, "t", project_files=True)
     tree = ".tmp/worktrees/feature"
-    image = f"{tree}/plot.png"
-    assert scope.resolve(project / image, "agentMessage", True)
-    assert not scope.resolve(project / image, "imageView", True)
-    assert not scope.resolve(other / image, "agentMessage", True)
-    opened = file_access.FilePolicy(opened=frozenset([project]), home=tmp_path)
-    assert not opened.scope(project, "thread").resolve(
-        project / tree / "doc.md", "agentMessage", False
-    )
+    assert scope.resolve(tmp_path / tree / "doc.md", "agentMessage", False)
     for path in (
         ".tmp/notes.md",
         ".tmp/worktrees/notes.md",
@@ -68,7 +80,20 @@ def test_worktree_links_require_current_project_file_access(tmp_path):
         f"{tree}/secret.txt",
         f"{tree}/../notes.md",
     ):
-        assert not scope.resolve(project / path, "agentMessage", False)
+        assert not scope.resolve(tmp_path / path, "agentMessage", False)
+
+
+def test_archived_replies_respect_the_file_scope(tmp_path, monkeypatch):
+    monkeypatch.setattr(file_access, "STORE", tmp_path / ".store")
+    restricted = file_access.Scope(tmp_path, "thread")
+    personal = file_access.Scope(tmp_path, "thread", all_files=True)
+    for path in (tmp_path / "secret.txt", tmp_path / ".hidden" / "report.md"):
+        copy = file_access.delivery_path("thread", path)
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes(b"archive")
+        item = {"type": "agentMessage", "text": f"[旧文档]({path})"}
+        assert not attachments.collect(item, restricted).files
+        assert attachments.collect(item, personal).files[0].read()[0] == b"archive"
 
 
 def test_tool_snapshot_does_not_grant_access_to_sensitive_files(tmp_path):

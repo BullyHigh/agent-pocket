@@ -12,7 +12,7 @@ from websockets.asyncio.client import unix_connect
 
 import agent_reports
 import attachments
-from file_access import FilePolicy, codex_home
+from file_access import Scope, codex_home
 from live_cli import live_tasks
 from permissions import MODES, approval_mode
 from projection import (
@@ -304,6 +304,8 @@ def _display(item, turn, scope, pictures):
     if scope is None or (not visible and item.get("type") != "functionCallOutput"):
         return visible
     result = _attachments(item, turn, scope, pictures)
+    if result.links:
+        visible["attachmentLinks"] = result.links
     if result.files:
         if not visible:
             visible = {"id": item["id"], "role": "activity", "text": "工具返回图片"}
@@ -655,7 +657,7 @@ def input_preview(client_id, content, cwd):
     item = {"id": client_id, "type": "userMessage", "content": content}
     visible = project_item(item)
     # Queue previews only expose filenames, including local images from the CLI.
-    scope = FilePolicy(full=frozenset([cwd])).scope(cwd, "")
+    scope = Scope(cwd, "", project_files=True)
     parsed = attachments.collect(item, scope)
     files = [a.name for a in parsed.files]
     for part in content:

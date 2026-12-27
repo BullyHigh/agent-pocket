@@ -10,7 +10,6 @@ from websockets.exceptions import WebSocketException
 
 import bridge
 import directory_trash
-from file_access import FilePolicy
 
 HOME = Path.home()
 
@@ -106,11 +105,9 @@ class Catalog:
         self.cfg = cfg
         self.fixed = cfg.projects.copy()
         self.ids = cfg.project_ids.copy()
-        self.access = FilePolicy.from_projects(self.fixed.values(), (), HOME)
 
     def restore(self, entries):
         paths, ids = self.fixed.copy(), self.ids.copy()
-        validated = []
         aliases = {path: name for name, path in paths.items()}
         # Project list order changes with recent activity. Keep aliases
         # stable when multiple projects have the same display name.
@@ -133,9 +130,7 @@ class Catalog:
                     paths[name] = path
                     aliases[path] = name
                 ids.setdefault(name, entry["id"])
-                validated.append((path, entry))
         self.cfg.projects, self.cfg.project_ids = paths, ids
-        self.access = FilePolicy.from_projects(self.fixed.values(), validated, HOME)
 
     def unregistered(self):
         return {
@@ -257,7 +252,6 @@ class Catalog:
                         "project/create",
                         name=title,
                         roots=[{"path": str(path)}],
-                        metadata={"agentPocket": "1" if folder else "opened"},
                         idempotencyKey=str(uuid4()),
                     )
                 except bridge.RpcError:

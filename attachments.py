@@ -6,19 +6,18 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import unquote
 from uuid import uuid4
 
 from fastapi import HTTPException
 
 import file_access
 from file_access import LocalFile, Scope, open_owned, upload_dir
+from file_links import local_links
 from recorded_images import Picture
 
 MAX_FILE = 25 * 1024 * 1024
 MARKER = "\n\n[Codex Web 附件]\n"
 IMAGE_SUFFIXES = {".png", ".jpeg", ".jpg", ".gif", ".webp"}
-LINK = re.compile(r"!?\[([^\[\]\n]*)\]\((?:<([^>\n]+)>|((?:[^()\n]|\([^()\n]*\))+))\)")
 
 
 def image_type(data):
@@ -102,10 +101,23 @@ class Asset:
             return self.mirror
         return self.source
 
-    def read(self, *, download=False):
+    def open_file(self, *, download=False):
+        try:
+            return self.source.open(download=download)
+        except PermissionError as exc:
+            raise HTTPException(403, "主机上的服务账号无权读取此文件。") from exc
+        except IsADirectoryError as exc:
+            raise HTTPException(422, "只能打开普通文件，不能读取目录或设备。") from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "文件已移动、删除或当前目录不可用。") from exc
+        except OSError as exc:
+            raise HTTPException(404, "无法打开文件，请检查路径和访问权限。") from exc
+
+    def read(self):
         try:
             if isinstance(self.source, LocalFile):
-                data = self.source.read(MAX_FILE + 1, download)
+                with self.open_file() as f:
+                    data = f.read(MAX_FILE + 1)
             else:
                 if not isinstance(self.source, (Picture, str)):
                     raise HTTPException(404, "缺少可读取的图片记录")
@@ -122,7 +134,7 @@ class Asset:
         except ValueError as exc:
             raise HTTPException(404, "图片数据不完整，无法预览") from exc
         if len(data) > MAX_FILE:
-            raise HTTPException(413, "文件超过 25 MiB")
+            raise HTTPException(413, "文件超过 25 MiB 预览上限，请下载原件。")
         mime = image_type(data) if self.image else None
         if self.image and not mime:
             raise HTTPException(404, "文件不是支持的图片格式")
@@ -172,29 +184,33 @@ class MessageAttachments:
         self.kind = kind
         self.recording = recording
         self.files: list[Asset] = []
+        self.links: dict[str, int | None] = {}
         self.text: str | None = None
-        self._numbers: dict[Path, int] = {}
+        self._indexes: dict[Path, int] = {}
 
     def version(self):
         """Invalidate stale indexes without exposing private paths to the client."""
-        if not self._numbers:
+        if not self._indexes:
             return None
         digest = hashlib.sha256()
-        for path, number in self._numbers.items():
+        for path, index in self._indexes.items():
             # An appended recording may supersede an initially visible disk file.
-            source = self.files[number - 1].source
+            source = self.files[index].source
             kind = "record" if isinstance(source, Picture) else "file"
-            digest.update(f"{number}:{kind}:".encode() + os.fsencode(path) + b"\0")
+            if isinstance(source, LocalFile) and source.path != path:
+                kind = "delivery"
+            digest.update(f"{index}:{kind}:".encode() + os.fsencode(path) + b"\0")
         return digest.hexdigest()[:24]
 
     def _add(self, path, source, image):
-        if path in self._numbers:
-            number = self._numbers[path]
-            self.files[number - 1].image |= image
-            return number
+        if path in self._indexes:
+            index = self._indexes[path]
+            self.files[index].image |= image
+            return index
+        index = len(self.files)
         self.files.append(Asset(path.name, image, source))
-        self._numbers[path] = len(self.files)
-        return len(self.files)
+        self._indexes[path] = index
+        return index
 
     def local(self, value, *, picture=False):
         path = self.scope.path(value)
@@ -206,7 +222,7 @@ class MessageAttachments:
         if (
             image
             and self.recording
-            and not file_access.sensitive(path)
+            and (self.scope.all_files or not file_access.sensitive(path))
             and (saved := self.recording(path))
         ):
             return self._add(path, saved, True)
@@ -252,30 +268,11 @@ class MessageAttachments:
             else:
                 self.inline(source)
 
-    def _link(self, match):
-        raw = match[2] or match[3].strip(" \t")
-        if raw.startswith("//") or re.match(r"^(?!sandbox:/)[a-zA-Z][\w+.-]*:", raw):
-            return match[0]
-        path = unquote(raw.removeprefix("sandbox:"))
-        if not (Path(path).is_absolute() or Path(path).suffix):
-            return match[0]
-        number = self.local(path)
-        if not number:
-            return match[0]
-        label = match[1] or "附件"
-        if self.files[number - 1].image:
-            return label
-        return f"[{label}](#attachment-{number})"
-
     def reply(self, text):
-        if not isinstance(text, str) or "](" not in text:
+        if not isinstance(text, str) or ("[" not in text and "<" not in text):
             return
-        # Leave code examples intact.
-        parts = re.split(r"(```[\s\S]*?```|`[^`\n]*`)", text)
-        self.text = "".join(
-            part if i % 2 else LINK.sub(self._link, part)
-            for i, part in enumerate(parts)
-        )
+        for href, path in local_links(text):
+            self.links[href] = self.local(path)
 
     def generated(self, item):
         ref = item.get("imageRef") or {}

@@ -4,7 +4,7 @@ import hashlib
 import os
 import re
 import stat
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -25,7 +25,7 @@ def upload_dir(project):
 
 
 def delivery_path(thread_id, path):
-    """Only an explicitly exported copy can restore a link outside the roots."""
+    """An explicitly exported copy belongs to one conversation."""
     return (
         STORE / "deliveries" / thread_id / hashlib.sha256(os.fsencode(path)).hexdigest()
     )
@@ -46,6 +46,10 @@ def open_owned(root, path, *, project_link=False):
     if not _visible_file(parts, project_link=project_link):
         raise FileNotFoundError
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    # A registered directory or one of its parents might have been replaced.
+    if root.is_absolute():
+        parts = root.parts[1:] + parts
+        root = Path("/")
     fd = os.open(root, flags | os.O_DIRECTORY)
     try:
         for part in parts[:-1]:
@@ -70,72 +74,53 @@ def sensitive(path):
     return any(SENSITIVE.search(part) for part in path.parts)
 
 
+def open_regular(path):
+    # Inspect the pinned inode before opening it for I/O. Following a symlink
+    # is fine in personal mode, opening a device or blocking on a FIFO is not.
+    fd = os.open(path, os.O_PATH)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise IsADirectoryError
+        return open(f"/proc/self/fd/{fd}", "rb")
+    finally:
+        os.close(fd)
+
+
 @dataclass(frozen=True)
 class LocalFile:
-    root: Path
+    root: Path | None
     path: Path
     preview: Path | None = None
     project_link: bool = False
 
-    def read(self, limit, download):
+    def open(self, *, download=False):
+        if self.root is None:
+            return open_regular(self.path)
         path = self.path
         if not download and self.preview and self.preview.is_file():
             path = self.preview
-        with open_owned(self.root, path, project_link=self.project_link) as f:
-            return f.read(limit)
-
-
-def _managed(path, entry, home):
-    # Only the original single-root projects created under ~/projects by
-    # Pocket inherited the same file access as startup-configured projects.
-    return (
-        (entry.get("metadata") or {}).get("agentPocket") == "1"
-        and len(entry["roots"]) == 1
-        and path.parent == home / "projects"
-        and entry["name"] == path.name
-    )
-
-
-@dataclass(frozen=True)
-class FilePolicy:
-    """An immutable snapshot. Project display names confer no file access."""
-
-    full: frozenset[Path] = frozenset()
-    opened: frozenset[Path] = frozenset()
-    home: Path = field(default_factory=Path.home)
-
-    @classmethod
-    def from_projects(cls, configured, registered, home):
-        full = set(configured)
-        opened = set()
-        for path, entry in registered:
-            if _managed(path, entry, home):
-                full.add(path)
-            else:
-                opened.add(path)
-        return cls(frozenset(full), frozenset(opened - full), home)
-
-    def scope(self, project, tid):
-        return Scope(project, tid, self)
+        return open_owned(self.root, path, project_link=self.project_link)
 
 
 @dataclass(frozen=True)
 class Scope:
     project: Path
     thread_id: str
-    policy: FilePolicy = FilePolicy()
+    project_files: bool = False
+    all_files: bool = False
 
     def path(self, value):
-        # Do not resolve symlinks or '..' supplied by a transcript.
-        if (
-            not self.project
-            or not isinstance(value, str)
-            or not value
-            or "\x00" in value
-        ):
+        if not isinstance(value, str) or not value or "\x00" in value:
             return None
-        path = self.project / value
-        return path if path.name and ".." not in path.parts else None
+        if value.startswith("~/"):
+            path = Path.home() / value[2:].lstrip("/")
+        else:
+            path = self.project / value
+        if not path.is_absolute() or not path.name:
+            return None
+        if not self.all_files and ".." in path.parts:
+            return None
+        return path
 
     def upload(self, path, *, migrated=False):
         root = upload_dir(self.project)
@@ -155,67 +140,56 @@ class Scope:
                 return None
         return LocalFile(root, path)
 
-    def _roots(self, path, kind, image):
-        if path.is_relative_to(VISUALIZATIONS):
-            parts = path.relative_to(VISUALIZATIONS).parts
-            if (
-                kind in ("agentMessage", "imageView")
-                and image
-                and len(parts) >= 5
-                and parts[3] == self.thread_id
-                and re.fullmatch(r"\d{4}/\d{2}/\d{2}", "/".join(parts[:3]))
-            ):
-                yield VISUALIZATIONS
-            return
-        full = self.project in self.policy.full
-        if full or kind == "agentMessage":
-            yield STORE / "outbox"
-        if full:
-            yield Path("/mnt/data")
-            yield self.project
-            if image:
-                yield from self.policy.full - {self.project}
-                yield Path("/tmp")
-                yield self.policy.home / "scratch"
-                yield codex_home() / "attachments"
-                yield codex_home() / "generated_images"
-        elif (
-            self.project in self.policy.opened
-            and image
-            and kind in ("imageView", "agentMessage")
-            and path.is_relative_to(self.project)
-        ):
-            # Check ancestors too if an opened project has since been replaced.
-            yield self.policy.home
-
     def resolve(self, path, kind, image):
         if path.is_relative_to(STORE / "uploads"):
-            return self.upload(path, migrated=kind == "userMessage")
-        for root in self._roots(path, kind, image):
-            if not path.is_relative_to(root):
-                continue
-            relative = path.relative_to(root)
-            project_link = (
-                kind == "agentMessage"
-                and root == self.project
-                and root in self.policy.full
-            )
-            if _visible_file(
-                relative.parts, project_link=project_link
-            ) and not sensitive(relative):
-                return LocalFile(root, path, project_link=project_link)
-        if (
-            kind == "agentMessage"
-            and self.thread_id
-            and not sensitive(path)
-            and not any(p.startswith(".") for p in path.parts)
-        ):
+            if uploaded := self.upload(path, migrated=kind == "userMessage"):
+                return uploaded
+            if kind == "userMessage":
+                return None
+
+        if kind == "agentMessage" and self.thread_id:
             copy = delivery_path(self.thread_id, path)
-            if copy.is_file():
+            if copy.is_file() and (
+                self.all_files
+                or (
+                    not sensitive(path)
+                    and _visible_file(path.parts, project_link=False)
+                )
+            ):
                 preview = (
                     copy.with_suffix(".preview")
                     if path.suffix.lower() in (".html", ".htm")
                     else None
                 )
                 return LocalFile(STORE, copy, preview)
-        return None
+
+        # Personal mode is independent of the project catalog and write access.
+        if self.all_files:
+            return LocalFile(None, path)
+
+        if path.is_relative_to(VISUALIZATIONS):
+            parts = path.relative_to(VISUALIZATIONS).parts
+            if not (
+                kind in ("agentMessage", "imageView")
+                and image
+                and len(parts) >= 5
+                and parts[3] == self.thread_id
+                and re.fullmatch(r"\d{4}/\d{2}/\d{2}", "/".join(parts[:3]))
+            ):
+                return None
+            root = VISUALIZATIONS
+        elif kind == "agentMessage" and path.is_relative_to(STORE / "outbox"):
+            root = STORE / "outbox"
+        elif self.project_files and path.is_relative_to(self.project):
+            root = self.project
+        elif self.project_files and path.is_relative_to("/mnt/data"):
+            root = Path("/mnt/data")
+        else:
+            return None
+        relative = path.relative_to(root)
+        project_link = root == self.project and kind == "agentMessage"
+        if not _visible_file(relative.parts, project_link=project_link) or sensitive(
+            relative
+        ):
+            return None
+        return LocalFile(root, path, project_link=project_link)

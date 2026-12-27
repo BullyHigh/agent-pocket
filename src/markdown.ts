@@ -57,10 +57,26 @@ const md = new MarkdownIt({
   typographer: false,
 })
 
-// Local attachment numbers refer only to files on this response.
-const attachment = /^#attachment-([1-9]\d*)$/
-md.validateLink = (url: string): boolean =>
-  attachment.test(url) || /^https?:\/\//i.test(url.trim())
+// Match markdown-it-py's destination extension for old, unquoted filenames.
+// The server maps normalized hrefs to file indexes. Never navigate a local URL.
+const parseDestination = md.helpers.parseLinkDestination
+Object.assign(md.helpers, {
+  parseLinkDestination(text: string, start: number, end: number) {
+    const result = parseDestination(text, start, end)
+    if (
+      result.ok && result.pos < end &&
+      text[result.pos] === ' ' && text[start] !== '<'
+    ) {
+      const raw = text.slice(start, end).match(/^[^()\n<>"']*(?:\([^()\n]*\)[^()\n<>"']*)*\.[\w-]+(?=\))/)?.[0]
+      if (raw && start + raw.length > result.pos)
+        return { ok: true, str: md.utils.unescapeAll(raw), pos: start + raw.length }
+    }
+    return result
+  },
+})
+const web = /^https?:\/\//i
+const validate = md.validateLink
+md.validateLink = url => validate(url) || /^file:\//i.test(url)
 
 function fileLabel(label: string, name: string): string {
   const ext = name.match(/.+\.([a-z0-9]+)$/i)?.[1]
@@ -75,11 +91,15 @@ function fileLabel(label: string, name: string): string {
 
 md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   const token = tokens[idx]
-  const file = attachment.exec(token.attrGet('href') || '')
-  if (file) {
-    const index = Number(file[1]) - 1
-    const item = env.files?.[index]
-    if (!item) return '<a>'
+  const href = token.attrGet('href') || ''
+  if (web.test(href)) {
+    token.attrSet('target', '_blank')
+    token.attrSet('rel', 'noopener noreferrer')
+    return self.renderToken(tokens, idx, options)
+  }
+  const index = env.links?.get(href)
+  const item = env.files?.[index]
+  if (item && !item.image) {
     // Keep Markdown formatting and let the renderer escape the label as usual.
     let label
     for (
@@ -97,19 +117,31 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
     }
     if (label) label.content = fileLabel(label.content, item.name)
     env.linked.add(index)
-    env.download = item
-    token.attrSet('data-attachment', file[1])
-    return '<span class="inline-file">' + self.renderToken(tokens, idx, options)
+    env.linkEnd = downloadLink(item)
+    token.attrSet('href', item.download)
+    token.attrSet('data-attachment', String(index))
+    const fallback = label ? '' : md.utils.escapeHtml(item.name)
+    return '<span class="inline-file">' + self.renderToken(tokens, idx, options) + fallback
   }
-  token.attrSet('target', '_blank')
-  token.attrSet('rel', 'noopener noreferrer')
-  return self.renderToken(tokens, idx, options)
+  env.linkEnd = '</span>' + (index === null ? denied : '')
+  return '<span>'
 }
 
+const denied = '<span class="file-denied">（超出文件访问范围）</span>'
+
 md.renderer.rules.link_close = (_tokens, _idx, _options, env) => {
-  const file = env.download
-  if (!file) return '</a>'
-  env.download = undefined
+  const closing = env.linkEnd || '</a>'
+  delete env.linkEnd
+  return closing
+}
+
+interface ReplyFile {
+  name: string
+  download: string
+  image?: boolean
+}
+
+function downloadLink(file: ReplyFile) {
   const name = md.utils.escapeHtml(file.name)
   const url = md.utils.escapeHtml(file.download)
   return `</a><a class="file-download" href="${url}" download="${name}" aria-label="下载 ${name}">
@@ -121,8 +153,9 @@ md.renderer.rules.link_close = (_tokens, _idx, _options, env) => {
 }
 
 // Remote Markdown images stay text. Local attachments use a scoped endpoint.
-md.renderer.rules.image = (tokens, idx) =>
-  md.utils.escapeHtml(tokens[idx].content)
+md.renderer.rules.image = (tokens, idx, _options, env) =>
+  md.utils.escapeHtml(tokens[idx].content) +
+  (env.links?.get(tokens[idx].attrGet('src')) === null ? denied : '')
 
 function renderCodeBlock(code: string, info: string): string {
   const language = info.trim().split(/\s+/)[0] ?? ''
@@ -166,10 +199,12 @@ export function renderMarkdown(text: string): string {
 // Only suppress cards for real links, never for examples inside code blocks.
 export function renderReply(
   text: string,
-  files: { name: string; download: string }[],
+  files: ReplyFile[],
+  destinations: Record<string, number | null> = {},
 ) {
   const linked = new Set<number>()
-  const html = md.render(text, { files, linked })
+  const links = new Map(Object.entries(destinations))
+  const html = md.render(text, { files, linked, links })
   return { html, linked }
 }
 

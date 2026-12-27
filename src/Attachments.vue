@@ -32,7 +32,9 @@ const files = computed(() =>
   }),
 )
 const body = computed(() =>
-  props.reply ? renderReply(props.message.text, files.value) : undefined,
+  props.reply
+    ? renderReply(props.message.text, files.value, props.message.attachmentLinks)
+    : undefined,
 )
 const cards = computed(() => {
   const linked = body.value?.linked
@@ -44,7 +46,7 @@ function openAttachment(event: MouseEvent) {
   )
   if (!link) return
   event.preventDefault()
-  show(Number(link.dataset.attachment) - 1)
+  show(Number(link.dataset.attachment))
 }
 // Keep the tapped file and its download address together across a page refresh.
 const current = shallowRef<(typeof files.value)[number]>()

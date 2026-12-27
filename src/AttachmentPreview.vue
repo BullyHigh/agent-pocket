@@ -8,24 +8,50 @@ const props = defineProps<{ name: string; src: string; image: boolean }>()
 const emit = defineEmits<{ loaded: []; close: [] }>()
 const photo = ref('')
 const ext = props.name.split('.').pop()?.toLowerCase()
+const audioTypes: Record<string, string> = {
+  wav: 'audio/wav',
+  mp3: 'audio/mpeg',
+  ogg: 'audio/ogg',
+  m4a: 'audio/mp4',
+  flac: 'audio/flac',
+}
+const audioType = ext && Object.hasOwn(audioTypes, ext) && audioTypes[ext]
+const audio = ref('')
+const player = ref<HTMLAudioElement>()
 const error = ref('')
 const large = ref(false)
 const shown = ref(100_000)
 const text = ref<string>()
 const pdf = shallowRef<ArrayBuffer>()
 const request = new AbortController()
+
+function releaseAudio() {
+  player.value?.pause()
+  if (audio.value) {
+    URL.revokeObjectURL(audio.value)
+    audio.value = ''
+  }
+}
+
+function audioFailed() {
+  releaseAudio()
+  error.value =
+    '浏览器无法播放这个音频，可能格式不受支持或文件已损坏。请点右上角下载原件。'
+}
+
 onBeforeUnmount(() => {
   request.abort()
+  releaseAudio()
   if (photo.value) URL.revokeObjectURL(photo.value)
 })
 
 async function failure(response: Response) {
-  if (response.status === 401 || response.status === 403)
-    return '当前无法访问这个附件，请核对登录状态和会话权限。'
-  if ([404, 409, 413].includes(response.status)) {
+  if ([403, 404, 409, 413, 422].includes(response.status)) {
     const body = await response.json().catch(() => null)
     if (typeof body?.detail === 'string') return body.detail
   }
+  if (response.status === 401 || response.status === 403)
+    return '当前无法访问这个附件，请核对登录状态和会话权限。'
   return '暂时无法读取文件，请关闭后重试。'
 }
 
@@ -79,8 +105,17 @@ onMounted(async () => {
       return
     }
     const bytes = await response.arrayBuffer()
+    if (request.signal.aborted) return
     if (ext === 'pdf') {
       pdf.value = bytes
+      return
+    }
+    if (audioType) {
+      if (!bytes.byteLength) {
+        error.value = '音频文件为空，无法播放。需要原件时，请点右上角下载。'
+        return
+      }
+      audio.value = URL.createObjectURL(new Blob([bytes], { type: audioType }))
       return
     }
     const source = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
@@ -122,6 +157,15 @@ onMounted(async () => {
     @error="error = '浏览器无法显示这张图片，请检查图片格式或重新附图。'"
   />
   <PdfReader v-else-if="pdf" :data="pdf" />
+  <div v-else-if="audio" class="audio">
+    <audio
+      ref="player"
+      :src="audio"
+      :aria-label="name"
+      controls
+      @error="audioFailed"
+    />
+  </div>
   <p v-else-if="text === undefined" role="status">正在读取文件…</p>
   <p v-else-if="!text">文件为空</p>
   <div v-else-if="large" class="reader" tabindex="0">
@@ -151,11 +195,20 @@ p[role] {
   color: inherit;
 }
 iframe,
-.reader {
+.reader,
+.audio {
   width: 100%;
   flex: 1;
   min-height: 0;
   border: 0;
+}
+.audio {
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.audio audio {
+  width: min(100%, 32rem);
 }
 .reader {
   overflow: auto;
