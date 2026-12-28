@@ -20,6 +20,7 @@ import {
   Shield,
   Paperclip,
   Clock3,
+  CircleAlert,
   X,
 } from 'lucide-vue-next'
 import BottomSheet from './BottomSheet.vue'
@@ -621,11 +622,16 @@ function when(t: number) {
 function denied(e: unknown) {
   return e instanceof ApiError && [401, 403].includes(e.code)
 }
+function connectionError(e: unknown) {
+  if (!navigator.onLine) return '连接中断，设备已离线。请检查网络和 VPN。'
+  if (e instanceof DOMException && e.name === 'TimeoutError')
+    return '连接 agentbox 超时，请检查网络、VPN 和主机状态。'
+  return '连接中断，无法连接 agentbox。请检查网络、VPN 和主机状态。'
+}
 function problem(e: unknown) {
   online.value = false
   syncedAt.value = 0
-  error.value =
-    e instanceof ApiError ? e.message : '连接中断，请检查网络或重新登录'
+  error.value = e instanceof ApiError ? e.message : connectionError(e)
   if (e instanceof ApiError && [401, 403, 404].includes(e.code)) {
     questionDrafts.value = {}
     questionResults.value.clear()
@@ -718,8 +724,7 @@ async function loadList(more = false) {
     ok()
   } catch (e) {
     if (v === listVersion && sheet.value === 'threads') {
-      listError.value = e instanceof ApiError && e.code === 501
-        ? e.message : '会话列表读取失败，请刷新重试'
+      listError.value = e instanceof ApiError ? e.message : connectionError(e)
       if (denied(e)) problem(e)
     }
   } finally {
@@ -929,6 +934,10 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
       } else {
         resetHistory(p)
       }
+      if (
+        p.thread.state === 'failed' &&
+        (current.value?.state !== 'failed' || current.value.latest !== p.thread.latest)
+      ) usage.clear()
       current.value = p.thread
       if (
         !active.value ||
@@ -1243,10 +1252,10 @@ async function submit(mode: SendMode = 'start', reply?: { key: string; text: str
       chosen.value = ''
       openCreated(e.thread)
     }
-    warning.value =
-      e instanceof ApiError
-        ? e.message
-        : '发送结果未确认，请核对会话记录，避免重复发送。'
+    if (!(e instanceof ApiError)) problem(e)
+    warning.value = e instanceof ApiError
+      ? e.message
+      : '发送时连接中断，发送结果未确认。请先核对会话记录，避免重复发送。'
     void sync()
   } finally {
     busy.value = false
@@ -1443,6 +1452,7 @@ function resume(event?: Event) {
     (event ||
       !online.value ||
       active.value ||
+      current.value?.networkChecking ||
       live.value ||
       waiting.value.length ||
       current.value?.compact ||
@@ -1570,7 +1580,7 @@ onBeforeUnmount(() => {
     <aside v-if="demo" class="banner">
       模拟数据 · 不调用 Codex，刷新后清空
     </aside>
-    <aside v-if="error" class="error">
+    <aside v-if="error" class="error" role="alert">
       {{ error }} <button @click="resume">重试</button>
     </aside>
     <BottomSheet
@@ -1839,6 +1849,13 @@ onBeforeUnmount(() => {
           <button @click="outgoing.dismiss(m.thread, m.clientId)">收起</button>
         </small>
       </div>
+      <aside v-if="current?.state === 'failed' && !loading && !busy" class="error reply-error" role="alert">
+        <CircleAlert />
+        {{ current.replyError || 'AI 回复失败，请稍后重试。' }}
+      </aside>
+      <aside v-if="current?.networkHint && !loading && !busy" class="network-hint" role="status">
+        {{ current.networkHint }}
+      </aside>
       <div v-if="active" class="working">
         <SyncStatus
           :attention="current?.state === 'attention'"
@@ -1899,7 +1916,7 @@ onBeforeUnmount(() => {
           pending ? '有新消息 · 回到最新' : '有新消息'
         }}</span>
       </button>
-      <aside v-if="warning" class="error">
+      <aside v-if="warning" class="error" role="alert">
         {{ warning
         }}<button aria-label="关闭提示" @click="warning = ''"><X /></button>
       </aside>

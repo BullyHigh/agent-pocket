@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Codex connectivity and connect Astrill when offline
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B %h/.local/lib/agent-pocket/astrill_recovery.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0077
+RuntimeMaxSec=180

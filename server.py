@@ -32,6 +32,8 @@ import rollout
 from approvals import Inbox
 from file_access import LocalFile, Scope
 from permissions import Permissions
+from projection import MODEL_CONNECTION_ERROR
+from recovery import NetworkChecks
 
 COMPACT_POLL_SECONDS = 3
 LOG = logging.getLogger("codexweb")
@@ -45,6 +47,16 @@ RPC_ERRORS = (
     KeyError,
     TypeError,
 )
+
+
+def rpc_hint(exc):
+    if isinstance(exc, bridge.RpcError):
+        return exc.hint
+    if isinstance(
+        exc, (ConnectionError, FileNotFoundError, WebSocketException, TimeoutError)
+    ):
+        return "无法连接 agentbox 上的 Codex 服务，请检查服务状态。"
+    return None
 
 
 @dataclass
@@ -400,6 +412,7 @@ def create_app(cfg: Settings):
             inserts.popitem(last=False)
 
     active: dict[str, Run] = {}
+    network = NetworkChecks(cfg.write and os.getenv("AGENT_POCKET_NETWORK_SOCKET"))
     compactions: dict[str, str] = {}
     compact_results = OrderedDict()
     inboxes: dict[tuple[str, str], Inbox] = {}
@@ -421,7 +434,8 @@ def create_app(cfg: Settings):
         except RPC_ERRORS as exc:
             LOG.warning("Codex read error %s", type(exc).__name__)
             response = JSONResponse(
-                {"detail": "未能读取 Codex 数据，请检查服务或刷新。"}, status_code=502
+                {"detail": rpc_hint(exc) or "未能读取 Codex 数据，请检查服务或刷新。"},
+                status_code=502,
             )
         # Vite fingerprints built scripts/styles. Keep HTML and all private
         # responses fresh, including errors for missing bundles.
@@ -640,6 +654,7 @@ def create_app(cfg: Settings):
                         rpc, tid, cfg.projects, all_chats=cfg.all_chats
                     )
         if not cursor:
+            network.annotate(summary)
             refresh = checkPermission or not request.headers.get("x-page-version")
             summary.update(
                 await asyncio.to_thread(
@@ -742,6 +757,7 @@ def create_app(cfg: Settings):
     async def perform(p, run):
         created = []
         tid = None
+        failure = None
         try:
             # Codex gates thread/start's projectId behind the experimental API.
             paths = cfg.projects
@@ -770,6 +786,7 @@ def create_app(cfg: Settings):
                         all_chats=cfg.all_chats,
                     )
                     active[tid] = run
+                    network.by_thread.pop(tid, None)
                     inbox = inboxes[tid, turn] = Inbox(turn)
                     await asyncio.to_thread(
                         permissions.remember,
@@ -790,18 +807,34 @@ def create_app(cfg: Settings):
                     inbox,
                     scope=files_for(Path(cwd), tid),
                     path=path,
+                    diagnose=(lambda: network.start(tid, turn))
+                    if network.path and rpc.turn_provider == "openai"
+                    else None,
                 )
         except HTTPException as exc:
             run.ready.set_result((exc.status_code, {"detail": exc.detail}))
         except RPC_ERRORS as exc:
             LOG.warning("Codex worker error %s", type(exc).__name__)
+            failure = rpc_hint(exc)
+            if (
+                network.path
+                and isinstance(exc, bridge.RpcError)
+                and exc.method == "turn/start"
+                and failure == MODEL_CONNECTION_ERROR
+                and rpc.turn_provider == "openai"
+            ):
+                network.start(str(p.id) if p.id else next(iter(created), None), None)
+                failure = "提交时模型连接失败，已请求检查主机网络。消息未自动重发。"
+            if not isinstance(exc, bridge.RpcError) and failure:
+                failure += "发送结果未确认，请先核对会话记录。"
         finally:
             if not run.ready.done():
                 run.ready.set_result(
                     (
                         502,
                         {
-                            "detail": "发送结果未确认，请先刷新核对，避免重复发送。",
+                            "detail": failure
+                            or "发送结果未确认，请先刷新核对，避免重复发送。",
                             "thread": next(iter(created), None),
                         },
                     )
@@ -1030,11 +1063,15 @@ def create_app(cfg: Settings):
         incremental = ws.query_params.get("delta") == "1"
         base = ws.query_params.get("since") if incremental else None
         last = None
+        previous_run = None
         try:
             while time.time() < expiry:
                 run = active.get(tid)
                 msg = run.message if run else None
-                if msg is not last or (msg is None and base):
+                # A failed turn may end before producing even one preview.
+                finished = previous_run is not None and run is not previous_run
+                previous_run = run
+                if msg is not last or (msg is None and (base or finished)):
                     if incremental and msg is not None:
                         frame = run.frame(base)
                         base = frame["cursor"]

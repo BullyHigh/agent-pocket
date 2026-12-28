@@ -1,6 +1,26 @@
 import pytest
 
-from projection import cli_detail, command_detail, project_item, terminal_task
+from projection import (
+    cli_detail,
+    command_detail,
+    error_hint,
+    project_item,
+    terminal_task,
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "hint"),
+    [
+        ("unauthorized", "登录"),
+        ({"httpConnectionFailed": {"httpStatusCode": 401}}, "登录"),
+        ({"responseTooManyFailedAttempts": {"httpStatusCode": 429}}, "频繁"),
+        ({"responseStreamDisconnected": {"httpStatusCode": None}}, "网络"),
+        ("projectSpendLimitExceeded", "支出"),
+    ],
+)
+def test_reply_error_classification(kind, hint):
+    assert hint in error_hint({"codexErrorInfo": kind})
 
 
 def test_user_message_extracts_text_only():

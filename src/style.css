@@ -237,6 +237,18 @@ aside {
   font-weight: bold;
   flex: none;
 }
+.network-hint {
+  color: #2257a5;
+  background: #e4efff;
+}
+.network-hint,
+.reply-error {
+  justify-content: flex-start;
+  gap: 6px;
+  margin: 6px 0;
+  padding: 7px 9px;
+  border-radius: 6px;
+}
 .chat-bar,
 .return-to-chat {
   display: flex;

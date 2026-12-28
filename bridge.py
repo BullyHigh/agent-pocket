@@ -16,10 +16,12 @@ from file_access import Scope, codex_home
 from live_cli import live_tasks
 from permissions import MODES, approval_mode
 from projection import (
+    MODEL_CONNECTION_ERROR,
     agent_text,
     child_task,
     cli_detail,
     command_detail,
+    error_hint,
     project_item,
 )
 from recorded_images import recordings
@@ -31,9 +33,10 @@ STATUS_CHECK_SECONDS = 30
 
 
 class RpcError(Exception):
-    def __init__(self, method, code):
+    def __init__(self, method, code, hint=None):
         self.method = method
         self.code = code
+        self.hint = hint
         super().__init__(f"{method} 请求失败（{code}）")
 
 
@@ -42,6 +45,7 @@ class Rpc:
         self.ws = ws
         self.seq = 0
         self.events = deque()
+        self.turn_provider = None
 
     async def send(self, **msg):
         await self.ws.send(json.dumps({"jsonrpc": "2.0", **msg}))
@@ -60,7 +64,8 @@ class Rpc:
                     self.events.append(msg)
                 elif msg.get("id") == self.seq:
                     if "error" in msg:
-                        raise RpcError(method, msg["error"].get("code"))
+                        error = msg["error"]
+                        raise RpcError(method, error.get("code"), error_hint(error))
                     return msg["result"]
 
     async def event(self):
@@ -112,12 +117,16 @@ def describe(thread, projects, turn=None):
     if state == "active" and thread["status"].get("activeFlags"):
         state = "attention"
     if state not in ("active", "attention"):
-        state = (turn or {}).get("status", "idle")
+        state = (turn or {}).get(
+            "status", "failed" if state == "systemError" else "idle"
+        )
     if state == "inProgress":
         state = "active"
     running = turn if turn and turn["status"] == "inProgress" else None
     receipt = thread.get("readState") or {}
+    failure = error_hint((turn or {}).get("error")) if state == "failed" else None
     return {
+        **({"replyError": failure} if failure else {}),
         **(
             {"unreadRevision": receipt["revision"]}
             if receipt.get("firstUnread")
@@ -347,12 +356,18 @@ async def history(rpc, tid, cursor, scope=None, path=None):
     return {"items": out, "next": following}
 
 
+def _accepts_input(thread):
+    state = thread["status"]["type"]
+    ready = thread.get("canAcceptDirectInput")
+    # Codex leaves a failed turn in systemError even when it accepts a new turn.
+    if state == "systemError":
+        return ready is True
+    return state in ("idle", "notLoaded") and ready is not False
+
+
 async def check_idle(rpc, tid, projects, *, all_chats):
     t = await inspect_thread(rpc, tid, projects, all_chats=all_chats)
-    if (
-        t["status"]["type"] not in ("idle", "notLoaded")
-        or t.get("canAcceptDirectInput") is False
-    ):
+    if not _accepts_input(t):
         raise HTTPException(409, "会话正忙或不能直接输入，草稿已保留。")
     return t
 
@@ -380,10 +395,7 @@ async def _resume_idle(rpc, thread):
 def _compact_ready(thread, turn):
     if thread["status"]["type"] == "active" or turn["status"] == "inProgress":
         return False
-    if (
-        thread["status"]["type"] not in ("idle", "notLoaded")
-        or thread.get("canAcceptDirectInput") is False
-    ):
+    if not _accepts_input(thread):
         raise HTTPException(409, "会话暂时无法压缩。")
     return True
 
@@ -912,6 +924,10 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
         params.update(model=choice.model, effort=choice.effort)
     elif not payload.id:
         params["effort"] = "high"
+    # Only a direct submission owns this connection and its model events.
+    rpc.turn_provider = result.get("modelProvider") or result["thread"].get(
+        "modelProvider"
+    )
     started = await rpc.call("turn/start", **params)
     approval = payload.approval or approval_mode(
         result.get("approvalPolicy"), result.get("approvalsReviewer")
@@ -926,9 +942,21 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
     )
 
 
-async def stream(rpc, tid, turn, publish, inbox=None, *, scope=None, path=None):
+async def stream(
+    rpc, tid, turn, publish, inbox=None, *, scope=None, path=None, diagnose=None
+):
     # The submitting connection belongs to the worker, never to a browser tab.
     current = None
+    tools = set()
+
+    def finished(result):
+        if (
+            diagnose
+            and result.get("status") == "failed"
+            and error_hint(result.get("error")) == MODEL_CONNECTION_ERROR
+        ):
+            diagnose()
+
     loop = asyncio.get_running_loop()
     check_at = loop.time() + STATUS_CHECK_SECONDS
     while True:
@@ -939,7 +967,11 @@ async def stream(rpc, tid, turn, publish, inbox=None, *, scope=None, path=None):
             # This is a status check, never a limit on the duration of a turn.
             recent = await latest(rpc, tid)
             if recent and (recent["id"] != turn or recent["status"] != "inProgress"):
+                if recent["id"] == turn:
+                    finished(recent)
                 return
+            if diagnose and recent and not tools and not (inbox and inbox.pending):
+                diagnose()
             check_at = loop.time() + STATUS_CHECK_SECONDS
             continue
         p = event.get("params", {})
@@ -949,11 +981,15 @@ async def stream(rpc, tid, turn, publish, inbox=None, *, scope=None, path=None):
         if inbox is not None:
             inbox.observe(rpc, event)
         if method == "turn/completed" and p["turn"]["id"] == turn:
+            finished(p["turn"])
             return
         if p.get("turnId") != turn:
             continue
         check_at = loop.time() + STATUS_CHECK_SECONDS
-        if method == "item/agentMessage/delta":
+        if method == "error":
+            if diagnose and error_hint(p.get("error")) == MODEL_CONNECTION_ERROR:
+                diagnose()
+        elif method == "item/agentMessage/delta":
             key = turn + "/" + p["itemId"]
             if not current or current["id"] != key:
                 current = {"id": key, "role": "assistant", "text": ""}
@@ -961,6 +997,19 @@ async def stream(rpc, tid, turn, publish, inbox=None, *, scope=None, path=None):
             publish(current)
         elif method in ("item/started", "item/completed"):
             raw = p["item"]
+            if method == "item/completed":
+                tools.discard(raw.get("id"))
+            elif raw.get("type") in (
+                "commandExecution",
+                "fileChange",
+                "mcpToolCall",
+                "dynamicToolCall",
+                "collabAgentToolCall",
+                "webSearch",
+                "imageGeneration",
+                "sleep",
+            ):
+                tools.add(raw.get("id"))
             if method == "item/completed" and scope is not None:
                 pictures = await recordings(path, tid, [(turn, raw)])
                 item = _display(raw, turn, scope, pictures)

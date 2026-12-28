@@ -1,0 +1,11 @@
+[Unit]
+Description=Agent Pocket on-demand Codex connectivity check
+
+[Socket]
+ListenStream=%t/pocket-astrill.sock
+SocketMode=0600
+Accept=yes
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
