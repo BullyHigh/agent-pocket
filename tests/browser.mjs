@@ -1422,6 +1422,51 @@ try {
   assert.equal(compactions, 1)
   await hidePanel('配置')
   assert.equal(await contextDraft.inputValue(), '还没写完')
+  await idle.locator('.working').waitFor({ state: 'hidden' })
+  // A successful send can still be followed by a failed model request.
+  const idleSend = idle.getByLabel('发送', { exact: true })
+  let attempt = 0
+  await idle.route('**/api/send', (r) => {
+    attempt++
+    if (attempt === 1) {
+      Object.assign(resting, { latest: 'failed', state: 'failed', replyError: 'Codex 额度已用完。' })
+      return r.fulfill({ json: { id: targetId, turn: resting.latest } })
+    }
+    if (attempt === 2) {
+      failNextRead = true
+      return r.abort('connectionfailed')
+    }
+    return r.fulfill({ status: 401, contentType: 'text/html', body: '<p>Sign in</p>' })
+  })
+  await idleSend.click()
+  await idle.getByRole('alert').filter({ hasText: '额度已用完' }).waitFor()
+  if (process.env.SHOTS)
+    await idle.screenshot({ path: process.env.SHOTS + '/quota.png' })
+  Object.assign(resting, { latest: 'quiet', turn: 'quiet', state: 'active', replyError: undefined,
+    networkChecking: true, networkHint: '模型服务无法访问，正在连接 Astrill VPN…' })
+  await toggle(false)
+  await idle.getByRole('status').filter({ hasText: '正在连接 Astrill VPN' }).waitFor()
+  Object.assign(resting, { state: 'failed', turn: undefined, networkHint: undefined,
+    replyError: 'AI 回复失败。正在检查主机到模型服务的连接…' })
+  await toggle(false)
+  await idle.getByRole('alert').filter({ hasText: '正在检查主机' }).waitFor()
+  Object.assign(resting, { networkChecking: false,
+    replyError: 'AI 回复失败。Astrill VPN 已连接，主机已能访问模型服务。消息未自动重发。' })
+  await idle.clock.fastForward(3500)
+  await idle.getByRole('alert').filter({ hasText: '未自动重发' }).waitFor()
+  assert.equal(attempt, 1)
+  Object.assign(resting, { state: 'completed', turn: undefined })
+  await toggle(false)
+  await idle.locator('.working').waitFor({ state: 'hidden' })
+  await compose.fill('断线时保留')
+  await idleSend.click()
+  await idle.getByText(/agentbox.*VPN/).waitFor()
+  await idle.getByText(/发送结果未确认/).waitFor()
+  assert.equal(await compose.inputValue(), '断线时保留')
+  await idle.getByRole('button', { name: '重试', exact: true }).click()
+  await idleSend.click()
+  await idle.getByText(/重新登录/).waitFor()
+  assert.equal(await idle.locator('.user').count(), 0)
   await idle.close()
   console.log('Idle, list, background, foreground, project, model and usage cache OK')
   const real = await browser.newPage({

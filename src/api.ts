@@ -99,6 +99,9 @@ export interface Thread {
   turn?: string
   turnStartedAt?: number | null
   latest?: string
+  replyError?: string
+  networkHint?: string
+  networkChecking?: boolean
   compact?: CompactStatus
   tasks?: RunningTask[]
   inserts?: Insertion[]
@@ -259,7 +262,7 @@ async function request(path: string, body?: object, version?: string) {
   const r = await fetch('/api/' + path, {
     method: body ? 'POST' : 'GET',
     body: body instanceof File ? body : body ? JSON.stringify(body) : undefined,
-    redirect: 'error',
+    redirect: 'manual',
     cache: 'no-store',
     headers: {
       'Content-Type':
@@ -268,13 +271,25 @@ async function request(path: string, body?: object, version?: string) {
     },
     signal: AbortSignal.timeout(body instanceof File ? 180000 : 30000),
   })
+  // An access gateway can redirect to sign-in or serve a login page as HTTP 200.
+  if (r.type === 'opaqueredirect' || (r.ok && r.headers.get('Content-Type')?.includes('text/html')))
+    throw new ApiError('网页未登录或登录已过期，请刷新页面重新登录。', undefined, 401)
   if (r.ok) return r
   // A proxy can deny access with an HTML error page. Keep the status code
   // so the UI still drops private snapshots.
-  const data = await r.json().catch(() => ({}))
+  const data = await r.json().catch(() => null)
+  let detail = typeof data?.detail === 'string' ? data.detail : ''
+  if (r.status === 401 || r.status === 403) {
+    if (!detail || detail === '未授权') detail = '网页未授权，请刷新页面重新登录。'
+  } else if (!detail && r.status === 429) {
+    detail = '请求过于频繁，请稍后重试。'
+  } else if (!detail && [502, 503, 504].includes(r.status)) {
+    detail = '暂时无法连接 agentbox，请检查 VPN 和主机服务。'
+    if (path === 'send') detail += '发送结果未确认，请先核对会话记录。'
+  }
   throw new ApiError(
-    typeof data.detail === 'string' ? data.detail : '请求失败，请核对会话状态',
-    data.thread,
+    detail || '请求失败，请核对会话状态',
+    data?.thread,
     r.status,
   )
 }
@@ -364,7 +379,7 @@ const real: Client = {
           picked.uploaded = { target, id }
         } catch (e) {
           if (e instanceof ApiError) throw e
-          throw new ApiError('附件上传失败，消息尚未发送。请检查网络后重试。')
+          throw new ApiError('附件上传失败，消息尚未发送。请检查网络、VPN 和 agentbox 连接。')
         }
       }
       attachments.push(picked.uploaded.id)

@@ -32,6 +32,7 @@ def client(write=True, *, project_root=ROOT, **kwargs):
 
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_POCKET_NETWORK_SOCKET", raising=False)
     monkeypatch.delenv("AGENT_POCKET_ALL_FILES", raising=False)
     monkeypatch.setattr(file_access, "STORE", tmp_path / "store")
     monkeypatch.setattr(permissions, "STORE", tmp_path / "permissions")
@@ -75,12 +76,15 @@ def fake(tmp_path, monkeypatch):
                 "name": "测试会话",
                 "path": state.get("path"),
                 "projectId": params.get("projectId"),
+                "modelProvider": state.get("provider", "openai"),
                 "cwd": state["cwd"],
                 "createdAt": 100,
                 "recencyAt": state.get("recency", 120),
                 "updatedAt": state.get("updated", 123),
                 "status": {"type": "active" if state["busy"] else "idle"},
             }
+            if state.get("failure") and not state["busy"]:
+                thread.update(status={"type": "systemError"}, canAcceptDirectInput=True)
             if state.get("prompts") and state["busy"]:
                 thread["status"]["activeFlags"] = ["waitingOnApproval"]
             result = {}
@@ -248,11 +252,17 @@ def fake(tmp_path, monkeypatch):
                     continue
                 result = {"turnId": params["expectedTurnId"]}
             if method == "thread/turns/list":
+                failure = state.get("failure") if not state["busy"] else None
                 result = {
                     "data": [
                         {
                             "id": state.get("turn", "turn"),
-                            "status": "inProgress" if state["busy"] else "completed",
+                            "status": "inProgress"
+                            if state["busy"]
+                            else "failed"
+                            if failure
+                            else "completed",
+                            "error": failure,
                             "startedAt": 1700000000,
                         }
                     ]
@@ -282,6 +292,11 @@ def fake(tmp_path, monkeypatch):
                     )
             if method == "turn/start":
                 state["turn_params"] = params
+                if state.get("start_error"):
+                    ws.send(
+                        json.dumps({"id": req["id"], "error": state["start_error"]})
+                    )
+                    continue
                 state["busy"] = True
                 result = {"turn": {"id": "turn"}}
                 # Events may arrive even before the reply to turn/start.
@@ -683,6 +698,94 @@ def test_static_cache_policy(tmp_path, monkeypatch):
         assert c.get(path, headers={"host": "other"}).status_code == 403
         for url in ["/", "/api/config", "/assets/missing-12345678.js"]:
             assert c.get(url).headers["cache-control"] == "no-store"
+
+
+def test_reply_failure_is_local_to_the_failed_turn(fake):
+    fake["failure"] = {
+        "codexErrorInfo": "usageLimitExceeded",
+        "message": "private provider URL",
+        "additionalDetails": "private credentials",
+    }
+    with client() as c:
+        url = "/api/threads/" + ID
+        page = c.get(url).json()
+        assert page["thread"]["state"] == "failed"
+        assert "额度" in page["thread"]["replyError"]
+        assert "private" not in str(page)
+        # systemError after a failed turn can still accept another user input.
+        assert (
+            c.post("/api/send", json=payload(id=ID), headers=HEADERS).status_code == 200
+        )
+        current = c.get(url, headers={"x-page-version": page["version"]}).json()
+        assert "replyError" not in current["thread"]
+        c.post("/api/stop", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+
+
+def test_start_rejected_before_first_reply(fake):
+    fake["start_error"] = {"code": -32600, "message": "Not logged in: private"}
+    with client() as c:
+        response = c.post("/api/send", json=payload(), headers=HEADERS)
+        assert response.status_code == 502
+        assert response.json()["thread"] == ID
+        assert "登录" in response.json()["detail"]
+        assert "private" not in response.text
+
+
+def test_connection_failure_checks_once_without_resending(fake, monkeypatch, tmp_path):
+    import socket
+
+    path = str(tmp_path / "recovery.sock")
+    monkeypatch.setenv("AGENT_POCKET_NETWORK_SOCKET", path)
+    fake["start_error"] = {
+        "code": -32600,
+        "data": {"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": None}}},
+    }
+    with socket.socket(socket.AF_UNIX) as listener, client() as c:
+        listener.bind(path)
+        listener.listen()
+        listener.settimeout(2)
+        response = c.post("/api/send", json=payload(id=ID), headers=HEADERS)
+        assert response.status_code == 502
+        assert "未自动重发" in response.json()["detail"]
+        with listener.accept()[0] as helper:
+            helper.sendall(b"connecting\n")
+            url = "/api/threads/" + ID
+            assert c.get(url).json()["thread"]["networkChecking"]
+            helper.sendall(b"restored\n")
+            # Wait for the async reader to finish. It must send no chat data.
+            helper.settimeout(2)
+            assert helper.recv(1) == b""
+        page = c.get(url).json()["thread"]
+        assert "已连接" in page["networkHint"]
+        assert not page.get("networkChecking")
+        assert fake["calls"].count("turn/start") == 1
+
+
+@pytest.mark.parametrize(
+    "provider,kind",
+    [
+        ("openai", "usageLimitExceeded"),
+        ("openai", {"httpConnectionFailed": {"httpStatusCode": 429}}),
+        ("other", "responseStreamConnectionFailed"),
+    ],
+)
+def test_only_live_openai_connection_failures_trigger_checks(
+    fake, monkeypatch, provider, kind
+):
+    from unittest.mock import Mock
+
+    check = Mock()
+    monkeypatch.setattr(server.NetworkChecks, "start", check)
+    monkeypatch.setenv("AGENT_POCKET_NETWORK_SOCKET", "/unused")
+    fake["failure"] = {"codexErrorInfo": "httpConnectionFailed"}
+    fake["provider"] = provider
+    fake["start_error"] = {"code": -32600, "data": {"codexErrorInfo": kind}}
+    with client() as c:
+        assert c.get("/api/threads/" + ID).json()["thread"]["state"] == "failed"
+        assert (
+            c.post("/api/send", json=payload(id=ID), headers=HEADERS).status_code == 502
+        )
+        check.assert_not_called()
 
 
 @pytest.mark.parametrize("new", [True, False])

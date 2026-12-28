@@ -18,17 +18,20 @@ from cli_loop import parse_loop, review_result
 from file_access import codex_home
 
 __all__ = [
+    "MODEL_CONNECTION_ERROR",
     "agent_text",
     "child_task",
     "cli_args",
     "cli_detail",
     "command_detail",
+    "error_hint",
     "project_item",
     "terminal_task",
     "terminal_tasks",
 ]
 
 _MAX_DETAIL = 120
+MODEL_CONNECTION_ERROR = "agentbox 连接模型服务失败，请检查主机网络和 VPN。"
 
 _ACTIVITY_LABELS = {
     "contextCompaction": "压缩上下文",
@@ -700,6 +703,73 @@ def cli_detail(item, index=None):
             "output": _cli_output(output, structured_only=python),
             "status": status,
         }
+    return None
+
+
+def error_hint(error) -> str | None:
+    """Classify turn and RPC errors without exposing provider URLs or credentials."""
+    if not isinstance(error, dict):
+        return None
+    data = error.get("data")
+    if not isinstance(data, dict):
+        data = {}
+    kind = error.get("codexErrorInfo") or data.get("codexErrorInfo")
+    status = data.get("httpStatusCode", error.get("code"))
+    if isinstance(kind, dict):
+        name = next(iter(kind), "")
+        details = kind.get(name)
+        if isinstance(details, dict):
+            status = details.get("httpStatusCode", status)
+        kind = name
+    # Fall back to text only when the provider omitted a specific error kind.
+    message = ""
+    if kind in (None, "other", "httpConnectionFailed", "responseTooManyFailedAttempts"):
+        message = str(error.get("message", "")).lower()
+    if (
+        kind == "unauthorized"
+        or status == 401
+        or re.search(
+            r"unauthorized|not (?:logged|signed) in|(?:log|sign) ?in (?:to|required|again)|"
+            r"authentication required|refresh token|token (?:has )?expired|codex login|"
+            r"(?:missing|invalid) api key|未登录|登录已过期",
+            message,
+        )
+    ):
+        return "Codex 未登录或登录已失效，请在 agentbox 上重新登录 Codex。"
+    if kind == "usageLimitExceeded" or re.search(
+        r"usage[ _]limit|insufficient[ _](?:quota|credits)|out of credits|额度已用完",
+        message,
+    ):
+        return "Codex 额度已用完，请在「配置」查看重置时间。"
+    if kind == "sessionBudgetExceeded" or (
+        isinstance(kind, str) and kind.endswith("SpendLimitExceeded")
+    ):
+        return "已达到用量或支出上限，请检查会话或账号预算。"
+    if kind == "rateLimitExceeded" or status == 429 or "rate limit" in message:
+        return "模型请求过于频繁，请稍后重试。"
+    if status == 403:
+        return "模型服务拒绝访问，请检查 Codex 账号和模型权限。"
+    if kind == "contextWindowExceeded":
+        return "上下文已满，请压缩上下文或新建会话。"
+    if kind == "modelNotFound":
+        return "当前模型不可用，请切换模型后重试。"
+    if kind in ("serverOverloaded", "internalServerError") or (
+        isinstance(status, int) and 500 <= status < 600
+    ):
+        return "模型服务暂时不可用，请稍后重试。"
+    if isinstance(status, int) and 400 <= status < 500:
+        return "模型服务未接受请求，请检查账号和模型配置。"
+    if kind in (
+        "httpConnectionFailed",
+        "responseStreamConnectionFailed",
+        "responseStreamDisconnected",
+        "responseTooManyFailedAttempts",
+    ) or re.search(
+        r"error sending request|connection (?:refused|reset)|"
+        r"(?:connection|request|network|socket) timed out",
+        message,
+    ):
+        return MODEL_CONNECTION_ERROR
     return None
 
 
