@@ -1,6 +1,7 @@
 import pytest
 
 from projection import (
+    MODEL_CONNECTION_ERROR,
     cli_detail,
     command_detail,
     error_hint,
@@ -21,6 +22,11 @@ from projection import (
 )
 def test_reply_error_classification(kind, hint):
     assert hint in error_hint({"codexErrorInfo": kind})
+
+
+def test_generic_tool_timeout_is_not_a_model_connection_failure():
+    assert error_hint({"message": "tool execution timed out"}) != MODEL_CONNECTION_ERROR
+    assert error_hint({"message": "connection timed out"}) == MODEL_CONNECTION_ERROR
 
 
 def test_user_message_extracts_text_only():

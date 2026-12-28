@@ -58,7 +58,16 @@ class NetworkChecks:
         if not self.path:
             return
         now = time.monotonic()
-        if self.task is None or (self.task.done() and now - self.current.started >= 30):
+        if self.task is None or self.task.done():
+            # Share a live probe, but never reuse another turn's old result.
+            previous = self.by_thread.get(tid)
+            if (
+                turn
+                and previous
+                and previous[0] == turn
+                and now - previous[1].started < 30
+            ):
+                return
             self.current = Check(now)
             self.task = asyncio.create_task(self.current.run(self.path))
         if tid:

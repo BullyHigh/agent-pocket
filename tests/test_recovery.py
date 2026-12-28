@@ -6,7 +6,7 @@ import pytest
 
 import bridge
 from projection import MODEL_CONNECTION_ERROR
-from recovery import NetworkChecks
+from recovery import Check, NetworkChecks
 
 
 def event(method, **params):
@@ -107,5 +107,29 @@ def test_retry_and_final_failure_share_host_check(tmp_path):
             assert "已连接" in page["replyError"] and "未自动重发" in page["replyError"]
             checks.annotate(other)
             assert other["replyError"] == MODEL_CONNECTION_ERROR
+
+    asyncio.run(run())
+
+
+def test_new_failure_after_a_completed_check_gets_a_fresh_result(monkeypatch):
+    results = iter(["restored", "offline", "vpn-present"])
+
+    async def probe(self, path):
+        self.status = next(results)
+
+    monkeypatch.setattr(Check, "run", probe)
+
+    async def run():
+        checks = NetworkChecks("/unused")
+        for tid, turn, hint in [
+            ("one", "t1", "已连接"),
+            ("two", "t2", "网络异常"),
+            ("two", "t3", "仍无法访问"),
+        ]:
+            checks.start(tid, turn)
+            await checks.task
+            page = {"id": tid, "latest": turn, "state": "active"}
+            checks.annotate(page)
+            assert hint in page["networkHint"]
 
     asyncio.run(run())

@@ -744,11 +744,9 @@ def test_connection_failure_checks_once_without_resending(fake, monkeypatch, tmp
         listener.bind(path)
         listener.listen()
         listener.settimeout(2)
-        data = payload(id=ID)
-        for _ in range(2):
-            response = c.post("/api/send", json=data, headers=HEADERS)
-            assert response.status_code == 502
-            assert "未自动重发" in response.json()["detail"]
+        response = c.post("/api/send", json=payload(id=ID), headers=HEADERS)
+        assert response.status_code == 502
+        assert "未自动重发" in response.json()["detail"]
         with listener.accept()[0] as helper:
             helper.sendall(b"connecting\n")
             url = "/api/threads/" + ID

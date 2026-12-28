@@ -765,7 +765,9 @@ def error_hint(error) -> str | None:
         "responseStreamDisconnected",
         "responseTooManyFailedAttempts",
     ) or re.search(
-        r"error sending request|connection (?:refused|reset)|timed out", message
+        r"error sending request|connection (?:refused|reset)|"
+        r"(?:connection|request|network|socket) timed out",
+        message,
     ):
         return MODEL_CONNECTION_ERROR
     return None
