@@ -12,7 +12,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   denied: [error: ApiError]
-  apply: [choice?: ModelChoice]
+  apply: [choice: ModelChoice]
 }>()
 const options = ref<ModelOption[]>([])
 const model = computed(() => props.override?.model || props.model)
@@ -94,10 +94,6 @@ onMounted(load)
         </select></label
       >
     </div>
-    <div class="actions">
-      <button @click="emit('apply')">沿用原配置</button>
-      <small>下次普通发送时生效</small>
-    </div>
   </BottomSheet>
 </template>
 <style scoped>
@@ -111,8 +107,7 @@ section {
   padding-block: 5px;
 }
 .model-row,
-.effort,
-.actions {
+.effort {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -138,11 +133,5 @@ section {
 .effort select {
   text-transform: capitalize;
   min-width: 90px;
-}
-.actions small {
-  color: var(--muted);
-}
-.actions {
-  padding-block: 5px 10px;
 }
 </style>
