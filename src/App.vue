@@ -114,7 +114,7 @@ const questionDrafts = ref<Record<string, Answer[]>>({})
 const questionResults = ref(new Map<string, 'answered' | 'skipped'>())
 const answered = computed(() => answeredForms(items.value, current.value?.inserts))
 type Panel =
-  'threads' | 'model' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval' | 'permissions'
+  'threads' | 'model' | 'model-list' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval' | 'permissions'
 const sheet = ref<Panel>()
 const savedFont = Number(localStorage.getItem('chat.font'))
 const font = ref([13, 14, 16, 18].includes(savedFont) ? savedFont : 14)
@@ -247,9 +247,13 @@ async function trashDirectory(target: TrashTarget) {
   }
   return result
 }
+function closeModelSheet() {
+  // Back visits the effort menu. A selection or dismissal returns to chat.
+  history.go(sheet.value === 'model-list' ? -2 : -1)
+}
 function applyChoice(value: ModelChoice) {
   choices.value[id.value] = value
-  closeSheet()
+  closeModelSheet()
 }
 async function locate(message: string) {
   const el = document.getElementById('message-' + message)
@@ -1720,12 +1724,15 @@ onBeforeUnmount(() => {
       @close="closeSheet()"
     />
     <ModelSheet
-      v-if="sheet === 'model'"
+      v-if="sheet === 'model' || sheet === 'model-list'"
+      :choosing-model="sheet === 'model-list'"
       :load="models.get"
       :model="configured?.model"
       :effort="configured?.effort"
       :override="choice"
-      @close="closeSheet()"
+      @models="showSheet('model-list')"
+      @back="closeSheet()"
+      @close="closeModelSheet"
       @denied="problem"
       @apply="applyChoice"
     />
