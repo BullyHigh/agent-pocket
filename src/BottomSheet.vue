@@ -30,6 +30,7 @@ onMounted(() => dialog.value?.showModal())
         "
       ></div>
       <header>
+        <slot name="leading" />
         <h2>{{ title }}</h2>
         <slot name="actions" />
         <button
