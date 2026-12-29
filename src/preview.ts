@@ -186,6 +186,7 @@ export const preview: Client = {
     return { used: compacted.has(id) ? 12920 : 103360, limit: 258400 }
   },
   async compact(id) {
+    await new Promise(resolve => setTimeout(resolve, 1000))
     compacted.add(id)
     return { status: 'completed' }
   },

@@ -1018,6 +1018,9 @@ async def stream(
             if not item:
                 continue
             item["id"] = turn + "/" + item["id"]
+            if raw["type"] == "contextCompaction":
+                item["compacting"] = method == "item/started"
+                item["status"] = "inProgress" if item["compacting"] else "completed"
             if item["role"] == "activity":
                 publish(item)
             elif item["role"] == "assistant" and method == "item/started":

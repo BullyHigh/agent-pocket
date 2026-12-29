@@ -103,6 +103,7 @@ export interface Thread {
   networkHint?: string
   networkChecking?: boolean
   compact?: CompactStatus
+  autoCompacting?: boolean
   tasks?: RunningTask[]
   inserts?: Insertion[]
   sandbox?: string
@@ -175,6 +176,7 @@ export interface Message {
   questions?: Question[]
   replies?: QuestionReply[]
   phase?: string
+  compacting?: boolean
   status?: 'inProgress' | 'completed' | 'failed' | 'declined'
 }
 export interface AgentDetail {

@@ -329,14 +329,25 @@ const compactStatus = computed(() => {
 const compacting = computed(() =>
   compactStatus.value === 'sending' || compactStatus.value === 'running',
 )
+// Automatic compaction belongs to the active turn. Keep its stop control
+// available, independently of any manual request queued for later.
+const autoCompacting = computed(() => {
+  const thread = current.value
+  if (!active.value || !thread?.turn) return false
+  if (live.value?.id.startsWith(thread.turn + '/')) return !!live.value.compacting
+  return !!thread.autoCompacting
+})
+const showCompaction = computed(() => autoCompacting.value || compactStatus.value === 'running')
 const canCompact = computed(() =>
   config.value.writable && online.value && compactStatus.value !== 'queued' && !busy.value &&
-  !loading.value && !compacting.value && !!current.value?.latest,
+  !loading.value && !compacting.value && !autoCompacting.value && !!current.value?.latest,
 )
 async function compact(target: string, turn: string) {
   if (!canCompact.value || target !== id.value || current.value?.latest !== turn)
     throw new ApiError('会话已更新，请核对后重试。')
-  compactingThreads.value.set(target, 'sending')
+  // For an idle thread /compact returns only after compaction finishes.
+  // Keep the initial intent stable even if polling sees the new turn first.
+  compactingThreads.value.set(target, active.value ? 'sending' : 'running')
   try {
     const result = await api.compact(target, turn)
     if (result.status === 'queued' || result.status === 'running')
@@ -350,7 +361,9 @@ async function compact(target: string, turn: string) {
 // The server sends growing snapshots. A delayed frame may belong to an older turn.
 const visible = computed(() => {
   const partial = live.value
-  if (!partial || !active.value || pending.value) return items.value
+  // Show an ongoing compaction once, in the status line. The finished item
+  // joins the normal activity history.
+  if (!partial || partial.compacting || !active.value || pending.value) return items.value
   if (
     !demo &&
     current.value?.turn &&
@@ -878,6 +891,7 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
   try {
     const base = more ? undefined : snapshots.get(id.value)
     const cursor = more ? older.value : ''
+    const preview = live.value
     const read = () => api.read(id.value, cursor, base, checkPermission)
     const request = firstRead ?? read()
     const p = reconnect || firstRead
@@ -893,6 +907,10 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
       // An unchanged (204) response also confirms the current thread is fresh.
       syncedAt.value = Date.now()
       remember(p)
+      // Repair a missed start or completion after reconnecting, but don't
+      // discard a newer event that arrived while the read was in flight.
+      if (live.value === preview && (preview?.compacting || p.thread.autoCompacting))
+        live.value = undefined
       if (p !== base || !sentMode.value) {
         sentMode.value = ''
         cacheMode(p.thread.sandbox || p.thread.lastSandbox)
@@ -1308,6 +1326,10 @@ function followLatest() {
   if (node && canAutoFollow() && bottomGap(node) > 1)
     node.scrollTop = node.scrollHeight
 }
+// A local /compact adds a row before the next thread sync.
+watch(showCompaction, (show) => {
+  if (show) followLatest()
+}, { flush: 'post' })
 // With interactive-widget=resizes-content the keyboard shrinks the window.
 // Android Back can dismiss it without blurring the field.
 const keyboardOpen = ref(false)
@@ -1455,6 +1477,7 @@ function resume(event?: Event) {
       current.value?.networkChecking ||
       live.value ||
       waiting.value.length ||
+      compacting.value ||
       current.value?.compact ||
       current.value?.queue?.count ||
       current.value?.tasks?.length ||
@@ -1727,8 +1750,8 @@ onBeforeUnmount(() => {
       :context="api.context"
       :compact="config.writable ? compact : undefined"
       :can-compact="canCompact"
-      :compacting="compacting"
-      :compact-status="compactStatus"
+      :compacting="compacting || autoCompacting"
+      :compact-status="autoCompacting ? 'running' : compactStatus"
       :load="usage.get"
       :cached="usage.peek()"
       :reset-quota="config.writable ? resetQuota : undefined"
@@ -1856,14 +1879,17 @@ onBeforeUnmount(() => {
       <aside v-if="current?.networkHint && !loading && !busy" class="network-hint" role="status">
         {{ current.networkHint }}
       </aside>
-      <div v-if="active" class="working">
+      <div v-if="active || showCompaction" class="working">
         <SyncStatus
+          v-if="active"
           :attention="current?.state === 'attention'"
+          :compacting="showCompaction"
           :started-at="current?.turnStartedAt"
           :synced-at="syncedAt"
           :replying="live?.role === 'assistant'"
           :online="online"
         />
+        <span v-else>正在压缩上下文…</span>
       </div>
       <small v-if="compactStatus === 'sending' || compactStatus === 'queued'" class="compact-hint" role="status">
         <Clock3 v-if="compactStatus === 'sending'" :size="13" aria-label="等待送达" />
@@ -2121,7 +2147,7 @@ onBeforeUnmount(() => {
           @click="showSheet('settings')"
         >
           <small v-if="current" id="chat-status">{{
-            loading ? '同步中' : compactStatus === 'running' ? '压缩中' : states[current.state] || current.state
+            loading ? '同步中' : showCompaction ? '压缩中' : states[current.state] || current.state
           }}</small>
           <SlidersHorizontal />
         </button>

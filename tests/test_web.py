@@ -1104,6 +1104,46 @@ def test_quiet_stream_keeps_running_until_status_changes(monkeypatch):
         asyncio.run(check(end))
 
 
+def test_auto_compaction_visible_before_it_reaches_history(fake, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    release = threading.Event()
+    original = bridge.stream
+    item = {"type": "contextCompaction", "id": "compact"}
+
+    async def stream(rpc, tid, turn, publish, inbox, **kwargs):
+        async def events():
+            params = {"threadId": tid, "turnId": turn, "item": item}
+            yield {"method": "item/started", "params": params}
+            await asyncio.to_thread(release.wait, 5)
+            yield {"method": "item/completed", "params": params}
+            await asyncio.to_thread(done.wait, 5)
+            yield {
+                "method": "turn/completed",
+                "params": {"threadId": tid, "turn": {"id": turn}},
+            }
+
+        source = events()
+        await original(AsyncMock(event=source.__anext__), tid, turn, publish)
+
+    done = threading.Event()
+    monkeypatch.setattr(bridge, "stream", stream)
+    with client() as c:
+        c.post("/api/send", json=payload(id=ID), headers=HEADERS)
+        with c.websocket_connect(
+            "ws://127.0.0.1:8787/api/live/" + ID, headers=HEADERS
+        ) as ws:
+            assert ws.receive_json()["compacting"] is True
+            assert c.get("/api/threads/" + ID).json()["thread"]["autoCompacting"]
+            release.set()
+            assert ws.receive_json()["compacting"] is False
+            assert (
+                not c.get("/api/threads/" + ID).json()["thread"].get("autoCompacting")
+            )
+            done.set()
+
+
 def test_activity_and_progress_stream_only_display_fields():
     import asyncio
     from unittest.mock import AsyncMock
@@ -2013,6 +2053,7 @@ def test_compact_uses_native_request(fake, outcome):
             "/api/compact", json={"id": ID, "turn": "turn"}, headers=HEADERS
         )
         assert result.json() == {"status": outcome}
+        assert c.get(f"/api/threads/{ID}").json()["thread"]["compact"] == outcome
         assert fake["compact_params"] == {"threadId": ID}
         assert fake["calls"].count("thread/compact/start") == 1
         assert "turn/start" not in fake["calls"]

@@ -6,6 +6,7 @@ const props = defineProps<{
   startedAt?: number | null
   syncedAt: number
   attention: boolean
+  compacting: boolean
   replying: boolean
   online: boolean
 }>()
@@ -17,6 +18,7 @@ const status = computed(() => {
   if (!props.online) return '同步失败'
   if (!props.syncedAt) return '正在同步…'
   if (delayed.value) return '同步延迟'
+  if (props.compacting) return '正在压缩上下文'
   if (props.attention) return '等待你处理'
   return props.replying ? '正在回复' : '运行中'
 })

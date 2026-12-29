@@ -641,6 +641,15 @@ def create_app(cfg: Settings):
                 rpc, tid, cursor, files_for(root, tid), t.get("path")
             )
             if not cursor:
+                run = active.get(tid)
+                preview = run.message if run else None
+                if (
+                    preview
+                    and preview.get("compacting")
+                    and summary["turn"]
+                    and preview["id"].startswith(summary["turn"] + "/")
+                ):
+                    summary["autoCompacting"] = True
                 if cfg.write:
                     if tid in compactions:
                         summary["compact"] = compactions[tid]
@@ -963,6 +972,14 @@ def create_app(cfg: Settings):
             )
         return await asyncio.to_thread(rollout.context_usage, t)
 
+    def finish_compact(tid, status):
+        # The settings panel or the HTTP request can outlive one another.
+        # Let a fresh read recover the result for either kind of request.
+        del compactions[tid]
+        compact_results[tid] = (status, time.monotonic() + 60)
+        if len(compact_results) > 128:
+            compact_results.popitem(last=False)
+
     async def compact_when_idle(tid, cwd):
         status = "failed"
         try:
@@ -996,10 +1013,7 @@ def create_app(cfg: Settings):
             LOG.warning("Queued compaction error %s", type(exc).__name__)
             status = "unknown"
         finally:
-            del compactions[tid]
-            compact_results[tid] = (status, time.monotonic() + 60)
-            if len(compact_results) > 128:
-                compact_results.popitem(last=False)
+            finish_compact(tid, status)
 
     @app.post("/api/compact")
     async def compact(p: TurnTarget):
@@ -1026,10 +1040,12 @@ def create_app(cfg: Settings):
                     task.add_done_callback(jobs.discard)
                     return {"status": "queued"}
                 compactions[tid] = "running"
+            status = "unknown"
             try:
-                return {"status": await bridge.compact_result(rpc, tid, p.turn)}
+                status = await bridge.compact_result(rpc, tid, p.turn)
+                return {"status": status}
             finally:
-                del compactions[tid]
+                finish_compact(tid, status)
 
     @app.post("/api/stop")
     async def stop(p: TurnTarget):
