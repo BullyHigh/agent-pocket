@@ -15,8 +15,7 @@ const emit = defineEmits<{
   apply: [choice?: ModelChoice]
 }>()
 const options = ref<ModelOption[]>([])
-const model = ref(props.override?.model || props.model || '')
-const effort = ref(props.override?.effort || props.effort || '')
+const model = computed(() => props.override?.model || props.model)
 const query = ref('')
 const loading = ref(false)
 const failed = ref(false)
@@ -28,16 +27,19 @@ const matches = computed(() =>
       .includes(query.value.toLowerCase().trim()),
   ),
 )
-function select(m: ModelOption) {
-  model.value = m.id
-  if (!m.efforts.includes(effort.value)) effort.value = m.defaultEffort
+function effortFor(m: ModelOption) {
+  const current = props.override?.effort || props.effort
+  if (current && m.efforts.includes(current)) return current
+  return m.efforts.includes(m.defaultEffort) ? m.defaultEffort : m.efforts[0]
+}
+function select(m: ModelOption, effort = effortFor(m)) {
+  emit('apply', { model: m.id, effort })
 }
 async function load() {
   loading.value = true
   failed.value = false
   try {
     options.value = await props.load()
-    if (selected.value) select(selected.value)
   } catch (e) {
     if (e instanceof ApiError && [401, 403].includes(e.code)) emit('denied', e)
     failed.value = true
@@ -67,6 +69,7 @@ onMounted(load)
         :key="m.id"
         class="model-row"
         :aria-pressed="model === m.id"
+        :disabled="!m.efforts.length"
         @click="select(m)"
       >
         {{ m.name }} <Check v-if="model === m.id" />
@@ -75,7 +78,12 @@ onMounted(load)
     <div class="effort">
       <span>推理强度</span>
       <label
-        ><select v-model="effort" aria-label="推理强度" :disabled="!selected">
+        ><select
+          :value="selected && effortFor(selected)"
+          aria-label="推理强度"
+          :disabled="!selected?.efforts.length"
+          @change="selected && select(selected, ($event.target as HTMLSelectElement).value)"
+        >
           <option
             v-for="level in selected?.efforts"
             :key="level"
@@ -88,15 +96,7 @@ onMounted(load)
     </div>
     <div class="actions">
       <button @click="emit('apply')">沿用原配置</button>
-      <button
-        class="primary"
-        :disabled="
-          !selected?.efforts.includes(effort) || !matches.includes(selected)
-        "
-        @click="emit('apply', { model, effort })"
-      >
-        下次发送生效
-      </button>
+      <small>下次普通发送时生效</small>
     </div>
   </BottomSheet>
 </template>
@@ -139,7 +139,10 @@ section {
   text-transform: capitalize;
   min-width: 90px;
 }
+.actions small {
+  color: var(--muted);
+}
 .actions {
-  padding: 5px 0 10px;
+  padding-block: 5px 10px;
 }
 </style>

@@ -482,8 +482,10 @@ try {
   await snapshot('models')
   await page.getByLabel('搜索模型').fill('sol')
   await page.getByText('GPT-6.2-Sol', { exact: true }).click()
+  await page.getByRole('dialog').waitFor({ state: 'hidden' })
+  assert.match(await models.innerText(), /6.2-sol.*high/is)
+  await models.locator('span').click()
   await page.getByLabel('推理强度', { exact: true }).selectOption('low')
-  await page.getByText('下次发送生效').click()
   await page.getByRole('dialog').waitFor({ state: 'hidden' })
   await page.getByLabel('本机权限 · 工作区写入').tap()
   await page.getByRole('button', { name: /只读/ }).tap()
@@ -590,8 +592,10 @@ try {
   // A pending selection in the source thread takes precedence over its last turn.
   await models.click()
   await page.getByText('GPT-6.1-Terra', { exact: true }).click()
+  await page.getByRole('dialog').waitFor({ state: 'hidden' })
+  await models.click()
   await page.getByLabel('推理强度', { exact: true }).selectOption('medium')
-  await page.getByText('下次发送生效').click()
+  await page.getByRole('dialog').waitFor({ state: 'hidden' })
   await page.locator('.permission').click()
   await page.getByRole('button', { name: /^请求审批/ }).click()
   await page.getByLabel('关闭权限模式').click()
@@ -711,6 +715,7 @@ try {
   const queueCompact = manage.getByLabel('压缩上下文 /compact')
   await queueCompact.click()
   await queueCompact.getByLabel('等待送达').waitFor()
+  assert.equal(await manage.getByText(/正在压缩上下文/).count(), 0)
   releaseQueuedCompact()
   await manage.getByText('压缩已排队').waitFor()
   assert.ok(await queueCompact.isDisabled())
@@ -1287,7 +1292,7 @@ try {
   idle.setDefaultTimeout(5000)
   await idle.clock.install()
   const counts = { config: 0, read: 0, usage: 0, models: 0, list: 0 }
-  const resting = { id: targetId, title: '空闲会话', project: 'sample', state: 'completed' }
+  const resting = { id: targetId, title: '空闲会话', project: 'sample', state: 'completed', model: 'prior', effort: 'high' }
   let compactions = 0, releaseCompact
   const holdCompact = new Promise((resolve) => { releaseCompact = resolve })
   let refreshUsage
@@ -1304,7 +1309,7 @@ try {
       assert.deepEqual(r.request().postDataJSON(), { id: targetId, turn: 'original' })
       compactions++
       await holdCompact
-      resting.latest = 'compacted'
+      Object.assign(resting, { state: 'completed', turn: undefined, compact: 'completed' })
       return r.fulfill({ json: { status: 'completed' } })
     }
     if (path === '/api/send') throw new Error('Compaction must not send a chat message')
@@ -1400,7 +1405,9 @@ try {
   await openPanel('模型与推理强度')
   await idle.locator('.model-row').waitFor()
   assert.equal(counts.models, 2)
-  await hidePanel('模型与推理强度')
+  await idle.locator('.model-row').click()
+  await idle.getByRole('dialog').waitFor({ state: 'hidden' })
+  assert.match(await idle.locator('.model-trigger').innerText(), /model.*low/is)
   resting.latest = 'original'
   resting.sandbox = 'workspaceWrite'
   const contextDraft = idle.getByLabel('消息', { exact: true })
@@ -1410,19 +1417,29 @@ try {
   await idle.getByText('剩余 200K / 500K tokens').waitFor()
   const compactButton = idle.getByLabel('压缩上下文 /compact')
   await compactButton.click()
-  await idle.getByText('压缩中…').waitFor()
+  const compactProgress = idle.getByRole('dialog').getByRole('status').filter({ hasText: '正在压缩上下文' })
+  await compactProgress.waitFor()
   assert.ok(await compactButton.isDisabled())
+  if (process.env.SHOTS)
+    await idle.screenshot({ path: process.env.SHOTS + '/compact-settings.png' })
   await hidePanel('配置')
+  await idle.locator('.working').getByText(/正在压缩上下文/).waitFor()
   assert.equal(await contextDraft.inputValue(), '还没写完')
+  Object.assign(resting, { latest: 'compacted', state: 'active', turn: 'compacted', compact: 'running' })
+  await idle.clock.fastForward(3100)
   await openPanel('配置')
+  await compactProgress.waitFor()
   assert.ok(await compactButton.isDisabled())
   releaseCompact()
   await idle.getByText('剩余 495K / 500K tokens').waitFor()
+  await idle.getByRole('status').filter({ hasText: '上下文已压缩' }).waitFor()
+  await compactProgress.waitFor({ state: 'hidden' })
   await idle.getByText('已用 1%').waitFor()
   assert.equal(compactions, 1)
   await hidePanel('配置')
   assert.equal(await contextDraft.inputValue(), '还没写完')
   await idle.locator('.working').waitFor({ state: 'hidden' })
+  delete resting.compact
   // A successful send can still be followed by a failed model request.
   const idleSend = idle.getByLabel('发送', { exact: true })
   let attempt = 0
@@ -1455,7 +1472,11 @@ try {
   await idle.clock.fastForward(3500)
   await idle.getByRole('alert').filter({ hasText: '未自动重发' }).waitFor()
   assert.equal(attempt, 1)
-  Object.assign(resting, { state: 'completed', turn: undefined })
+  Object.assign(resting, { latest: 'new', turn: 'new', state: 'active', replyError: undefined, autoCompacting: true })
+  await toggle(false)
+  await idle.locator('.working').getByText(/正在压缩上下文/).waitFor()
+  await idle.getByRole('alert').waitFor({ state: 'hidden' })
+  Object.assign(resting, { state: 'completed', turn: undefined, autoCompacting: undefined })
   await toggle(false)
   await idle.locator('.working').waitFor({ state: 'hidden' })
   await compose.fill('断线时保留')
@@ -1836,6 +1857,22 @@ try {
   console.log(
     'Collapsed activities, on-demand command, live completion and long output OK',
   )
+  const compactPreview = {
+    id: 'turn/compact', role: 'activity', text: '压缩上下文',
+    compacting: true, status: 'inProgress',
+  }
+  live.send(JSON.stringify(compactPreview))
+  await real.locator('.working').getByText(/正在压缩上下文/).waitFor()
+  assert.ok(await real.getByLabel('停止', { exact: true }).isEnabled())
+  if (process.env.SHOTS)
+    await real.screenshot({ path: process.env.SHOTS + '/compacting.png' })
+  live.send(JSON.stringify({ ...compactPreview, compacting: false, status: 'completed' }))
+  await real.locator('.working').getByText(/运行中/).waitFor()
+  // Recover when the socket misses the completion but polling still works.
+  live.send(JSON.stringify({ ...compactPreview, id: 'turn/compact2' }))
+  await real.locator('.working').getByText(/正在压缩上下文/).waitFor()
+  await real.clock.fastForward(3000)
+  await real.locator('.working').getByText(/运行中/).waitFor()
   live.send(JSON.stringify({
     cursor: 'first', item: { id: 'turn/m', role: 'assistant', text: '部分' },
   }))
