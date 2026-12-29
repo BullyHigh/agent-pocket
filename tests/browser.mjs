@@ -81,6 +81,7 @@ try {
   )
   const replyCopies = page.locator('article').getByLabel('复制回复', { exact: true })
   assert.equal(await replyCopies.count(), 4)
+  assert.equal(await page.locator('article time').count(), 4)
   assert.equal(await page.locator('article').filter({ hasText: '查到重复的原因了' })
     .getByLabel('复制回复').count(), 0)
   await replyCopies.last().tap()
@@ -360,14 +361,24 @@ try {
       .locator('.feed')
       .evaluate((el) => el.scrollWidth <= el.clientWidth),
   )
-  // The icon shares the final line even on narrow screens and fenced code.
-  assert.ok(await page.locator('.reply-copy').evaluateAll((buttons) =>
-    buttons.length > 0 && buttons.every((button) => {
-      const icon = button.querySelector('svg').getBoundingClientRect()
-      const last = button.previousElementSibling.lastElementChild.getBoundingClientRect()
+  // Time and copy share the final line even on narrow screens and fenced code.
+  assert.ok(await page.locator('.reply-meta').evaluateAll((groups) =>
+    groups.length > 0 && groups.every((group) => {
+      const time = group.querySelector('time').getBoundingClientRect()
+      const icon = group.querySelector('svg').getBoundingClientRect()
+      const button = group.querySelector('button').getBoundingClientRect()
+      const edge = group.parentElement.getBoundingClientRect().right
+      const block = group.previousElementSibling.lastElementChild
+      const range = document.createRange()
+      range.selectNodeContents(block)
+      const last = block.matches('p')
+        ? [...range.getClientRects()].at(-1)
+        : block.getBoundingClientRect()
       const center = icon.y + icon.height / 2
       return center >= last.top && center <= last.bottom &&
-        last.right <= icon.left && icon.right <= innerWidth
+        Math.abs(time.y + time.height / 2 - center) < 1 &&
+        last.right <= time.left && time.right <= icon.left &&
+        button.left <= edge && edge <= button.right && icon.right <= innerWidth
     }),
   ))
   await page.getByLabel('配置', { exact: true }).click()
@@ -1924,6 +1935,7 @@ try {
       role: 'assistant',
       phase: 'final_answer',
       text: '完整回复',
+      completedAtMs: await real.evaluate(() => new Date(2026, 0, 2, 9, 5).getTime()),
       agentReports: ['one', 'two'].map(id => ({
         id: 'turn/report/' + id, role: 'activity', text: '任务 ' + id,
         agentId: 'report/' + id, status: 'completed',
@@ -1948,7 +1960,9 @@ try {
   )
   await real.getByText('新轮次部分回复').waitFor()
   assert.equal(await real.getByLabel('复制回复').count(), 1)
-  await real.locator('article').filter({ hasText: '完整回复' }).getByLabel('复制回复').waitFor()
+  const completedReply = real.locator('article').filter({ hasText: '完整回复' })
+  await completedReply.getByLabel('复制回复').waitFor()
+  assert.equal(await completedReply.locator('time').innerText(), '09:05')
   await real.locator('.working').getByText(/正在回复 · 1 分/).waitFor()
   assert.equal(await real.getByText('完整回复').count(), 1)
   assert.equal(await real.getByText('迟到的旧回复').count(), 0)

@@ -820,6 +820,9 @@ def _agent_message(item_id: str, item: dict) -> dict:
     phase = item.get("phase")
     if isinstance(phase, str) and phase:
         result["phase"] = phase
+    completed = item.get("completedAtMs")
+    if type(completed) is int and 0 < completed <= 8_640_000_000_000_000:
+        result["completedAtMs"] = completed
     # Async questions also carry a plain-text transcript for search and older
     # clients. They are messages, not pending requestUserInput RPCs.
     questions = item.get("questions")

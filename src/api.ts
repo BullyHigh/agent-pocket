@@ -176,6 +176,7 @@ export interface Message {
   questions?: Question[]
   replies?: QuestionReply[]
   phase?: string
+  completedAtMs?: number
   compacting?: boolean
   status?: 'inProgress' | 'completed' | 'failed' | 'declined'
 }

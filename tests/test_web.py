@@ -1208,16 +1208,23 @@ def test_history_pagination_and_legacy_fallback():
     rpc = AsyncMock()
     rpc.call.side_effect = [
         {
-            "data": [{"turnId": "t", "item": last}, {"turnId": "t", "item": first}],
+            "data": [
+                {"turnId": "t", "item": last, "completedAtMs": 1700000000000},
+                {"turnId": "t", "item": first},
+            ],
             "nextCursor": "older",
         },
         {"data": []},
         bridge.RpcError("thread/items/list", -32601),
-        {"data": [{"id": "t", "items": [first, last]}], "nextCursor": "past"},
+        {
+            "data": [{"id": "t", "items": [first, last], "completedAt": 1700000000}],
+            "nextCursor": "past",
+        },
         {"data": []},
     ]
     page = asyncio.run(bridge.history(rpc, ID, ""))
     assert [m["text"] for m in page["items"]] == ["代发原文", "已收到"]
+    assert page["items"][1]["completedAtMs"] == 1700000000000
     asyncio.run(bridge.history(rpc, ID, page["next"]))
     assert rpc.call.call_args.kwargs["cursor"] == "older"
     legacy = asyncio.run(bridge.history(rpc, ID, ""))

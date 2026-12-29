@@ -1833,16 +1833,20 @@ onBeforeUnmount(() => {
               @answer="answerQuestion(m, $event)"
             />
             <Attachments :message="m" :thread="id" :reply="!m.questions?.length">
-              <button
-                v-if="finalReplies.has(m.id)"
-                class="reply-copy"
-                :aria-label="copiedReply === m.id ? '已复制回复' : '复制回复'"
-                title="复制完整回复"
-                @click="copyReply(m)"
-              >
-                <Check v-if="copiedReply === m.id" />
-                <Copy v-else />
-              </button>
+              <div v-if="finalReplies.has(m.id)" class="reply-meta">
+                <time v-if="m.completedAtMs" :title="new Date(m.completedAtMs).toLocaleString()">
+                  {{ new Date(m.completedAtMs).toTimeString().slice(0, 5) }}
+                </time>
+                <button
+                  class="reply-copy"
+                  :aria-label="copiedReply === m.id ? '已复制回复' : '复制回复'"
+                  title="复制完整回复"
+                  @click="copyReply(m)"
+                >
+                  <Check v-if="copiedReply === m.id" />
+                  <Copy v-else />
+                </button>
+              </div>
             </Attachments>
             <ActivityGroup
               v-if="m.agentReports?.length"

@@ -103,7 +103,10 @@ for (const [n, [, question, answer]] of rows.entries())
       status: 'completed',
       detail: ['CitySearch.vue', 'notes.ts', 'export.ts'][n % projects.length],
     },
-    { id: 'r', role: 'assistant', phase: 'final_answer', text: answer },
+    {
+      id: 'r', role: 'assistant', phase: 'final_answer', text: answer,
+      completedAtMs: (threads[n].updated - (n === 0 ? 900 : 0)) * 1000,
+    },
   ]
 // A longer example for trying out navigation, search and mixed content on a phone.
 messages[0].push(
@@ -129,6 +132,7 @@ messages[0].push(
     id: 'r2',
     role: 'assistant',
     phase: 'final_answer',
+    completedAtMs: (threads[0].updated - 600) * 1000,
     text: '已按城市编号去重。点「清空」只会清除最近搜索，不影响收藏。',
   },
   {
@@ -140,6 +144,7 @@ messages[0].push(
     id: 'r3',
     role: 'assistant',
     phase: 'final_answer',
+    completedAtMs: (threads[0].updated - 300) * 1000,
     text: '搜索结果会附上所属地区。比如搜「长乐」时，会显示区县和上级城市，选择后按各自的编号保存。',
   },
   { id: 'q4', role: 'user', text: '再跑一下搜索相关的测试，把结果列给我。' },
@@ -162,6 +167,7 @@ messages[0].push(
     id: 'r4',
     role: 'assistant',
     phase: 'final_answer',
+    completedAtMs: threads[0].updated * 1000,
     text: '**8 项测试全部通过**\n\n| 场景 | 通过 |\n| --- | --- |\n| 去重和排序 | 4 |\n| 数量上限 | 2 |\n| 清空与收藏 | 2 |\n\n可以单独运行城市搜索测试。\n\n```bash\nnpm test -- city-search\n```',
   },
 )
@@ -365,6 +371,7 @@ export const preview: Client = {
       listeners.get(id)?.(copy(msg))
       if (msg.text === answer) {
         msg.phase = 'final_answer'
+        msg.completedAtMs = Date.now()
         messages[id].push(msg)
         t.state = 'completed'
         delete t.turn
