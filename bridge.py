@@ -190,6 +190,21 @@ async def latest(rpc, tid):
     return next(iter(turns["data"]), None)
 
 
+def _history_item(item, entry):
+    # Item pages can record completion on the envelope. Legacy turn pages
+    # only have a turn completion time (in seconds) for the final reply.
+    if item.get("type") != "agentMessage" or item.get("completedAtMs") is not None:
+        return item
+    completed = entry.get("completedAtMs")
+    if (
+        completed is None
+        and item.get("phase") in (None, "final_answer")
+        and type(entry.get("completedAt")) is int
+    ):
+        completed = entry["completedAt"] * 1000
+    return dict(item, completedAtMs=completed) if completed is not None else item
+
+
 async def _items(rpc, tid, cursor, turn=None):
     params = {"threadId": tid, "sortDirection": "desc"}
     if cursor:
@@ -203,7 +218,9 @@ async def _items(rpc, tid, cursor, turn=None):
             r = await rpc.call(
                 "thread/items/list", **params, **scope, limit=45, deferImages=True
             )
-            entries = [(e["turnId"], e["item"]) for e in reversed(r["data"])]
+            entries = [
+                (e["turnId"], _history_item(e["item"], e)) for e in reversed(r["data"])
+            ]
         except RpcError as exc:
             if cursor or exc.code not in (-32601, -32600):
                 raise
@@ -237,7 +254,11 @@ async def _items(rpc, tid, cursor, turn=None):
         return [], "t:" + token if token else None
     if legacy:
         r = await rpc.call("thread/turns/list", **params, limit=2, itemsView="full")
-        entries = [(t["id"], item) for t in reversed(r["data"]) for item in t["items"]]
+        entries = [
+            (t["id"], _history_item(item, t))
+            for t in reversed(r["data"])
+            for item in t["items"]
+        ]
     token = r.get("nextCursor")
     return entries, (("t:" if legacy else "i:") + token) if token else None
 

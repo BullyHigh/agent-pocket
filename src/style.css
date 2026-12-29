@@ -435,15 +435,29 @@ article {
 }
 .reply-body {
   position: relative;
+  --reply-space: 28px;
 }
-/* Only the final block needs room for the copy target. */
-.reply-body:has(.reply-copy) .markdown > :last-child {
-  margin-inline-end: 28px;
+.reply-body:has(.reply-meta time) {
+  --reply-space: 68px;
 }
-.reply-copy {
+/* Keep the space with the last word so earlier lines can use the full width. */
+.reply-body:has(.reply-meta) .markdown > p:last-child::after {
+  content: '\2060';
+  padding-inline-end: var(--reply-space);
+}
+.reply-body:has(.reply-meta) .markdown > :last-child:not(p) {
+  margin-inline-end: var(--reply-space);
+}
+.reply-meta {
   position: absolute;
   right: -5px;
   bottom: calc(0.5lh - 15px);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+}
+.reply-copy {
   width: 30px;
   height: 30px;
   display: grid;

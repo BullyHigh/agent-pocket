@@ -48,12 +48,19 @@ def test_user_message_extracts_text_only():
 
 def test_agent_message_phase_is_optional():
     assert project_item(
-        {"id": "a1", "type": "agentMessage", "text": "好了", "phase": "final_answer"}
+        {
+            "id": "a1",
+            "type": "agentMessage",
+            "text": "好了",
+            "phase": "final_answer",
+            "completedAtMs": 1700000000123,
+        }
     ) == {
         "id": "a1",
         "role": "assistant",
         "text": "好了",
         "phase": "final_answer",
+        "completedAtMs": 1700000000123,
     }
     assert project_item({"id": "a2", "type": "agentMessage", "text": "稍等"}) == {
         "id": "a2",
