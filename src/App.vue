@@ -247,9 +247,8 @@ async function trashDirectory(target: TrashTarget) {
   }
   return result
 }
-function applyChoice(value?: ModelChoice) {
-  if (value) choices.value[id.value] = value
-  else delete choices.value[id.value]
+function applyChoice(value: ModelChoice) {
+  choices.value[id.value] = value
   closeSheet()
 }
 async function locate(message: string) {
