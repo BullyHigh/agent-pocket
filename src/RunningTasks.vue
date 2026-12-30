@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ChevronDown, ChevronRight, Terminal } from 'lucide-vue-next'
+import { ChevronDown, ChevronRight, MessageSquare, Terminal } from 'lucide-vue-next'
 import { AgentIcon } from './AgentIcon'
 import { useRunClock } from './runClock'
 import type { RunningTask } from './api'
 
-const props = defineProps<{ tasks: RunningTask[]; syncedAt: number }>()
-const emit = defineEmits<{ agent: [id: string, turn?: string] }>()
+const props = defineProps<{
+  tasks: RunningTask[]
+  syncedAt: number
+  side?: 'idle' | 'running' | 'unread'
+}>()
+const emit = defineEmits<{ agent: [id: string, turn?: string]; side: [] }>()
 const groups = computed(() =>
   [
     { agent: false, label: 'Bash', icon: Terminal },
@@ -46,7 +50,7 @@ function duration(task: RunningTask) {
 }
 </script>
 <template>
-  <div v-if="groups.length" class="tasks" :class="{ card: selected }">
+  <div v-if="groups.length || side" class="tasks" :class="{ card: selected }">
     <div class="controls">
       <button
         v-for="group in groups"
@@ -56,6 +60,11 @@ function duration(task: RunningTask) {
       >
         <component :is="group.icon" :size="15" />{{ group.label }}
         <i aria-hidden="true"></i>{{ group.entries.length }}
+      </button>
+      <button v-if="side" aria-haspopup="dialog" @click="emit('side')">
+        <MessageSquare :size="15" />侧栏提问
+        <i v-if="side === 'running'" role="img" aria-label="正在回复"></i>
+        <i v-if="side === 'unread'" role="img" aria-label="有新回复" class="unread"></i>
       </button>
       <button
         v-if="selected"
@@ -109,6 +118,7 @@ function duration(task: RunningTask) {
 }
 .controls {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 .tasks:not(.card) button,
@@ -131,6 +141,9 @@ function duration(task: RunningTask) {
   min-height: 30px;
   padding: 2px 9px;
 }
+.controls button:not(.collapse) svg {
+  color: var(--accent);
+}
 .card .controls button {
   color: var(--muted);
   padding: 0 5px;
@@ -152,7 +165,7 @@ i {
   background: #3082ee;
 }
 @media (prefers-reduced-motion: no-preference) {
-  i {
+  i:not(.unread) {
     animation: breathe 2.2s ease-in-out infinite;
   }
 }

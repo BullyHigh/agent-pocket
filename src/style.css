@@ -833,9 +833,39 @@ footer > small {
   flex: 1;
 }
 .attach {
-  padding: 3px 5px 3px 1px;
-  min-height: 26px;
+  /* Use the composer's inset for taps without growing the first row. */
+  flex: none;
+  justify-content: center;
+  width: 40px;
+  height: 32px;
+  margin: -3px 0 -3px -8px;
+  padding: 0;
   color: var(--muted);
+}
+.attach svg {
+  width: 20px;
+  height: 20px;
+  stroke-width: 2.2;
+}
+.add-options {
+  padding-bottom: 10px;
+}
+.add-options button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  min-height: 46px;
+  border-radius: 8px;
+  font-size: 15px;
+}
+.add-options button:enabled:hover {
+  background: var(--selected);
+}
+.add-options small {
+  color: var(--muted);
+  margin-left: auto;
 }
 .picked {
   gap: 4px;

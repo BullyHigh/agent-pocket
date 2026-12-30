@@ -39,6 +39,7 @@ COMPACT_POLL_SECONDS = 3
 LOG = logging.getLogger("codexweb")
 ROOT = Path(__file__).resolve().parent
 CLI_ICON = Path.home() / ".config/agent-pocket/codex.png"
+STREAMS = Path.home() / ".local/share/codex-web/streams"
 RPC_ERRORS = (
     bridge.RpcError,
     WebSocketException,
@@ -253,8 +254,12 @@ class Run:
     ready: asyncio.Future
     fingerprint: bytes
     created: float = field(default_factory=time.monotonic)
-    message: dict | None = None
     done: bool = False
+
+
+@dataclass
+class Preview:
+    message: dict | None = None
 
     # One prefix generation per uninterrupted, append-only assistant message.
     # Keep no replay log: the latest snapshot already contains all missed text.
@@ -288,6 +293,23 @@ def digest(value):
     return hashlib.sha256(
         json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def stream_marker(cfg, tid, turn, cwd):
+    return STREAMS / digest([cfg.origin, cfg.serve_login or cfg.email, tid, turn, cwd])
+
+
+def mark_stream(marker, running):
+    # An empty, turn-specific file survives losing the submitting connection.
+    # Never let a cache failure change the result of a successful turn/start.
+    try:
+        if running:
+            marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            marker.touch(mode=0o600)
+        else:
+            marker.unlink(missing_ok=True)
+    except OSError:
+        LOG.warning("Could not update Codex stream marker")
 
 
 class PageVersions:
@@ -411,7 +433,7 @@ def create_app(cfg: Settings):
         if len(inserts) > 128:
             inserts.popitem(last=False)
 
-    active: dict[str, Run] = {}
+    active: dict[str, Preview] = {}
     network = NetworkChecks(cfg.write and os.getenv("AGENT_POCKET_NETWORK_SOCKET"))
     compactions: dict[str, str] = {}
     compact_results = OrderedDict()
@@ -466,6 +488,7 @@ def create_app(cfg: Settings):
             ),
             "writable": cfg.write,
             "canSetPermissions": cfg.write,
+            "canSideChat": cfg.write,
             "hasCliIcon": CLI_ICON.is_file(),
             "scope": scope,
             "canCreateProject": can_create,
@@ -636,6 +659,8 @@ def create_app(cfg: Settings):
             )
             turn = await bridge.latest(rpc, tid)
             summary = bridge.describe(t, cfg.projects, turn)
+            if not cursor:
+                restore_stream(t, turn)
             root = Path(t["cwd"])
             data = await bridge.history(
                 rpc, tid, cursor, files_for(root, tid), t.get("path")
@@ -766,6 +791,7 @@ def create_app(cfg: Settings):
     async def perform(p, run):
         created = []
         tid = None
+        preview = Preview()
         failure = None
         try:
             # Codex gates thread/start's projectId behind the experimental API.
@@ -794,9 +820,11 @@ def create_app(cfg: Settings):
                         project_id,
                         all_chats=cfg.all_chats,
                     )
-                    active[tid] = run
+                    active[tid] = preview
                     network.by_thread.pop(tid, None)
                     inbox = inboxes[tid, turn] = Inbox(turn)
+                    marker = stream_marker(cfg, tid, turn, cwd)
+                    await asyncio.to_thread(mark_stream, marker, True)
                     await asyncio.to_thread(
                         permissions.remember,
                         tid,
@@ -812,7 +840,7 @@ def create_app(cfg: Settings):
                     rpc,
                     tid,
                     turn,
-                    run.publish,
+                    preview.publish,
                     inbox,
                     scope=files_for(Path(cwd), tid),
                     path=path,
@@ -820,6 +848,7 @@ def create_app(cfg: Settings):
                     if network.path and rpc.turn_provider == "openai"
                     else None,
                 )
+                await asyncio.to_thread(mark_stream, marker, False)
         except HTTPException as exc:
             run.ready.set_result((exc.status_code, {"detail": exc.detail}))
         except RPC_ERRORS as exc:
@@ -848,10 +877,9 @@ def create_app(cfg: Settings):
                         },
                     )
                 )
-            if tid and active.get(tid) is run:
+            if tid and active.get(tid) is preview:
                 del active[tid]
                 inboxes.pop((tid, turn)).close()
-            run.message = None
             run.done = True
 
     @app.post("/api/send")
@@ -912,14 +940,55 @@ def create_app(cfg: Settings):
             turn = await bridge.latest(rpc, tid)
             if not turn or turn["status"] != "inProgress" or turn["id"] != p.turn:
                 raise HTTPException(409, "轮次已变化，请刷新会话。")
+            restore_stream(t, turn)
         return t
 
-    async def join_pending(t, inbox):
-        # Only rejoin a running desktop turn after an explicit tap. Never resume
-        # for ordinary reads or override its sandbox, reviewer or approval policy.
+    def restore_stream(t, turn):
+        # Only reconnect our own submission. Browsing a desktop turn must not
+        # subscribe to its approval requests or resume an unloaded thread.
+        tid = t["id"]
+        if (
+            not cfg.write
+            or tid in active
+            or t["status"]["type"] != "active"
+            or not turn
+            or turn["status"] != "inProgress"
+            or (tid, turn["id"]) in inboxes
+        ):
+            return
+        marker = stream_marker(cfg, tid, turn["id"], t["cwd"])
+        try:
+            if not marker.is_file():
+                return
+        except OSError:
+            return
+        # Reserve both slots before yielding to another tab or a simultaneous GET.
+        preview = active[tid] = Preview()
+        inbox = inboxes[tid, turn["id"]] = Inbox(turn["id"])
+        task = asyncio.create_task(join_pending(t, inbox, preview, marker))
+        jobs.add(task)
+        task.add_done_callback(jobs.discard)
+
+    async def join_pending(t, inbox, preview=None, marker=None):
         tid = t["id"]
         try:
             async with bridge.connect() as rpc:
+                if preview:
+                    current = await bridge.inspect_thread(
+                        rpc, tid, cfg.projects, all_chats=cfg.all_chats
+                    )
+                    if (
+                        current["status"]["type"] != "active"
+                        or current["cwd"] != t["cwd"]
+                    ):
+                        return
+                    recent = await bridge.latest(rpc, tid)
+                    if (
+                        not recent
+                        or recent["id"] != inbox.turn
+                        or recent["status"] != "inProgress"
+                    ):
+                        return
                 result = await rpc.call(
                     "thread/resume", threadId=tid, excludeTurns=True
                 )
@@ -927,10 +996,22 @@ def create_app(cfg: Settings):
                     return
                 turn = await bridge.latest(rpc, tid)
                 if turn and turn["id"] == inbox.turn and turn["status"] == "inProgress":
-                    await bridge.stream(rpc, tid, inbox.turn, lambda _: None, inbox)
-        except RPC_ERRORS as exc:
-            LOG.warning("Codex approval stream error %s", type(exc).__name__)
+                    await bridge.stream(
+                        rpc,
+                        tid,
+                        inbox.turn,
+                        preview.publish if preview else lambda _: None,
+                        inbox,
+                        scope=files_for(Path(t["cwd"]), tid) if preview else None,
+                        path=t.get("path"),
+                    )
+                    if marker:
+                        await asyncio.to_thread(mark_stream, marker, False)
+        except (HTTPException, *RPC_ERRORS) as exc:
+            LOG.warning("Codex rejoin error %s", type(exc).__name__)
         finally:
+            if preview and active.get(tid) is preview:
+                del active[tid]
             inbox.close()
             inboxes.pop((tid, inbox.turn), None)
 
@@ -1060,6 +1141,84 @@ def create_app(cfg: Settings):
             await rpc.call("turn/interrupt", threadId=tid, turnId=p.turn)
         return {"requested": True}
 
+    async def side_session(ws, rpc, tid):
+        # One socket owns one ephemeral fork. The browser only supplies text,
+        # never the destination of turn/start or turn/interrupt.
+        side = None
+        await ws.send_json({"ready": True})
+        while True:
+            frame = await ws.receive_text()
+            if frame == "":
+                # A stop tap can arrive just after completion.
+                continue
+            # The public listener limits incoming WebSocket messages to 2 KiB.
+            text = ""
+            while frame.startswith("+") and len(text) <= 100000:
+                text += frame[1:]
+                frame = await ws.receive_text()
+            text += frame[1:]
+            if not frame.startswith("=") or not text.strip() or len(text) > 100000:
+                raise HTTPException(400, "请输入 1 至 100000 个字符。")
+            parent = await bridge.inspect_thread(
+                rpc, tid, cfg.projects, all_chats=cfg.all_chats
+            )
+            if side is None:
+                side = await bridge.fork_side_chat(rpc, parent)
+                cwd = parent["cwd"]
+            elif parent["cwd"] != cwd:
+                raise HTTPException(409, "主对话目录已变化，请重新打开侧问。")
+            started = await rpc.call(
+                "turn/start", threadId=side, input=[{"type": "text", "text": text}]
+            )
+            turn = started["turn"]["id"]
+            reply = asyncio.create_task(
+                bridge.side_reply(rpc, side, turn, ws.send_json)
+            )
+            incoming = asyncio.create_task(ws.receive())
+            finished = False
+            try:
+                await asyncio.wait(
+                    (reply, incoming), return_when=asyncio.FIRST_COMPLETED
+                )
+                if reply.done():
+                    error = reply.result()
+                    finished = True
+                elif incoming.result().get("text") == "":
+                    error = "侧问已停止。"
+                else:
+                    return
+            finally:
+                incoming.cancel()
+                reply.cancel()
+                await asyncio.gather(incoming, reply, return_exceptions=True)
+                if not finished:
+                    await rpc.call("turn/interrupt", threadId=side, turnId=turn)
+            await ws.send_json({"done": True, "error": error})
+
+    @app.websocket("/api/live/side/{thread}")
+    async def side_chat(ws: WebSocket, thread: UUID):
+        expiry = await cfg.authorize(ws)
+        if not cfg.write or not expiry:
+            await ws.close(code=1008)
+            return
+        await ws.accept()
+        try:
+            try:
+                async with (
+                    asyncio.timeout(expiry - time.time()),
+                    bridge.connect(experimental=True) as rpc,
+                ):
+                    await side_session(ws, rpc, str(thread))
+            except HTTPException as exc:
+                await ws.send_json({"error": exc.detail})
+            except RPC_ERRORS as exc:
+                await ws.send_json(
+                    {"error": rpc_hint(exc) or "侧问连接失败，请重新打开。"}
+                )
+            await ws.close()
+        except (WebSocketDisconnect, OSError):
+            pass
+
     @app.websocket("/api/live/{thread}")
     async def live(ws: WebSocket, thread: UUID):
         tid = str(thread)
@@ -1069,9 +1228,11 @@ def create_app(cfg: Settings):
             return
         try:
             async with bridge.connect() as rpc:
-                await bridge.inspect_thread(
+                t = await bridge.inspect_thread(
                     rpc, tid, cfg.projects, all_chats=cfg.all_chats
                 )
+                if cfg.write and tid not in active and t["status"]["type"] == "active":
+                    restore_stream(t, await bridge.latest(rpc, tid))
         except (HTTPException, *RPC_ERRORS):
             await ws.close(code=1008)
             return

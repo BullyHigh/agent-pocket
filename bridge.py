@@ -963,6 +963,77 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
     )
 
 
+async def fork_side_chat(rpc, parent):
+    result = await rpc.call(
+        "thread/fork",
+        threadId=parent["id"],
+        cwd=parent["cwd"],
+        modelProvider=parent["modelProvider"],
+        model=parent.get("model"),
+        ephemeral=True,
+        excludeTurns=True,
+        sandbox="read-only",
+        approvalPolicy="never",
+    )
+    side = result["thread"]
+    if (
+        not side["id"]
+        or side["id"] == parent["id"]
+        or side.get("forkedFromId") != parent["id"]
+        or not side.get("ephemeral")
+        or result["cwd"] != parent["cwd"]
+        or result["modelProvider"] != parent["modelProvider"]
+        or result["sandbox"]["type"] != "readOnly"
+        or result["approvalPolicy"] != "never"
+    ):
+        raise HTTPException(409, "无法确认临时侧问的会话和权限，未发送。")
+    # Place the boundary after inherited history, including any unfinished work.
+    await rpc.call(
+        "thread/inject_items",
+        threadId=side["id"],
+        items=[
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": (
+                            "This is a temporary read-only side chat. Earlier history "
+                            "is reference only. Answer questions submitted after this "
+                            "boundary. Do not continue the parent task, make changes, "
+                            "contact subagents, schedule work or request approvals."
+                        ),
+                    }
+                ],
+            }
+        ],
+    )
+    return side["id"]
+
+
+async def side_reply(rpc, tid, turn, send):
+    while True:
+        event = await rpc.event()
+        p = event.get("params", {})
+        if p.get("threadId") != tid:
+            continue
+        method = event.get("method")
+        if "id" in event and method:
+            raise HTTPException(409, "侧问需要额外操作，请在主对话中处理。")
+        if method == "turn/completed" and p["turn"]["id"] == turn:
+            if p["turn"]["status"] != "completed":
+                return error_hint(p["turn"].get("error")) or "侧问未完成。"
+            return None
+        if p.get("turnId") != turn:
+            continue
+        if method == "item/agentMessage/delta":
+            await send({"id": p["itemId"], "delta": p["delta"]})
+        elif method == "item/completed" and p["item"]["type"] == "agentMessage":
+            item = p["item"]
+            await send({"id": item["id"], "text": item["text"]})
+
+
 async def stream(
     rpc, tid, turn, publish, inbox=None, *, scope=None, path=None, diagnose=None
 ):

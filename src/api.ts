@@ -7,6 +7,7 @@ export interface Config {
   unregistered?: Record<string, string>
   writable: boolean
   canSetPermissions?: boolean
+  canSideChat?: boolean
   hasCliIcon?: boolean
   scope: string
 }
