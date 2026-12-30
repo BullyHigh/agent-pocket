@@ -19,6 +19,7 @@ import {
   ShieldQuestion,
   Shield,
   Paperclip,
+  MessageSquarePlus,
   Clock3,
   CircleAlert,
   X,
@@ -30,6 +31,7 @@ import ModelSheet from './ModelSheet.vue'
 import HistoryResults from './HistoryResults.vue'
 import QueueSheet from './QueueSheet.vue'
 import RunningTasks from './RunningTasks.vue'
+import SideChat from './SideChat.vue'
 import ApprovalSheet from './ApprovalSheet.vue'
 import QuestionCard, { type Answer } from './QuestionCard.vue'
 import { answeredForms, answerText, encodeReply } from './questionReplies'
@@ -114,8 +116,34 @@ const questionDrafts = ref<Record<string, Answer[]>>({})
 const questionResults = ref(new Map<string, 'answered' | 'skipped'>())
 const answered = computed(() => answeredForms(items.value, current.value?.inserts))
 type Panel =
-  'threads' | 'model' | 'model-list' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval' | 'permissions'
+  | 'add' | 'side'
+  | 'threads' | 'model' | 'model-list' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval' | 'permissions'
 const sheet = ref<Panel>()
+const canSideChat = computed(() => demo || !!config.value.canSideChat)
+const waitingForSide = computed(() =>
+  !canSideChat.value && !!current.value && (sheet.value === 'add' || sheet.value === 'side'),
+)
+const sideChats = ref<Record<string, 'draft' | 'idle' | 'running' | 'unread'>>({})
+const sideChip = computed(() => {
+  const status = sideChats.value[id.value]
+  return sheet.value === 'side' || status === 'draft' ? undefined : status
+})
+function showSideChat() {
+  sideChats.value[id.value] ??= 'draft'
+  if (sheet.value !== 'add') return showSheet('side')
+  history.replaceState({ panel: 'side' }, '', location.href)
+  sheet.value = 'side'
+}
+function closeSideChat() {
+  delete sideChats.value[id.value]
+  history.replaceState({}, '', location.href)
+  closeSheet()
+}
+function savedPanel() {
+  const panel = history.state?.panel
+  if (panel === 'side' && !sideChats.value[route()]) return
+  return panel
+}
 const savedFont = Number(localStorage.getItem('chat.font'))
 const font = ref([13, 14, 16, 18].includes(savedFont) ? savedFont : 14)
 const expand = ref(localStorage.getItem('chat.expand') === 'true')
@@ -670,6 +698,7 @@ function problem(e: unknown) {
     lastMode.value = sentMode.value = ''
     access.value = {}
     if (denied(e)) {
+      sideChats.value = {}
       restoreDrafts('', [])
       Object.keys(fileDrafts.value).forEach(releaseFiles)
       seen.value = {}
@@ -691,6 +720,7 @@ function problem(e: unknown) {
       config.value = { projects: [], writable: false, scope: '' }
     }
     if (e.code === 404 && id.value) {
+      delete sideChats.value[id.value]
       const stale = id.value
       history.replaceState({}, '', '#/')
       open('')
@@ -1044,6 +1074,12 @@ function go(target: string) {
   open(target)
   if (target === 'new') nextTick(() => input.value?.focus())
 }
+// A new front end can arrive while the previous server finishes active turns.
+watch(waitingForSide, (waiting) => {
+  if (!waiting) return
+  configCheckAt = 0
+  void refreshProjects()
+})
 watch(sheet, (panel, previous) => {
   if (panel === 'permissions' && !canSetPermissions.value) {
     // A tab can outlive a backend upgrade. Retry now instead of waiting for
@@ -1103,7 +1139,7 @@ function open(target: string, options: {
     : current.value?.project
   closeLive()
   generation++
-  sheet.value = history.state?.panel
+  sheet.value = savedPanel()
   selectedAgent.value = history.state?.agent
   jumpTo = ''
   findMessage.value = ''
@@ -1448,6 +1484,7 @@ async function refreshProjects() {
       return
     }
     config.value = updated
+    if (!updated.writable) sideChats.value = {}
     if (project.value && !updated.projects.includes(project.value))
       project.value = ''
     if (chosen.value && !updated.projects.includes(chosen.value))
@@ -1456,6 +1493,8 @@ async function refreshProjects() {
     if (previous !== config.value) return
     configCheckAt = Date.now() + 30_000
     if (denied(e)) problem(e)
+  } finally {
+    if (waitingForSide.value) configCheckAt = Date.now() + 3000
   }
 }
 function resume(event?: Event) {
@@ -1557,7 +1596,7 @@ function pop() {
   if (!config.value.scope) return
   const target = route()
   if (id.value === target) {
-    sheet.value = history.state?.panel
+    sheet.value = savedPanel()
     selectedAgent.value = history.state?.agent
     if (jumpTo) {
       const message = jumpTo
@@ -1938,6 +1977,33 @@ onBeforeUnmount(() => {
       @denied="problem"
       @close="closeSheet()"
     />
+    <BottomSheet v-if="sheet === 'add' && config.writable" title="添加" @close="closeSheet()">
+      <div class="add-options">
+        <button @click="picker?.click(); closeSheet()">
+          <Paperclip />添加文件
+        </button>
+        <button :disabled="!current || newChat" @click="showSideChat">
+          <MessageSquarePlus color="var(--accent)" />侧栏提问
+          <small v-if="newChat">发送首条消息后可用</small>
+          <small v-else-if="!canSideChat">等待服务就绪，可先写问题</small>
+          <small v-else-if="sideChip">继续侧问</small>
+        </button>
+      </div>
+    </BottomSheet>
+    <SideChat
+      v-for="(_, parent) in sideChats"
+      :key="parent"
+      :thread="parent"
+      :open="sheet === 'side' && parent === id"
+      :available="canSideChat"
+      :active="active"
+      :online="online"
+      :font="font"
+      @status="sideChats[parent] = $event"
+      @collapse="closeSheet()"
+      @close="closeSideChat"
+      @click="copyCode"
+    />
     <footer ref="footer" :class="{ 'keyboard-open': keyboardOpen, welcome }">
       <PocketLogo v-if="welcome" />
       <button
@@ -1972,6 +2038,8 @@ onBeforeUnmount(() => {
         :key="id"
         :tasks="runningTasks"
         :synced-at="syncedAt"
+        :side="sideChip"
+        @side="showSideChat"
         @agent="showAgent"
       />
       <button
@@ -2037,11 +2105,13 @@ onBeforeUnmount(() => {
           />
           <button
             class="attach"
-            aria-label="添加文件或图片"
+            aria-label="添加"
+            aria-haspopup="dialog"
+            :aria-expanded="sheet === 'add'"
             :disabled="busy"
-            @click="picker?.click()"
+            @click="showSheet('add')"
           >
-            <Paperclip />
+            <Plus />
           </button>
           <textarea
             @paste="paste"

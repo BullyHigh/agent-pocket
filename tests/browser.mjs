@@ -91,6 +91,38 @@ try {
   assert.ok(replyText.endsWith('```bash\nnpm test -- city-search\n```'))
   assert.ok(!replyText.includes('再跑一下搜索'))
   await snapshot('home')
+  const add = page.getByRole('button', { name: '添加', exact: true })
+  const plus = await add.locator('svg').boundingBox()
+  // A slightly off-center tap in the left padding still belongs to the plus.
+  await page.touchscreen.tap(plus.x - 6, plus.y + plus.height / 2)
+  const chooser = page.waitForEvent('filechooser')
+  await page.getByRole('button', { name: '添加文件' }).tap()
+  await (await chooser).setFiles({
+    name: '主对话.txt', mimeType: 'text/plain', buffer: Buffer.from('测试'),
+  })
+  await page.getByLabel('移除 主对话.txt').waitFor()
+  await input.fill('主对话草稿')
+  await add.tap()
+  await page.getByRole('button', { name: '侧栏提问' }).tap()
+  const sideDemo = page.getByRole('dialog', { name: '侧栏提问' })
+  const demoChip = page.locator('.tasks').getByText('侧栏提问')
+  await sideDemo.getByLabel('折叠侧栏').tap()
+  await sideDemo.waitFor({ state: 'hidden' })
+  assert.equal(await demoChip.count(), 0)
+  await add.tap()
+  await page.getByRole('button', { name: '侧栏提问' }).tap()
+  await sideDemo.getByLabel('侧栏消息').fill('侧问草稿')
+  await page.goBack()
+  await sideDemo.waitFor({ state: 'hidden' })
+  assert.equal(await demoChip.count(), 0)
+  await add.tap()
+  await page.getByRole('button', { name: '侧栏提问' }).tap()
+  assert.equal(await sideDemo.getByLabel('侧栏消息').inputValue(), '侧问草稿')
+  await sideDemo.getByLabel('关闭侧栏').tap()
+  await sideDemo.waitFor({ state: 'hidden' })
+  assert.equal(await input.inputValue(), '主对话草稿')
+  await input.fill('')
+  await page.getByLabel('移除 主对话.txt').tap()
   const send = page.getByLabel('发送', { exact: true })
   assert.ok(await send.isDisabled())
   const height = () =>
@@ -1540,6 +1572,7 @@ try {
   }
   const items = [{ id: 'initial/q', role: 'user', text: '第一条' }]
   let offline = false
+  let canSideChat = false
   let agentReads = 0
   let details = 0
   const pages = []
@@ -1632,7 +1665,7 @@ try {
     }
     return r.fulfill({
       json: r.request().url().endsWith('/config')
-        ? { projects: ['project'], writable: true, scope: 'test' }
+        ? { projects: ['project'], writable: true, canSideChat, scope: 'test' }
         : { thread, items, next },
     })
   })
@@ -1644,6 +1677,46 @@ try {
   const commands = tasks.getByRole('button', { name: /Bash.*2/ })
   const agents = tasks.getByRole('button', { name: /子Agent.*2/ })
   await agents.waitFor()
+  const chip = tasks.getByText('侧栏提问')
+  const side = real.getByRole('dialog', { name: '侧栏提问' })
+  const questions = []
+  let socketSide
+  await real.routeWebSocket('**/api/live/side/*', (socket) => {
+    socketSide = socket
+    socket.send(JSON.stringify({ ready: true }))
+    socket.onMessage((text) => {
+      questions.push(text)
+      socket.send(JSON.stringify({ id: 'a', delta: '正在分析' }))
+    })
+  })
+  assert.equal(await chip.count(), 0)
+  await real.getByRole('button', { name: '添加', exact: true }).click()
+  await real.getByRole('button', { name: '侧栏提问' }).click()
+  await side.getByLabel('侧栏消息').fill('解释一下')
+  assert.ok(await side.getByLabel('发送侧问').isDisabled())
+  canSideChat = true
+  await side.getByLabel('发送侧问').click({ timeout: 10000 })
+  await side.getByText('正在分析').waitFor()
+  assert.equal(await chip.count(), 0)
+  await side.getByLabel('折叠侧栏').click()
+  await chip.getByLabel('正在回复').waitFor()
+  await commands.waitFor()
+  await agents.waitFor()
+  socketSide.send(JSON.stringify({ id: 'a', text: '**独立回复**' }))
+  socketSide.send(JSON.stringify({ done: true }))
+  await chip.getByLabel('有新回复').waitFor()
+  await chip.click()
+  await side.locator('strong').getByText('独立回复').waitFor()
+  await side.getByLabel('返回主对话').click()
+  await chip.click()
+  await side.getByLabel('侧栏消息').fill('追问')
+  await side.getByLabel('发送侧问').click()
+  await side.getByText('正在分析').waitFor()
+  assert.deepEqual(questions, ['=解释一下', '=追问'])
+  await side.getByLabel('关闭侧栏').click()
+  await side.waitFor({ state: 'hidden' })
+  assert.equal(await chip.count(), 0)
+  assert.equal(await real.locator('.feed').getByText('独立回复').count(), 0)
   // Desktop turns may expose only the task list until a command finishes.
   const agentLines = real.locator('.feed .tool-line[aria-haspopup="dialog"]')
   const cliLine = agentLines.filter({ hasText: 'DeepSeek-Flash' })

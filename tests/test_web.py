@@ -36,6 +36,7 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_POCKET_ALL_FILES", raising=False)
     monkeypatch.setattr(file_access, "STORE", tmp_path / "store")
     monkeypatch.setattr(permissions, "STORE", tmp_path / "permissions")
+    monkeypatch.setattr(server, "STREAMS", tmp_path / "streams")
     monkeypatch.setattr(rollout, "SESSIONS", tmp_path / "sessions")
     socket = tmp_path / "test.sock"
     monkeypatch.setattr(bridge, "SOCKET", socket)
@@ -123,6 +124,53 @@ def fake(tmp_path, monkeypatch):
                 result = {"project": project}
             if method == "thread/start":
                 state["start_params"] = params
+            if method == "thread/fork":
+                state["fork"] = params
+                result = {
+                    "thread": dict(thread, id="side", forkedFromId=ID, ephemeral=True),
+                    "cwd": state["cwd"],
+                    "modelProvider": thread["modelProvider"],
+                    "approvalPolicy": params["approvalPolicy"],
+                    "sandbox": {"type": "readOnly"},
+                }
+            if method == "thread/inject_items":
+                state["boundary"] = params
+            if method == "turn/start" and params["threadId"] == "side":
+                state.setdefault("side_inputs", []).append(params["input"])
+                for source in (ID, "side"):
+                    ws.send(
+                        json.dumps(
+                            {
+                                "method": "item/agentMessage/delta",
+                                "params": {
+                                    "threadId": source,
+                                    "turnId": "answer",
+                                    "itemId": "a",
+                                    "delta": source,
+                                },
+                            }
+                        )
+                    )
+                ws.send(
+                    json.dumps({"id": req["id"], "result": {"turn": {"id": "answer"}}})
+                )
+                if not state.get("hold_side"):
+                    ws.send(
+                        json.dumps(
+                            {
+                                "method": "turn/completed",
+                                "params": {
+                                    "threadId": "side",
+                                    "turn": {"id": "answer", "status": "completed"},
+                                },
+                            }
+                        )
+                    )
+                continue
+            if method == "turn/interrupt" and params["threadId"] == "side":
+                state["side_stop"] = params
+                ws.send(json.dumps({"id": req["id"], "result": {}}))
+                continue
             if method in ("thread/resume", "thread/start"):
                 result = {
                     "thread": thread,
@@ -623,6 +671,99 @@ def test_page_delta_and_revalidation(fake):
         assert "items" in c.get(url + "?cursor=i:old", headers=headers).json()
         fake["cwd"] = "/other"
         assert c.get(url, headers=headers).status_code == 404
+
+
+def test_side_chat_while_parent_running(fake):
+    fake["busy"] = True
+    with (
+        client() as c,
+        c.websocket_connect(
+            "ws://127.0.0.1:8787/api/live/side/" + ID, headers=HEADERS
+        ) as ws,
+    ):
+        assert ws.receive_json()["ready"]
+        for question in ("第一问", "追问"):
+            ws.send_text("+" + question[:1])
+            ws.send_text("=" + question[1:])
+            assert ws.receive_json() == {"id": "a", "delta": "side"}
+            assert ws.receive_json()["done"]
+        assert fake["calls"].count("thread/fork") == 1
+        assert fake["fork"]["threadId"] == ID and fake["fork"]["ephemeral"]
+        assert fake["fork"]["sandbox"] == "read-only"
+        assert fake["boundary"]["threadId"] == "side"
+        assert fake["side_inputs"] == [
+            [{"type": "text", "text": "第一问"}],
+            [{"type": "text", "text": "追问"}],
+        ]
+        fake["hold_side"] = True
+        ws.send_text("=停止测试")
+        assert ws.receive_json()["delta"] == "side"
+        ws.send_text("")
+        assert ws.receive_json()["done"]
+        assert fake["side_stop"] == {"threadId": "side", "turnId": "answer"}
+        assert fake["busy"]
+
+
+def test_side_chat_requires_write_and_parent_access(fake):
+    from starlette.websockets import WebSocketDisconnect
+
+    url = "ws://127.0.0.1:8787/api/live/side/" + ID
+    with (
+        client(write=False) as c,
+        pytest.raises(WebSocketDisconnect),
+        c.websocket_connect(url, headers=HEADERS),
+    ):
+        pass
+    fake["cwd"] = "/other"
+    # The server may reject the parent during the handshake or on first use.
+    try:
+        with client() as c, c.websocket_connect(url, headers=HEADERS) as ws:
+            response = ws.receive_json()
+            if response.get("ready"):
+                ws.send_text("=问题")
+                response = ws.receive_json()
+            assert response.get("error")
+    except WebSocketDisconnect as exc:
+        assert exc.code == 1008
+    assert "thread/fork" not in fake["calls"]
+
+
+def test_web_stream_rejoins_after_lost_connection(fake, monkeypatch):
+    import asyncio
+
+    started = threading.Event()
+    finish = threading.Event()
+
+    async def stream(rpc, tid, turn, publish, inbox, **kwargs):
+        if not started.is_set():
+            started.set()
+            raise ConnectionResetError()
+        publish({"id": turn + "/reply", "role": "assistant", "text": "正在"})
+        await asyncio.to_thread(finish.wait, 4)
+        fake["busy"] = False
+
+    monkeypatch.setattr(bridge, "stream", stream)
+    with client() as c:
+        assert c.post("/api/send", json=payload(), headers=HEADERS).is_success
+        assert started.wait(2)
+    url = "/api/threads/" + ID
+    with client(write=False) as c:
+        assert c.get(url).is_success
+    with client() as c:
+        fake["turn"] = "different"
+        assert c.get(url).is_success
+        assert "thread/resume" not in fake["calls"]
+        fake["turn"] = "turn"
+        with c.websocket_connect(
+            "ws://127.0.0.1:8787/api/live/" + ID, headers=HEADERS
+        ) as ws:
+            assert c.get(url).is_success
+            assert ws.receive_json()["text"] == "正在"
+            finish.set()
+            assert ws.receive_json() is None
+        assert fake["calls"].count("thread/resume") == 1
+        assert fake["calls"].count("turn/start") == 1
+        assert not list(server.STREAMS.iterdir())
 
 
 def test_incremental_preview_reconnect(fake, monkeypatch):
