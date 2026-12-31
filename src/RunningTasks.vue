@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ChevronDown, ChevronRight, MessageSquare, Terminal } from 'lucide-vue-next'
+import {
+  ChevronDown,
+  ChevronRight,
+  CornerDownRight,
+  MessageSquare,
+  Terminal,
+} from 'lucide-vue-next'
 import { AgentIcon } from './AgentIcon'
 import { useRunClock } from './runClock'
 import type { RunningTask } from './api'
@@ -22,12 +28,53 @@ const groups = computed(() =>
     }))
     .filter((g) => g.entries.length),
 )
+// Both tabs share the same space so switching never moves the list.
+const visibleRows = computed(() =>
+  Math.min(5, Math.max(0, ...groups.value.map(group => group.entries.length))),
+)
 const expanded = ref<boolean>()
 const selected = computed(() =>
   groups.value.find((g) => g.agent === expanded.value),
 )
 watch(selected, (group) => {
   if (!group) expanded.value = undefined
+})
+
+type TaskRow = { task: RunningTask; depth: number }
+
+// Nested sub-agents point at their parent task. Missing parents stay at the
+// top level, and a cycle is cut where traversal first revisits a task.
+function taskRows(entries: RunningTask[]): TaskRow[] {
+  const ids = new Set(entries.map(task => task.id))
+  const children = new Map<string, RunningTask[]>()
+  const roots: RunningTask[] = []
+  for (const task of entries) {
+    const parentId = task.parentId
+    if (parentId && ids.has(parentId)) {
+      const group = children.get(parentId)
+      if (group) group.push(task)
+      else children.set(parentId, [task])
+    } else roots.push(task)
+  }
+  const rows: TaskRow[] = []
+  const seen = new Set<string>()
+  const walk = (task: RunningTask, depth: number) => {
+    if (seen.has(task.id)) return
+    seen.add(task.id)
+    rows.push({ task, depth })
+    for (const child of children.get(task.id) ?? []) walk(child, depth + 1)
+  }
+  for (const task of roots) walk(task, 0)
+  for (const task of entries) if (!seen.has(task.id)) walk(task, 0)
+  return rows
+}
+
+const rows = computed<TaskRow[]>(() => {
+  const group = selected.value
+  if (!group) return []
+  return group.agent
+    ? taskRows(group.entries)
+    : group.entries.map((task) => ({ task, depth: 0 }))
 })
 
 // Background terminals don't always include a start time. Label the time
@@ -50,15 +97,17 @@ function duration(task: RunningTask) {
 }
 </script>
 <template>
-  <div v-if="groups.length || side" class="tasks" :class="{ card: selected }">
+  <div v-if="groups.length || side" class="tasks">
     <div class="controls">
       <button
         v-for="group in groups"
         :key="group.label"
         :aria-expanded="expanded === group.agent"
+        :aria-label="expanded === group.agent ? group.label + ' ' + group.entries.length + '，收起任务详情' : undefined"
         @click="expanded = expanded === group.agent ? undefined : group.agent"
       >
-        <component :is="group.icon" :size="15" />{{ group.label }}
+        <component :is="expanded === group.agent ? ChevronDown : group.icon" :size="15" />
+        {{ group.label }}
         <i aria-hidden="true"></i>{{ group.entries.length }}
       </button>
       <button v-if="side" aria-haspopup="dialog" @click="emit('side')">
@@ -66,52 +115,55 @@ function duration(task: RunningTask) {
         <i v-if="side === 'running'" role="img" aria-label="正在回复"></i>
         <i v-if="side === 'unread'" role="img" aria-label="有新回复" class="unread"></i>
       </button>
-      <button
-        v-if="selected"
-        class="collapse"
-        aria-label="收起任务详情"
-        @click="expanded = undefined"
-      >
-        <ChevronDown :size="16" />
-      </button>
     </div>
-    <section
+    <div
       v-if="selected"
       :key="selected.label"
-      :aria-label="selected.label + '运行列表'"
+      class="task-panel"
+      :style="{ '--rows': visibleRows }"
     >
-      <component
-        :is="task.agent ? 'button' : 'div'"
-        v-for="task in selected.entries"
-        :key="task.id"
-        class="entry"
-        @click="task.agent && emit('agent', task.id, task.reportTurn)"
-      >
-        <span class="identity">
-          <strong>{{ task.name }}</strong>
-          <b
-            v-if="task.effort"
-            class="agent-effort"
-            :title="task.effortFromConfig ? '配置的推理强度' : '推理强度'"
-          >· {{ task.effort }}</b>
-          <small v-if="task.info" class="source">· {{ task.info }}</small>
-        </span>
-        <small class="timer">
-          {{ task.startedAtMs ? '运行' : '跟踪' }} {{ duration(task) }}
-          <ChevronRight v-if="task.agent" />
-        </small>
-        <small v-if="task.preview || task.agent" class="preview">
-          {{ task.agent ? '任务' : '命令' }} · {{ task.preview || '暂无描述' }}
-        </small>
-      </component>
-    </section>
+      <section :aria-label="selected.label + '运行列表'">
+        <component
+          :is="task.agent ? 'button' : 'div'"
+          v-for="{ task, depth } in rows"
+          :key="task.id"
+          class="entry"
+          :data-depth="depth ? Math.min(depth, 3) : undefined"
+          @click="task.agent && emit('agent', task.id, task.reportTurn)"
+        >
+          <span class="identity">
+            <CornerDownRight
+              v-if="depth"
+              class="branch"
+              :size="13"
+              aria-hidden="true"
+            />
+            <strong>{{ task.name }}</strong>
+            <b
+              v-if="task.effort"
+              class="agent-effort"
+              :title="task.effortFromConfig ? '配置的推理强度' : '推理强度'"
+            >· {{ task.effort }}</b>
+            <small v-if="task.info" class="source">· {{ task.info }}</small>
+          </span>
+          <small class="timer">
+            {{ task.startedAtMs ? '运行' : '跟踪' }} {{ duration(task) }}
+            <ChevronRight v-if="task.agent" />
+          </small>
+          <small v-if="task.preview || task.agent" class="preview">
+            {{ task.agent ? '任务' : '命令' }} · {{ task.preview || '暂无描述' }}
+          </small>
+        </component>
+      </section>
+    </div>
   </div>
 </template>
 <style scoped>
 .tasks {
-  margin: 0 6px 4px;
-  width: fit-content;
-  max-width: calc(100% - 12px);
+  --task-gap: 4px;
+  position: relative;
+  margin: 0 6px var(--task-gap);
+  pointer-events: none;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
   text-align: left;
@@ -121,18 +173,13 @@ function duration(task: RunningTask) {
   flex-wrap: wrap;
   gap: 4px;
 }
-.tasks:not(.card) button,
-.card {
+.controls button,
+.task-panel {
+  pointer-events: auto;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: white;
   box-shadow: 0 1px 4px #17396412;
-}
-.card {
-  width: min(360px, 100% - 12px);
-  padding: 0 10px;
-  border-color: #c8d9ee;
-  box-shadow: 0 2px 8px #17396416;
 }
 .controls button {
   display: inline-flex;
@@ -141,22 +188,13 @@ function duration(task: RunningTask) {
   min-height: 30px;
   padding: 2px 9px;
 }
-.controls button:not(.collapse) svg {
+.controls svg,
+.controls button[aria-expanded='true'] {
   color: var(--accent);
 }
-.card .controls button {
-  color: var(--muted);
-  padding: 0 5px;
-  min-height: 34px;
-}
-.card .controls button[aria-expanded='true'] {
-  color: var(--accent);
-  box-shadow: inset 0 -2px var(--accent);
-}
-.collapse {
-  margin-left: auto;
-  justify-content: center;
-  width: 34px;
+.controls button[aria-expanded='true'] {
+  background: var(--selected);
+  border-color: #c8d9ee;
 }
 i {
   width: 7px;
@@ -175,11 +213,24 @@ i {
     box-shadow: 0 0 0 2px #3082ee38;
   }
 }
+.task-panel {
+  --row-height: 52px;
+  position: absolute;
+  bottom: calc(100% + var(--task-gap));
+  left: 0;
+  width: min(100%, 600px);
+  height: calc(var(--rows) * var(--row-height) + 2px);
+  max-height: calc(100dvh - var(--footer-height) - env(safe-area-inset-top) - 12px);
+  /* Clip the native scrollbar inside the rounded border. */
+  overflow: hidden;
+  border-color: #c8d9ee;
+  box-shadow: 0 1px 8px #1739641a;
+}
 section {
+  height: 100%;
   overflow-y: auto;
   overscroll-behavior: contain;
-  max-height: clamp(56px, 18dvh, 132px);
-  border-top: 1px solid var(--line);
+  padding: 0 10px;
 }
 .timer {
   display: flex;
@@ -195,6 +246,7 @@ button.entry:active {
 }
 .entry {
   width: 100%;
+  height: var(--row-height);
   text-align: left;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -205,6 +257,20 @@ button.entry:active {
 }
 .entry + .entry {
   border-top: 1px solid var(--line);
+}
+.entry[data-depth='1'] {
+  padding-left: 16px;
+}
+.entry[data-depth='2'] {
+  padding-left: 28px;
+}
+.entry[data-depth='3'] {
+  padding-left: 40px;
+}
+.branch {
+  flex: none;
+  align-self: center;
+  color: var(--muted);
 }
 .identity {
   display: flex;

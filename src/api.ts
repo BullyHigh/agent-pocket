@@ -57,6 +57,7 @@ export interface RunningTask {
   id: string
   name: string
   agent: boolean
+  parentId?: string
   info?: string
   effort?: string
   effortFromConfig?: boolean
@@ -105,6 +106,7 @@ export interface Thread {
   networkHint?: string
   networkChecking?: boolean
   compact?: CompactStatus
+  compactRequest?: string
   autoCompacting?: boolean
   tasks?: RunningTask[]
   inserts?: Insertion[]
@@ -191,6 +193,8 @@ export interface AgentDetail {
   status: string
   input: string
   output: string
+  kimiSession?: boolean
+  lastUsage?: { input: number; output: number }
 }
 export interface CommandDetail {
   command: string
@@ -229,6 +233,7 @@ export type CompactStatus = 'queued' | 'running' | 'completed' | 'failed' | 'unk
 export interface Client {
   context(id: string): Promise<ContextUsage | null>
   compact(id: string, turn: string): Promise<{ status: CompactStatus }>
+  cancelCompact(id: string, request: string): Promise<void>
   usage(): Promise<UsageReport>
   resetQuota(): Promise<{ outcome: ResetOutcome }>
   config(): Promise<Config>
@@ -336,6 +341,7 @@ let resetRequest: string | undefined
 const real: Client = {
   context: (id) => get('threads/' + encodeURIComponent(id) + '/context'),
   compact: (id, turn) => get('compact', { id, turn }),
+  cancelCompact: (id, request) => get('compact/cancel', { id, request }),
   usage: () => get('usage?credits=true'),
   async resetQuota() {
     resetRequest ??= crypto.randomUUID()

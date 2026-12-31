@@ -9,6 +9,8 @@ const props = defineProps<{
   context: Client['context']
   compact?: Client['compact']
   canCompact: boolean
+  canCancelCompact: boolean
+  cancelNotice: string
   compacting: boolean
   compactStatus?: Thread['compact'] | 'sending'
   load: (force?: boolean) => Promise<UsageReport>
@@ -22,6 +24,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   permissions: []
+  cancelCompact: []
   denied: [error: ApiError]
   'update:font': [value: number]
   'update:expand': [value: boolean]
@@ -30,13 +33,14 @@ const report = ref(props.cached)
 const contextUsage = ref<ContextUsage | null>()
 const compactNotice = ref('')
 const compactMessages = {
-  queued: '已排队，会话空闲后自动压缩，可关闭页面。',
+  queued: '',
   running: '正在压缩上下文…',
   completed: '上下文已压缩',
   failed: '压缩未完成',
   unknown: '压缩结果待确认，请稍后刷新',
 }
 const statusMessage = computed(() =>
+  props.compactStatus === 'queued' && props.cancelNotice ? props.cancelNotice :
   props.compactStatus === 'sending' ? '' :
     props.compactStatus ? compactMessages[props.compactStatus] : compactNotice.value,
 )
@@ -153,7 +157,7 @@ async function refresh(force = false) {
 onMounted(() => refresh())
 </script>
 <template>
-  <BottomSheet title="配置" return-to-chat @close="emit('close')">
+  <BottomSheet title="配置" return-label="返回对话" @close="emit('close')">
     <section class="settings">
       <div class="line">
         <strong>Codex 额度</strong>
@@ -240,15 +244,20 @@ onMounted(() => refresh())
           <small v-if="space">剩余 {{ tokens(space.remaining) }} / {{ tokens(space.limit) }} tokens</small>
           <small v-else>{{ contextFailed ? '读取失败，请刷新' : contextUsage === undefined ? '读取中…' : '暂无用量记录' }}</small>
           <button
-            v-if="compact"
+            v-if="compactStatus === 'queued'"
+            class="credits compact"
+            :disabled="!canCancelCompact"
+            @click="emit('cancelCompact')"
+          >取消排队压缩</button>
+          <button
+            v-else-if="compact"
             class="credits compact"
             :disabled="!canCompact"
             aria-label="压缩上下文 /compact"
             @click="runCompact()"
           >
             <Clock3 v-if="compactStatus === 'sending'" :size="13" aria-label="等待送达" />
-            {{ compactStatus === 'queued' ? '压缩已排队' :
-              compactStatus === 'sending' && thread.turn ? '正在排队…' :
+            {{ compactStatus === 'sending' && thread.turn ? '正在排队…' :
               compacting ? '压缩中…' : thread.turn ? '排队压缩 /compact' : '压缩 /compact' }}
           </button>
         </div>

@@ -1,6 +1,7 @@
 """Isolated local socket for the write path. Never starts a real Codex turn."""
 
 import json
+import os
 import threading
 import time
 from urllib.parse import quote, unquote
@@ -13,6 +14,7 @@ from websockets.sync.server import unix_serve
 import attachments
 import bridge
 import file_access
+import kimi_session
 import live_cli
 import permissions
 import projects
@@ -187,8 +189,12 @@ def fake(tmp_path, monkeypatch):
             if method == "thread/backgroundTerminals/list":
                 result = {"data": state.get("terminals", [])}
             if method == "thread/list" and "parentThreadId" in params:
-                assert params["parentThreadId"] == ID
-                result = {"data": state.get("children", [])}
+                parent = params["parentThreadId"]
+                result = {
+                    "data": state.get("children", [])
+                    if parent == ID
+                    else state.get("descendants", {}).get(parent, [])
+                }
             elif method == "thread/list":
                 state["listing"] = params
                 if "includedThreadIds" in params:
@@ -218,7 +224,7 @@ def fake(tmp_path, monkeypatch):
                     "readState": state.get("receipt"),
                     "thread": state["child"]
                     if params["threadId"] == "child"
-                    else thread,
+                    else state.get("by_id", {}).get(params["threadId"], thread),
                 }
             if method in ("thread/items/list", "thread/items/read"):
                 result = {
@@ -2206,6 +2212,185 @@ def test_detached_cli_survives_terminal_and_thread_unload(fake, cli_worker):
         assert changed["thread"]["tasks"] == []
 
 
+def test_kimi_processes_under_nested_agents(fake, cli_worker):
+    def child(cid, parent, cwd=ROOT):
+        return {
+            "id": cid,
+            "cwd": str(cwd),
+            "parentThreadId": parent,
+            "status": {"type": "active"},
+            "agentNickname": cid,
+        }
+
+    fake["children"] = [child("child", ID), child("outside", ID, ROOT.parent)]
+    grandchild = child("grand", "child")
+    fake["descendants"] = {"child": [grandchild, child(ID, "child")]}
+    fake["by_id"] = {"grand": grandchild}
+    for pid, tid in [(24, "grand"), (25, "grand"), (26, "outside"), (27, "sibling")]:
+        p = cli_worker(pid, "pool", tid)
+        (p / "comm").write_text("kimi-code\n")
+        (p / "cmdline").write_bytes(b"kimi-code\0" + b"\0" * 60)
+        (p / "exe").symlink_to("/bin/kimi")
+        (p / "cwd").symlink_to(ROOT / "work")
+    url = f"/api/threads/{ID}"
+    with client(write=False) as c:
+        tasks = {t["id"]: t for t in c.get(url).json()["thread"]["tasks"]}
+        assert set(tasks) == {
+            "agent/child",
+            "agent/grand",
+            "proc/24-10/pool",
+            "proc/25-10/pool",
+        }
+        assert tasks["agent/grand"]["parentId"] == "agent/child"
+        assert c.get(url + "/agent", params={"task": "agent/grand"}).status_code == 200
+        task = tasks["proc/24-10/pool"]
+        assert task["name"] == "Kimi Code" and task["parentId"] == "agent/grand"
+        params = {"task": task["id"]}
+        detail = c.get(url + "/agent", params=params).json()
+        assert detail["name"] == "Kimi Code" and not detail["input"]
+        grandchild["parentThreadId"] = "sibling"
+        for task_id in ("agent/grand", task["id"]):
+            assert c.get(url + "/agent", params={"task": task_id}).status_code == 404
+
+
+def test_kimi_session_matches_live_worker_and_current_turn(
+    fake, cli_worker, tmp_path, monkeypatch
+):
+    home = tmp_path / "kimi"
+    monkeypatch.setattr(kimi_session, "HOME", home)
+    fake["terminals"] = [{"itemId": "pool", "command": "python3 run.py"}]
+    for pid in (41, 42):
+        proc = cli_worker(pid, "pool")
+        (proc / "comm").write_text("kimi-code\n")
+        (proc / "cmdline").write_bytes(b"kimi-code\0\0")
+        (proc / "exe").symlink_to("/bin/kimi")
+        (proc / "cwd").symlink_to(ROOT)
+    sid = "session_" + str(uuid4())
+    lock = home / "locks/sessions" / (sid + ".lock")
+    lock.parent.mkdir(parents=True)
+    identity = {
+        "pid": 41,
+        "hostname": os.uname().nodename,
+        "startedAt": 101000,
+        "clientIdentity": "kimi_code_cli",
+    }
+    lock.write_text(json.dumps(identity))
+    folder = home / "sessions/wd_example" / sid
+    wire = folder / "agents/main/wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    state = folder / "state.json"
+    state.write_text(json.dumps({"id": sid, "cwd": str(ROOT)}))
+
+    def record(kind, **fields):
+        with wire.open("a") as f:
+            print(
+                json.dumps({"agentId": "main", "time": 101100, "type": kind, **fields}),
+                file=f,
+            )
+
+    def prompt(turn, text, time=101100):
+        record(
+            "turn.prompt",
+            turnId=turn,
+            time=time,
+            origin={"kind": "user"},
+            input=[{"type": "text", "text": text}],
+        )
+
+    def output(turn, text, kind="text"):
+        record(
+            "context.append_loop_event",
+            event={
+                "type": "content.part",
+                "turnId": str(turn),
+                "part": {"type": kind, "text": text},
+            },
+        )
+
+    record(
+        "profile.bind",
+        time=90000,
+        modelAlias="kimi-code/k3.2-flash",
+        thinkingEffort="high",
+    )
+    prompt(1, "旧会话", time=99000)
+    url = f"/api/threads/{ID}"
+    with client(write=False) as c:
+
+        def detail(task="proc/41-10/pool"):
+            return c.get(url + "/agent", params={"task": task}).json()
+
+        assert not detail()["input"]
+        prompt(2, "本轮任务\npassword=hidden-value")
+        output(1, "上一轮内容")
+        output(2, "私有推理", "think")
+        output(2, "当前回复")
+        record(
+            "usage.record",
+            usageScope="turn",
+            usage={
+                "inputOther": 12,
+                "inputCacheRead": 20,
+                "inputCacheCreation": 2,
+                "output": 7,
+            },
+        )
+        record(
+            "usage.record",
+            usageScope="session",
+            usage={"inputOther": 999, "output": 888},
+        )
+        tasks = {t["id"]: t for t in c.get(url).json()["thread"]["tasks"]}
+        card = tasks["proc/41-10/pool"]
+        assert card["name"] == "k3.2-flash" and card["effort"] == "high"
+        assert "Kimi Code" in card["info"] and "本轮任务" in card["preview"]
+        assert "当前回复" not in str(card) and "hidden-value" not in str(card)
+        assert not detail("proc/42-10/pool")["input"]
+        data = detail()
+        assert data["kimiSession"] and data["output"] == "当前回复"
+        assert "本轮任务" in data["input"] and "hidden-value" not in str(data)
+        assert data["lastUsage"] == {"input": 34, "output": 7}
+        prompt(3, "新任务")
+        data = detail()
+        assert (
+            data["input"] == "新任务" and not data["output"] and "lastUsage" not in data
+        )
+        # After the other worker exits, the remaining CLI uses the terminal ID.
+        (live_cli.PROC / "42" / "comm").write_text("finished")
+        fake["terminals"][0]["command"] = "kimi -p --stdin"
+        cards = {t["id"]: t for t in c.get(url).json()["thread"]["tasks"]}
+        assert cards["pool"]["name"] == "k3.2-flash"
+        assert detail("pool")["input"] == "新任务"
+        lock.write_text(json.dumps({**identity, "startedAt": 90000}))
+        assert not detail("pool").get("kimiSession")
+        lock.write_text(json.dumps(identity))
+        state.write_text(json.dumps({"id": sid, "cwd": str(ROOT.parent)}))
+        assert not detail("pool").get("kimiSession")
+
+
+def test_nested_kimi_through_shell_uses_visible_parent(fake, cli_worker):
+    cli_worker(30, "direct")
+    fake["terminals"] = [{"itemId": "direct", "command": "codex exec 'parent'"}]
+    for pid, parent in [(31, 30), (32, 31), (33, 32)]:
+        p = cli_worker(pid, "sub", "inner")
+        (p / "stat").write_text(f"{pid} (worker) S {parent} " + "0 " * 17 + "20")
+        (p / "cwd").symlink_to(ROOT)
+        (p / "comm").write_text("bash\n" if pid == 31 else "kimi\n")
+        (p / "cmdline").write_bytes(b"kimi\0-p\0task password=hidden-value\0")
+    url = f"/api/threads/{ID}"
+    with client(write=False) as c:
+        tasks = {t["id"]: t for t in c.get(url).json()["thread"]["tasks"]}
+        assert set(tasks) == {"direct", "proc/32-20/sub", "proc/33-20/sub"}
+        assert tasks["proc/32-20/sub"]["parentId"] == "direct"
+        assert tasks["proc/33-20/sub"]["parentId"] == "proc/32-20/sub"
+        assert "hidden-value" not in str(tasks)
+        params = {"task": "proc/33-20/sub"}
+        detail = c.get(url + "/agent", params=params).json()
+        assert "task" in detail["input"] and "hidden-value" not in str(detail)
+        (live_cli.PROC / "30" / "stat").write_text("30 (codex) " + "0 " * 19 + "50")
+        assert c.get(url + "/agent", params=params).status_code == 404
+
+
 def test_running_tasks_scoped_and_independent_of_chat_history(fake):
     child = {
         "id": "child",
@@ -2362,6 +2547,75 @@ def test_compact_rejects_readonly_stale_and_unlisted(fake):
         fake.update(turn="turn", listed=False)
         assert post().status_code == 404
     assert "thread/compact/start" not in fake["calls"]
+
+
+def cancel_compact(c, request):
+    return c.post(
+        "/api/compact/cancel", json={"id": ID, "request": request}, headers=HEADERS
+    )
+
+
+def test_compact_cancel_does_not_run_or_interrupt(fake, monkeypatch):
+    monkeypatch.setattr(server, "COMPACT_POLL_SECONDS", 0.02)
+    fake["busy"] = True
+    url = f"/api/threads/{ID}"
+    with client(all_chats=True) as c:
+        c.post("/api/compact", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+        request = c.get(url).json()["thread"]["compactRequest"]
+        assert cancel_compact(c, request).json() == {"ok": True}
+        assert cancel_compact(c, request).status_code == 409
+        thread = c.get(url).json()["thread"]
+        assert "compact" not in thread and "compactRequest" not in thread
+        assert thread["state"] == "active"
+        fake.update(busy=False, turn="next")
+        time.sleep(0.08)
+        assert "thread/compact/start" not in fake["calls"]
+        assert "turn/interrupt" not in fake["calls"]
+
+
+def test_compact_cancel_only_matches_current_queued_request(fake, monkeypatch):
+    import asyncio
+
+    started, release = threading.Event(), threading.Event()
+
+    async def held_result(rpc, tid, previous):
+        started.set()
+        await asyncio.to_thread(release.wait, 5)
+        return "completed"
+
+    monkeypatch.setattr(server, "COMPACT_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(bridge, "compact_result", held_result)
+    fake["busy"] = True
+    url = f"/api/threads/{ID}"
+    with client(all_chats=True) as c:
+
+        def queue():
+            c.post("/api/compact", json={"id": ID, "turn": "turn"}, headers=HEADERS)
+            return c.get(url).json()["thread"]["compactRequest"]
+
+        first = queue()
+        assert cancel_compact(c, first).status_code == 200
+        second = queue()
+        assert cancel_compact(c, first).status_code == 409
+        assert c.get(url).json()["thread"]["compactRequest"] == second
+        fake.update(busy=False, turn="next")
+        try:
+            assert started.wait(3)
+            assert cancel_compact(c, second).status_code == 409
+            thread = c.get(url).json()["thread"]
+            assert thread["compact"] == "running" and "compactRequest" not in thread
+            assert fake["calls"].count("thread/compact/start") == 1
+            assert "turn/interrupt" not in fake["calls"]
+        finally:
+            release.set()
+
+
+def test_compact_cancel_checks_write_and_scope(fake):
+    with client(write=False) as c:
+        assert cancel_compact(c, str(uuid4())).status_code == 403
+    fake["listed"] = False
+    with client(all_chats=True) as c:
+        assert cancel_compact(c, str(uuid4())).status_code == 404
 
 
 def test_external_permission_uses_scoped_context(fake, tmp_path):

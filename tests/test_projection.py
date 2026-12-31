@@ -5,6 +5,7 @@ from projection import (
     cli_detail,
     command_detail,
     error_hint,
+    kimi_args,
     project_item,
     terminal_task,
 )
@@ -577,3 +578,155 @@ done; wait"""
     paths[1].unlink()
     paths[1].symlink_to(paths[0])
     assert not cli_detail(item, 1)["output"]
+
+
+def test_kimi_args_direct_prompt_and_model():
+    assert kimi_args(["-p", "检查任务"]) == (
+        {"name": "Kimi Code", "info": "", "preview": "检查任务"},
+        "检查任务",
+    )
+    assert kimi_args(["--prompt=检查", "-m", "kimi-k2"]) == (
+        {"name": "Kimi Code", "info": "kimi-k2", "preview": "检查"},
+        "检查",
+    )
+    assert kimi_args(["-m", "kimi-k2", "--prompt", "检查"], literal=True) == (
+        {"name": "Kimi Code", "info": "kimi-k2", "preview": "检查"},
+        "检查",
+    )
+    assert (
+        kimi_args(["-m", "kimi-code/k3.2-flash", "-p", "--stdin"])[0]["info"]
+        == "kimi-code/k3.2-flash"
+    )
+    assert kimi_args(["-p", "--stdin"]) == (
+        {"name": "Kimi Code", "info": "", "preview": ""},
+        "",
+    )
+    assert kimi_args(["-p", "--file", "/etc/hosts"]) == (
+        {"name": "Kimi Code", "info": "", "preview": ""},
+        "",
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["--help"],
+        ["-h"],
+        ["-V"],
+        ["--version"],
+        ["export"],
+        ["-m", "kimi-k2"],
+        ["--agent", "x"],
+        ["-p", "--help"],
+        ["--bogus", "-p", "x"],
+    ],
+)
+def test_kimi_args_ignores_help_and_non_task_invocations(args):
+    assert kimi_args(args) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "kimi -p '检查任务'",
+        "env -u FIRST kimi --prompt '检查任务'",
+        "cd /project && exec /home/user/.kimi-code/bin/kimi -p '检查任务'",
+        "/bin/bash -lc 'kimi -p \"检查任务\"'",
+    ],
+)
+def test_running_kimi_agent_matches_terminal_and_history(command):
+    item = {
+        "id": "helper",
+        "type": "commandExecution",
+        "status": "inProgress",
+        "startedAtMs": 12000,
+        "command": command,
+    }
+    task = terminal_task({"itemId": "helper", "command": command})
+    assert task["agent"] and task["id"] == "helper"
+    assert task["name"] == "Kimi Code" and task["preview"] == "检查任务"
+    assert project_item(item)["task"] == dict(task, startedAtMs=12000)
+    completed = project_item(dict(item, status="completed"))
+    assert completed["agentId"] == "helper" and "task" not in completed
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'kimi -p hello'",
+        "kimi --help",
+        "kimi",
+        "kimi -m kimi-k2",
+        "kimi export session",
+        "cat <<'EOF'\nkimi -p hello\nEOF",
+    ],
+)
+def test_kimi_non_tasks_stay_commands(command):
+    task = terminal_task({"id": "c", "command": command})
+    assert not task["agent"]
+    assert cli_detail({"command": command}) is None
+
+
+def test_kimi_stream_json_only_shows_assistant_text():
+    command = "kimi -m kimi-k2 -p '做' --output-format stream-json"
+    assert terminal_task({"id": "c", "command": command})["info"] == "kimi-k2"
+    raw = (
+        '{"role":"meta","type":"system.version","version":"1.0"}\n'
+        '{"role":"assistant","content":"先看看","tool_calls":['
+        '{"type":"function","id":"t","function":{"name":"bash",'
+        '"arguments":"secret"}}]}\n'
+        '{"role":"tool","tool_call_id":"t","content":"tool secret"}\n'
+        '{"role":"meta","type":"turn.step.retrying","error_message":"secret"}\n'
+        '{"role":"assistant","content":"完成"}\n'
+        '{"type":"error","code":"x","message":"secret"}\n'
+    )
+    detail = cli_detail({"command": command, "aggregatedOutput": raw})
+    assert detail["input"] == "做"
+    assert detail["output"] == "先看看\n\n完成"
+    assert "secret" not in str(detail) and "tool_calls" not in str(detail)
+
+
+def test_kimi_text_output_keeps_assistant_block_only():
+    item = {
+        "command": "kimi -p '检查'",
+        "aggregatedOutput": (
+            "kimi version 0.4.2\n• 完成原因\n  第二行\n\n"
+            "To resume this session: kimi -r s1\n"
+        ),
+    }
+    assert cli_detail(item)["output"] == "完成原因\n第二行"
+
+
+def test_kimi_stdin_heredoc_and_file_prompt_never_read(tmp_path):
+    stdin = {"command": "kimi -p --stdin <<'TASK'\n审查代码\n保留原样\nTASK"}
+    assert cli_detail(stdin)["input"] == "审查代码\n保留原样"
+
+    secret = tmp_path / "task.txt"
+    secret.write_text("来自文件的提示")
+    detail = cli_detail({"command": f"kimi -p --file {secret}"})
+    assert detail["input"] == ""
+    assert "来自文件" not in str(detail)
+
+
+def test_kimi_python_subprocess_and_redaction():
+    command = (
+        "python3 - <<'PY'\nimport subprocess\n"
+        "subprocess.run(['kimi', '-p', '看看窗口 TOKEN=private', "
+        "'-m', 'kimi-k2'], cwd='/')\nPY"
+    )
+    task = terminal_task({"id": "c", "command": command})
+    assert task["name"] == "Kimi Code"
+    assert "kimi-k2" in task["info"] and "Python" in task["info"]
+    assert "看看窗口" in task["preview"] and "private" not in str(task)
+    item = {
+        "id": "c",
+        "type": "commandExecution",
+        "command": command,
+        "status": "completed",
+        "aggregatedOutput": "0\nunrelated diagnostics",
+    }
+    assert project_item(item)["agentId"] == "c"
+    assert not cli_detail(item)["output"]
+    item["aggregatedOutput"] += '\n{"role":"assistant","content":"完成"}'
+    assert cli_detail(item)["output"] == "完成"

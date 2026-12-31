@@ -194,8 +194,13 @@ watch(
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.tool-line.collapsed .summary {
+.tool-line.collapsed .summary,
+.tool-line[aria-haspopup='dialog'] .summary {
   flex: 0 1 auto;
+}
+.tool-line[aria-haspopup='dialog'] small {
+  order: 1;
+  margin-inline-start: auto;
 }
 .tool-line svg {
   width: 14px;

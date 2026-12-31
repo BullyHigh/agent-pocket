@@ -23,6 +23,7 @@ const status = computed(() => {
   if (detail.value?.status === 'failed') return '失败'
   return '已结束'
 })
+const counts = new Intl.NumberFormat('en-US')
 let timer = 0
 let closed = false
 let loading = false
@@ -89,6 +90,9 @@ onBeforeUnmount(() => {
         <strong>{{ detail.name }}</strong>
         <b v-if="detail.effort" class="agent-effort"> · {{ detail.effort }}</b>
         <span v-if="detail.info" class="source"> · {{ detail.info }}</span>
+        <p v-if="detail.lastUsage">
+          最近一次调用 · 输入 {{ counts.format(detail.lastUsage.input) }} · 输出 {{ counts.format(detail.lastUsage.output) }} tokens
+        </p>
         <h3>输入</h3>
         <div class="prompt">{{ detail.input || '没有记录输入文本' }}</div>
         <h3>输出</h3>
@@ -98,10 +102,11 @@ onBeforeUnmount(() => {
           class="markdown"
           v-html="renderMarkdown(detail.output)"
         ></div>
-        <p v-else-if="task.startsWith('proc/')">仅跟踪运行进程，无法读取单独的输出。</p>
+        <p v-else-if="task.startsWith('proc/') && !detail.kimiSession">仅跟踪运行进程，无法读取单独的输出。</p>
         <p v-else-if="detail.batch">{{ running ? '并行任务运行中，等待汇总…' : '未能单独获取这项任务的输出' }}</p>
-        <p v-else-if="running">运行中，等待输出…</p>
-        <p v-else>没有记录可显示的输出</p>
+        <p v-else-if="!running">没有记录可显示的输出</p>
+        <p v-else-if="!detail.kimiSession">运行中，等待输出…</p>
+        <div v-if="detail.kimiSession && running && !error" class="working" role="status">工作中</div>
       </template>
       <p v-else-if="!error">正在读取子 Agent 记录…</p>
     </div>
@@ -166,6 +171,9 @@ h3 {
   border-radius: 12px;
   white-space: pre-wrap;
   background: var(--selected);
+}
+.markdown + .working {
+  margin-top: 8px;
 }
 p {
   margin: 6px 0;
