@@ -46,6 +46,19 @@ class Worker:
             return cli_args(args[1:], literal=True)
 
 
+def _scope(process):
+    # Keep only scope identifiers, never the rest of the environment.
+    ids = {}
+    calls = []
+    for entry in (process / "environ").read_bytes().split(b"\0"):
+        key, _, value = entry.partition(b"=")
+        if key in (b"CODEX_THREAD_ID", b"CODEX_SESSION_ID"):
+            ids[key] = value.decode()
+        elif key == b"CODEX_TOOL_CALL_ID":
+            calls.append(value.decode())
+    return ids.get(b"CODEX_THREAD_ID", ""), ids.get(b"CODEX_SESSION_ID", ""), calls
+
+
 def _workers():
     if not hasattr(os, "getuid"):
         return
@@ -69,23 +82,12 @@ def _workers():
             if comm not in (b"codex", b"kimi", b"kimi-code"):
                 continue
             parent, start = _stat(p)
-            # Keep only scope identifiers, never the rest of the environment.
-            ids = {}
-            calls = []
-            for entry in (p / "environ").read_bytes().split(b"\0"):
-                key, _, value = entry.partition(b"=")
-                if key in (b"CODEX_THREAD_ID", b"CODEX_SESSION_ID"):
-                    ids[key] = value.decode()
-                elif key == b"CODEX_TOOL_CALL_ID":
-                    calls.append(value.decode())
             yield Worker(
                 p,
                 parent,
                 start,
                 boot * 1000 + start * 1000 // ticks,
-                ids.get(b"CODEX_THREAD_ID", ""),
-                ids.get(b"CODEX_SESSION_ID", ""),
-                calls,
+                *_scope(p),
                 comm != b"codex",
             )
         except (OSError, ValueError, IndexError):
@@ -96,11 +98,14 @@ def worker_snapshot():
     return list(_workers())
 
 
-def _ancestor(worker, candidates):
+def _ancestor(worker, candidates, tid, terminals):
     # Nested CLI agents may replace the Codex IDs. Walk past shells and
     # launchers, but never cross users or a reused parent PID.
     pid, start = worker.parent, worker.start
     seen = set()
+    find_launcher = bool(terminals) and not (
+        worker.tid or worker.session or worker.calls
+    )
     while pid not in ("0", "1") and pid not in seen:
         seen.add(pid)
         p = PROC / pid
@@ -110,8 +115,24 @@ def _ancestor(worker, candidates):
         if born > start:
             break
         if pid in candidates and candidates[pid].start == born:
-            return pid
+            return pid, None
+        if find_launcher:
+            # An isolated CLI (e.g. bwrap --clearenv) can lose all its IDs.
+            # Only the nearest scoped launcher can tie it to a live terminal.
+            try:
+                owner, session, calls = _scope(p)
+            except (OSError, ValueError):
+                # We can still find a parent CLI without reading its launcher's IDs.
+                find_launcher = False
+            else:
+                if _stat(p) != (parent, born):
+                    break
+                find_launcher = not (owner or session or calls)
+                matches = terminals.keys() & calls
+                if owner == tid and len(matches) == 1:
+                    return None, matches.pop()
         pid, start = parent, born
+    return None, None
 
 
 def live_tasks(thread, rows, detail=None, *, children=(), workers=None):
@@ -136,14 +157,15 @@ def live_tasks(thread, rows, detail=None, *, children=(), workers=None):
         worker = candidates[pid]
         p = worker.process
         try:
-            ancestor = _ancestor(worker, candidates)
+            ancestor, key = _ancestor(worker, candidates, tid, groups)
             parent = link(ancestor) if ancestor else None
-            owner = worker.tid if worker.tid in roots else parent and parent[0]
+            owner = tid if key else worker.tid
+            if owner not in roots:
+                owner = parent and parent[0]
             if not owner:
                 return
-            key = next(
-                (k for k in worker.calls if worker.tid == tid and k in groups), None
-            )
+            if worker.tid == tid:
+                key = next((k for k in worker.calls if k in groups), None)
             if not key:
                 if not (p / "cwd").readlink().is_relative_to(roots[owner]):
                     return
@@ -170,7 +192,7 @@ def live_tasks(thread, rows, detail=None, *, children=(), workers=None):
             return
         agent, prompt = parsed
         source = "运行进程" if key in groups or parent else "后台进程"
-        if worker.kimi:
+        if worker.kimi or not agent["preview"]:
             source = f"#{pid} · {source}"
         agent["info"] = " · ".join(filter(None, (agent["info"], source)))
         task = dict(

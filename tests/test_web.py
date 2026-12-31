@@ -2176,6 +2176,43 @@ def test_nested_cli_prefers_live_terminal_and_rechecks_pid(
         assert not c.get(url).json()["thread"]["tasks"][0]["agent"]
 
 
+def test_isolated_cli_matches_only_its_live_launcher(fake, cli_worker):
+    launcher = cli_worker(30, "old\0CODEX_TOOL_CALL_ID=pool")
+    (launcher / "comm").write_text("python3\n")
+    for pid, parent in [(31, 30), (32, 31), (33, 31), (34, 31)]:
+        p = cli_worker(pid, "pool", "other")
+        (p / "stat").write_text(f"{pid} (worker) S {parent} " + "0 " * 17 + "20")
+        (p / "cwd").symlink_to("/data")
+        if pid != 34:
+            (p / "environ").write_bytes(b"HOME=/data\0")
+        if pid == 31:
+            (p / "comm").write_text("bwrap\n")
+        if pid == 33:
+            (p / "cmdline").write_bytes(b"codex\0exec\0-\0")
+
+    terminals = [{"itemId": "pool", "command": "python3 pool.py"}]
+    fake["terminals"] = terminals
+    url = f"/api/threads/{ID}"
+    with client(write=False) as c:
+        tasks = {t["id"]: t for t in c.get(url).json()["thread"]["tasks"]}
+        assert set(tasks) == {"proc/32-20/pool", "proc/33-20/pool"}
+        assert "#33" in tasks["proc/33-20/pool"]["info"]
+        params = {"task": "proc/32-20/pool"}
+        assert "任务 32" in c.get(url + "/agent", params=params).json()["input"]
+        fake["terminals"] = terminals + [{"itemId": "old", "command": "other.py"}]
+        assert c.get(url + "/agent", params=params).status_code == 404
+        fake["terminals"] = []
+        assert not c.get(url).json()["thread"]["tasks"]
+        assert c.get(url + "/agent", params=params).status_code == 404
+        fake["terminals"] = terminals
+        wrapper = live_cli.PROC / "31" / "environ"
+        wrapper.write_bytes(b"CODEX_THREAD_ID=other\0CODEX_TOOL_CALL_ID=pool\0")
+        assert c.get(url + "/agent", params=params).status_code == 404
+        wrapper.write_bytes(b"")
+        (launcher / "stat").write_text("30 (python3) " + "0 " * 19 + "50")
+        assert c.get(url + "/agent", params=params).status_code == 404
+
+
 def test_detached_cli_survives_terminal_and_thread_unload(fake, cli_worker):
     for pid, call, tid, cwd in (
         (21, "pool", ID, ROOT / "work"),
@@ -2387,6 +2424,11 @@ def test_nested_kimi_through_shell_uses_visible_parent(fake, cli_worker):
         params = {"task": "proc/33-20/sub"}
         detail = c.get(url + "/agent", params=params).json()
         assert "task" in detail["input"] and "hidden-value" not in str(detail)
+        # An unreadable launcher must not break an existing CLI parent link.
+        (live_cli.PROC / "31" / "environ").unlink()
+        (live_cli.PROC / "32" / "environ").write_bytes(b"")
+        tasks = {t["id"]: t for t in c.get(url).json()["thread"]["tasks"]}
+        assert tasks["proc/32-20/direct"]["parentId"] == "direct"
         (live_cli.PROC / "30" / "stat").write_text("30 (codex) " + "0 " * 19 + "50")
         assert c.get(url + "/agent", params=params).status_code == 404
 
