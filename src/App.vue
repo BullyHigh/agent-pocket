@@ -378,6 +378,36 @@ const canCompact = computed(() =>
   config.value.writable && online.value && compactStatus.value !== 'queued' && !busy.value &&
   !loading.value && !compacting.value && !autoCompacting.value && !!current.value?.latest,
 )
+const cancellingCompacts = ref(new Set<string>())
+const cancelFailed = ref('')
+const canCancelCompact = computed(() => {
+  const request = current.value?.compactRequest
+  return config.value.writable && online.value && !loading.value && compactStatus.value === 'queued' &&
+    !!request && !cancellingCompacts.value.has(request)
+})
+const cancelNotice = computed(() => {
+  const request = current.value?.compactRequest
+  if (!request) return ''
+  if (cancellingCompacts.value.has(request)) return '正在取消排队压缩…'
+  return request === cancelFailed.value ? '未能确认取消结果，请刷新后重试。' : ''
+})
+async function cancelCompact() {
+  const target = id.value
+  const request = current.value?.compactRequest
+  if (!canCancelCompact.value || !request) return
+  cancellingCompacts.value.add(request)
+  cancelFailed.value = ''
+  try {
+    await api.cancelCompact(target, request)
+  } catch (e) {
+    if (target !== id.value) return
+    if (denied(e)) return problem(e)
+    cancelFailed.value = request
+  } finally {
+    if (target === id.value) await sync()
+    cancellingCompacts.value.delete(request)
+  }
+}
 async function compact(target: string, turn: string) {
   if (!canCompact.value || target !== id.value || current.value?.latest !== turn)
     throw new ApiError('会话已更新，请核对后重试。')
@@ -591,7 +621,7 @@ const pendingAgents = computed<Map<string, PendingAgent>>((previous) => {
   if (!thread || loading.value) return agents
   if (pending.value) return previous ?? agents
   for (const task of thread.tasks ?? []) {
-    if (!task.agent || task.terminalId || task.reportTurn) continue
+    if (!task.agent || task.parentId || task.terminalId || task.reportTurn) continue
     const prior = previous?.get(task.id)
     if (prior) agents.set(task.id, { ...prior, task })
     else if (thread.turn && active.value)
@@ -1646,7 +1676,7 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
-  <main>
+  <main :style="{ '--footer-height': footerHeight + 'px' }">
     <aside v-if="demo" class="banner">
       模拟数据 · 不调用 Codex，刷新后清空
     </aside>
@@ -1657,7 +1687,7 @@ onBeforeUnmount(() => {
       v-if="sheet === 'threads'"
       class="threads"
       title="切换会话"
-      return-to-chat
+      return-label="返回对话"
       @close="closeSheet()"
     >
       <template #actions>
@@ -1800,8 +1830,11 @@ onBeforeUnmount(() => {
       :context="api.context"
       :compact="config.writable ? compact : undefined"
       :can-compact="canCompact"
+      :can-cancel-compact="canCancelCompact"
+      :cancel-notice="cancelNotice"
+      @cancel-compact="cancelCompact"
       :compacting="compacting || autoCompacting"
-      :compact-status="autoCompacting ? 'running' : compactStatus"
+      :compact-status="autoCompacting && compactStatus !== 'queued' ? 'running' : compactStatus"
       :load="usage.get"
       :cached="usage.peek()"
       :reset-quota="config.writable ? resetQuota : undefined"
@@ -1820,7 +1853,6 @@ onBeforeUnmount(() => {
       class="feed"
       :style="{
         fontSize: font + 'px',
-        '--footer-height': footerHeight + 'px',
         maxHeight: keyboardFeedHeight ? keyboardFeedHeight + 'px' : undefined,
       }"
       @scroll.passive="scroll"
@@ -1947,8 +1979,14 @@ onBeforeUnmount(() => {
       </div>
       <small v-if="compactStatus === 'sending' || compactStatus === 'queued'" class="compact-hint" role="status">
         <Clock3 v-if="compactStatus === 'sending'" :size="13" aria-label="等待送达" />
-        <Check v-else :size="13" />
-        {{ compactStatus === 'queued' ? '已排队压缩' : '正在提交压缩' }}
+        <Check v-else-if="!cancelNotice" :size="13" />
+        {{ compactStatus === 'queued' ? cancelNotice || '已排队压缩' : '正在提交压缩' }}
+        <button
+          v-if="compactStatus === 'queued'"
+          aria-label="取消排队压缩"
+          :disabled="!canCancelCompact"
+          @click="cancelCompact"
+        >取消</button>
       </small>
     </section>
     <ApprovalSheet
@@ -1982,10 +2020,15 @@ onBeforeUnmount(() => {
       @denied="problem"
       @close="closeSheet()"
     />
-    <BottomSheet v-if="sheet === 'add' && config.writable" title="添加" @close="closeSheet()">
+    <BottomSheet
+      v-if="sheet === 'add' && config.writable"
+      title="添加"
+      return-label="返回菜单"
+      @close="closeSheet()"
+    >
       <div class="add-options">
-        <button @click="picker?.click(); closeSheet()">
-          <Paperclip />添加文件
+        <button v-if="config.canDesktop" @click="replaceAdd('desktop')">
+          <Monitor />远程桌面
         </button>
         <button :disabled="!current || newChat" @click="showSideChat">
           <MessageSquarePlus color="var(--accent)" />侧栏提问
@@ -1993,8 +2036,8 @@ onBeforeUnmount(() => {
           <small v-else-if="!canSideChat">等待服务就绪，可先写问题</small>
           <small v-else-if="sideChip">继续侧问</small>
         </button>
-        <button v-if="config.canDesktop" @click="replaceAdd('desktop')">
-          <Monitor />远程桌面
+        <button @click="picker?.click(); closeSheet()">
+          <Paperclip />添加文件
         </button>
       </div>
     </BottomSheet>

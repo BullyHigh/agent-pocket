@@ -81,7 +81,15 @@ header {
   gap: 6px;
 }
 .threads {
-  height: min(86dvh, 820px);
+  --thread-row: 46px;
+  --target: max(320px, min(86dvh, 820px) - 2 * var(--thread-row));
+  /* Grip and header, filters, list border, optional history bar and return bar. */
+  --fixed: calc(58px + 41px + 1px + var(--history-bar, 0px) + 34px + env(safe-area-inset-bottom));
+  height: min(86dvh, var(--target));
+  height: min(86dvh, var(--fixed) + round(down, var(--target) - var(--fixed), var(--thread-row)));
+}
+.threads:has(.history) {
+  --history-bar: 37px;
 }
 .row[aria-current='true'],
 .directory-options [aria-current='true'] {
@@ -179,7 +187,7 @@ select {
   text-align: left;
   padding: 5px 6px;
   width: 100%;
-  min-height: 46px;
+  min-height: var(--thread-row);
   border-bottom: 1px solid #edf0f4;
 }
 .row div {
@@ -568,6 +576,10 @@ pre code.hljs {
 code {
   font-family: ui-monospace, monospace;
 }
+.working,
+.compact-hint {
+  vertical-align: middle;
+}
 .working {
   display: inline-block;
   font-variant-numeric: tabular-nums;
@@ -580,6 +592,10 @@ code {
   margin-inline-start: 6px;
   color: var(--muted);
   font-size: 12px;
+}
+.compact-hint button {
+  color: var(--accent);
+  padding: 7px 9px;
 }
 footer {
   padding: 3px 5px 0;
@@ -849,6 +865,10 @@ footer > small {
 }
 .add-options {
   padding-bottom: 10px;
+  overflow-y: auto;
+}
+.add-options + .return-to-chat {
+  height: 44px;
 }
 .add-options button {
   width: 100%;

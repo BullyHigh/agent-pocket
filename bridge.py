@@ -13,7 +13,7 @@ from websockets.asyncio.client import unix_connect
 import agent_reports
 import attachments
 from file_access import Scope, codex_home
-from live_cli import live_tasks
+from live_cli import live_tasks, worker_snapshot
 from permissions import MODES, approval_mode
 from projection import (
     MODEL_CONNECTION_ERROR,
@@ -560,40 +560,65 @@ async def _terminals(rpc, thread):
     return terminals
 
 
-async def running_tasks(rpc, thread, projects, *, all_chats=False):
-    """Current terminals, CLI workers and direct children, independent of history pages."""
-    terminals = await _terminals(rpc, thread)
-    live = await asyncio.to_thread(live_tasks, thread, terminals)
-    if thread["status"]["type"] == "notLoaded":
-        return live
-    tid = thread["id"]
-    tasks = {task["id"]: task for task in live}
-    paths = set(map(str, projects.values()))
+async def _children(rpc, thread, projects, workers, all_chats):
+    """Follow verified parent links. Session IDs alone never authorize a worker."""
+    root = thread["id"]
+    owners = {w.tid for w in workers if w.session == root}
+    if thread["status"]["type"] == "notLoaded" and not owners - {root}:
+        return {}
+    seen = {root}
+    children = {}
+    pending = deque([root])
     try:
         async with asyncio.timeout(1):
-            async for child in _rows(
-                rpc,
-                "thread/list",
-                parentThreadId=tid,
-                limit=100,
-                sourceKinds=[
-                    "subAgent",
-                    "subAgentThreadSpawn",
-                    "subAgentReview",
-                    "subAgentCompact",
-                    "subAgentOther",
-                ],
-            ):
-                if (
-                    child.get("parentThreadId") != tid
-                    or child["status"]["type"] != "active"
-                    or (not all_chats and child.get("cwd") not in paths)
+            while pending:
+                parent = pending.popleft()
+                async for child in _rows(
+                    rpc,
+                    "thread/list",
+                    parentThreadId=parent,
+                    limit=100,
+                    sourceKinds=[
+                        "subAgent",
+                        "subAgentThreadSpawn",
+                        "subAgentReview",
+                        "subAgentCompact",
+                        "subAgentOther",
+                    ],
                 ):
-                    continue
-                task = child_task(child)
-                tasks[task["id"]] = task
+                    cid = child["id"]
+                    if (
+                        cid in seen
+                        or child.get("parentThreadId") != parent
+                        or (not all_chats and project(child, projects) is None)
+                    ):
+                        continue
+                    seen.add(cid)
+                    active = child["status"]["type"] == "active"
+                    if active or cid in owners:
+                        children[cid] = child
+                    if active:
+                        pending.append(cid)
     except (RpcError, TimeoutError):
         pass
+    return children
+
+
+async def running_tasks(rpc, thread, projects, *, all_chats=False):
+    terminals = await _terminals(rpc, thread)
+    workers = await asyncio.to_thread(worker_snapshot)
+    children = await _children(rpc, thread, projects, workers, all_chats)
+    live = await asyncio.to_thread(
+        live_tasks, thread, terminals, children=children.values(), workers=workers
+    )
+    tasks = {task["id"]: task for task in live}
+    for child in children.values():
+        if child["status"]["type"] != "active":
+            continue
+        task = child_task(child)
+        if child["parentThreadId"] != thread["id"]:
+            task["parentId"] = "agent/" + child["parentThreadId"]
+        tasks[task["id"]] = task
     return list(tasks.values())
 
 
@@ -609,15 +634,23 @@ async def agent_detail(rpc, tid, task, turn, projects, *, all_chats=False):
         raise HTTPException(404, "未找到这个子 Agent 的任务记录")
     if task.startswith("proc/"):
         rows = await _terminals(rpc, thread)
-        if data := await asyncio.to_thread(live_tasks, thread, rows, task):
+        workers = await asyncio.to_thread(worker_snapshot)
+        children = await _children(rpc, thread, projects, workers, all_chats)
+        data = await asyncio.to_thread(
+            live_tasks, thread, rows, task, children=children.values(), workers=workers
+        )
+        if data:
             return data
         raise HTTPException(404, "进程已结束或无法读取")
     if task.startswith("agent/"):
         child_id = task.removeprefix("agent/")
         child = await _read_thread(rpc, child_id)
-        if child.get("parentThreadId") != tid or (
-            not all_chats and project(child, projects) is None
-        ):
+        if child.get("parentThreadId") != tid:
+            children = await _children(rpc, thread, projects, [], all_chats)
+            if child_id not in children:
+                raise HTTPException(404, "未找到这个子 Agent")
+            child = children[child_id]
+        if not all_chats and project(child, projects) is None:
             raise HTTPException(404, "未找到这个子 Agent")
         agent = child_task(child)
         latest_turn = await latest(rpc, child_id)
@@ -665,6 +698,15 @@ async def agent_detail(rpc, tid, task, turn, projects, *, all_chats=False):
         ):
             raise HTTPException(404, "未找到子 Agent 记录")
         index = int(position)
+
+    async def terminal_detail(row, data):
+        if data["status"] == "inProgress" and data["name"] == "Kimi Code":
+            live = await asyncio.to_thread(live_tasks, thread, [row], task)
+            if live:
+                live["input"] = live["input"] or data["input"]
+                return live
+        return data
+
     # Running terminals can appear before the command is written into history.
     if turn:
         try:
@@ -676,13 +718,13 @@ async def agent_detail(rpc, tid, task, turn, projects, *, all_chats=False):
             if item.get("type") == "commandExecution" and (
                 data := cli_detail(item, index)
             ):
-                return data
+                return await terminal_detail(item, data)
             raise HTTPException(404, "这条记录不是子 Agent")
     async for row in _rows(
         rpc, "thread/backgroundTerminals/list", threadId=tid, limit=100
     ):
         if row.get("itemId") == task and (data := cli_detail(row, index)):
-            return data
+            return await terminal_detail(row, data)
     raise HTTPException(404, "未找到子 Agent 记录")
 
 

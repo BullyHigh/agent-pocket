@@ -25,6 +25,8 @@ __all__ = [
     "cli_detail",
     "command_detail",
     "error_hint",
+    "kimi_args",
+    "kimi_card",
     "project_item",
     "terminal_task",
     "terminal_tasks",
@@ -311,6 +313,118 @@ def cli_args(args, *, loop_variable=None, python=False, literal=False):
     return agent, prompt
 
 
+# Only prompt mode is a task. Exclude interactive sessions and management commands.
+_KIMI_FLAGS = frozenset(
+    [
+        "-c",
+        "--continue",
+        "-y",
+        "--yolo",
+        "--auto",
+        "--stdin",
+        "--plan",
+        "-C",
+        "--yes",
+        "--auto-approve",
+    ]
+)
+_KIMI_OPTIONS = frozenset(
+    [
+        "-m",
+        "--model",
+        "--file",
+        "--output-format",
+        "--skills-dir",
+        "--agent",
+        "--agent-file",
+        "--add-dir",
+        "--environment",
+        "--environment-cwd",
+        "--worktree-base",
+    ]
+)
+_KIMI_OPTIONAL = frozenset(["-S", "--session", "-r", "--resume", "-w", "--worktree"])
+
+
+def _kimi_args(args, *, literal=False, python=False):
+    """Parse a direct ``kimi -p`` call; return (agent, prompt, stream_json)."""
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in {"-h", "--help", "-V", "--version"}:
+            return None
+    prompt = None
+    model = ""
+    stream_json = False
+    index = 0
+    while index < len(args):
+        word = args[index]
+        index += 1
+        if word == "--" or (not literal and not python and word.startswith((">", "<"))):
+            break
+        if not word.startswith("-") or word == "-":
+            return None
+        flag, sep, value = word.partition("=")
+        if flag in ("-p", "--prompt"):
+            if sep:
+                prompt = value
+            elif index < len(args) and not args[index].startswith(("-", "<", ">")):
+                prompt = args[index]
+                index += 1
+            elif prompt is None:
+                prompt = ""
+        elif flag in _KIMI_FLAGS:
+            if sep:
+                return None
+        elif flag in _KIMI_OPTIONAL:
+            if not sep and index < len(args) and not args[index].startswith("-"):
+                index += 1
+        elif flag in _KIMI_OPTIONS:
+            if sep:
+                setting = value
+            elif index < len(args):
+                setting = args[index]
+                index += 1
+            else:
+                return None
+            if flag in ("-m", "--model"):
+                model = setting
+            elif flag == "--output-format":
+                stream_json = setting == "stream-json"
+        else:
+            return None
+    if prompt is None:
+        return None
+    if not python and not literal:
+        prompt = prompt.replace("\n;", "\n")
+        if re.fullmatch(r"\$(?:\w+|\{\w+\})", prompt):
+            prompt = ""
+    if not re.fullmatch(r"(?:kimi-code/)?[\w.-]{1,60}", model):
+        model = ""
+    info = [_command_text(model)] if model else []
+    if python:
+        info.append("经 Python 调用")
+    agent = {"name": "Kimi Code", "info": " · ".join(info), "preview": _preview(prompt)}
+    return agent, prompt, stream_json
+
+
+def kimi_card(agent, session):
+    if session.get("model"):
+        agent["name"] = session["model"]
+        agent["info"] = "Kimi Code"
+    if effort := _effort(session.get("effort")):
+        agent["effort"] = effort
+    if session["input"]:
+        agent["preview"] = _preview(session["input"])
+
+
+def kimi_args(args, *, literal=False, python=False):
+    parsed = _kimi_args(args, literal=literal, python=python)
+    if parsed is None:
+        return None
+    return parsed[0], parsed[1]
+
+
 _PYTHON = re.compile(r"^\s*(?:[\w./-]+/)?python(?:3(?:\.\d+)?)?[ \t]+")
 
 
@@ -366,15 +480,13 @@ def _python_argv(script):
         ):
             continue
         words = [a.value for a in argv]
-        if (
-            len(words) < 2
-            or words[0].rsplit("/", 1)[-1] != "codex"
-            or words[1] != "exec"
-        ):
+        if not words or words[0].rsplit("/", 1)[-1] not in {"codex", "kimi"}:
+            continue
+        if words[0].rsplit("/", 1)[-1] == "codex" and words[1:2] != ["exec"]:
             continue
         if found is not None:
             return
-        found = words[2:]
+        found = words
     return found
 
 
@@ -382,9 +494,13 @@ def _cli_call(script):
     """Use the same recognition for the task list, history and detail view."""
     if "codex" not in script:
         return
-    args = _python_argv(script)
-    if args is not None:
-        if details := cli_args(args, python=True):
+    words = _python_argv(script)
+    if words is not None:
+        if (
+            words[0].rsplit("/", 1)[-1] == "codex"
+            and words[1:2] == ["exec"]
+            and (details := cli_args(words[2:], python=True))
+        ):
             return *details, True
         return
     for words in _invocations(script):
@@ -394,6 +510,23 @@ def _cli_call(script):
             and (details := cli_args(words[2:]))
         ):
             return *details, False
+
+
+def _kimi_call(script):
+    if "kimi" not in script:
+        return
+    words = _python_argv(script)
+    if words is not None:
+        if words[0].rsplit("/", 1)[-1] == "kimi" and (
+            details := _kimi_args(words[1:], python=True)
+        ):
+            agent, prompt, stream_json = details
+            return agent, prompt, True, stream_json
+        return
+    for words in _invocations(script):
+        if words[0].rsplit("/", 1)[-1] == "kimi" and (details := _kimi_args(words[1:])):
+            agent, prompt, stream_json = details
+            return agent, prompt, False, stream_json
 
 
 _PREVIEW_PROGRAMS = frozenset(
@@ -537,8 +670,8 @@ def _single_task(row: dict) -> dict:
         task["startedAtMs"] = row["startedAtMs"]
     summary = _preview(row.get("summary"))
     script = _script(row.get("command") or "")
-    if call := _cli_call(script):
-        agent, _, _ = call
+    if call := _cli_call(script) or _kimi_call(script):
+        agent = call[0]
         if summary:
             agent["preview"] = summary
         return dict(task, agent=True, **agent)
@@ -656,6 +789,35 @@ def _cli_output(raw, *, structured_only=False):
     ).strip()
 
 
+def _kimi_output(raw, stream_json=False, structured_only=False):
+    """Return only Kimi's assistant text, not stream-json events or tools."""
+    text = _ANSI.sub("", raw or "")
+    if stream_json or structured_only:
+        messages = []
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(event, dict) and event.get("role") == "assistant":
+                content = event.get("content")
+                if isinstance(content, str) and content:
+                    messages.append(agent_text(content))
+        return "\n\n".join(dict.fromkeys(messages))
+    lines = []
+    for line in text.splitlines():
+        if re.match(
+            r"^(?:kimi version |To resume this session: |Warning: |"
+            r"\d{4}-\d\d-\d\dT\S+\s+(?:WARN|INFO|ERROR) )",
+            line,
+        ):
+            continue
+        if line.startswith(("• ", "  ")):
+            line = line[2:]
+        lines.append(line)
+    return agent_text("\n".join(lines))
+
+
 def cli_detail(item, index=None):
     command = _script(item.get("command") or "")
     if batch := _batch(command):
@@ -706,6 +868,26 @@ def cli_detail(item, index=None):
             # Python can capture stdout and print unrelated diagnostics.
             "output": _cli_output(output, structured_only=python),
             "status": status,
+        }
+    if call := _kimi_call(command):
+        agent, prompt, python, stream_json = call
+        if not python and (not prompt or prompt == "-"):
+            # Only literal here-documents are recoverable without evaluating a shell.
+            literal = re.search(
+                r"""(?m)\bkimi\b[^\n;|&<>]*?<<\s*(['"])(\w+)\1[ \t]*\n([\s\S]*?)^\2[ \t]*$""",
+                command,
+            )
+            prompt = literal[3] if literal else ""
+        agent.pop("preview", None)
+        return {
+            **agent,
+            "input": agent_text(prompt),
+            "output": _kimi_output(
+                _command_output(item, command),
+                stream_json=stream_json,
+                structured_only=python,
+            ),
+            "status": item.get("status", "inProgress"),
         }
     return None
 
@@ -863,7 +1045,8 @@ def _activity(item_id: str, kind: str, item: dict) -> dict:
     if kind == "commandExecution":
         result["hasCommand"] = True
         running = item.get("status") == "inProgress"
-        if running or "codex" in (item.get("command") or ""):
+        command = item.get("command") or ""
+        if running or "codex" in command or "kimi" in command:
             tasks = terminal_tasks(item)
             task = tasks[0]
             if task["id"].startswith("batch/"):

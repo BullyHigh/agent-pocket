@@ -685,6 +685,7 @@ try {
   let withCards = true
   let used = 6
   let compactState, releaseQueuedCompact
+  let compactRequestId, compactCancels = 0
   const queuedCompactAck = new Promise((resolve) => { releaseQueuedCompact = resolve })
   let contextUsed = 100
   const resets = []
@@ -704,8 +705,16 @@ try {
       assert.deepEqual(r.request().postDataJSON(), { id: targetId, turn: 't' })
       return queuedCompactAck.then(() => {
         compactState = 'queued'
+        compactRequestId = crypto.randomUUID()
         return r.fulfill({ json: { status: compactState } })
       })
+    }
+    if (path === '/api/compact/cancel') {
+      assert.equal(r.request().method(), 'POST')
+      assert.deepEqual(r.request().postDataJSON(), { id: targetId, request: compactRequestId })
+      compactCancels++
+      compactState = undefined
+      return r.fulfill({ json: { ok: true } })
     }
     if (path === '/api/usage/reset') {
       assert.equal(r.request().method(), 'POST')
@@ -749,6 +758,7 @@ try {
           turn: 't',
           latest: 't',
           compact: compactState,
+          compactRequest: compactState === 'queued' ? compactRequestId : undefined,
           tasks: [
             { id: 'a', name: 'DeepSeek', agent: true, info: 'Codex CLI · 只读' },
             { id: 'b', name: 'python', agent: false },
@@ -776,8 +786,33 @@ try {
   await queueCompact.getByLabel('等待送达').waitFor()
   assert.equal(await manage.getByText(/正在压缩上下文/).count(), 0)
   releaseQueuedCompact()
-  await manage.getByText('压缩已排队').waitFor()
-  assert.ok(await queueCompact.isDisabled())
+  const settingsCancel = manage
+    .getByRole('dialog')
+    .getByRole('button', { name: '取消排队压缩' })
+  await settingsCancel.waitFor()
+  assert.doesNotMatch(await manage.locator('.context').innerText(), /会话空闲后自动压缩|可关闭页面/)
+  // Cancel from the settings sheet, then queue again.
+  await settingsCancel.click()
+  await settingsCancel.waitFor({ state: 'detached' })
+  assert.ok(await queueCompact.isEnabled())
+  await queueCompact.click()
+  await settingsCancel.waitFor()
+  // Cancel from the chat hint, then queue again.
+  await manage.getByLabel('关闭配置').click()
+  await manage.getByRole('dialog').waitFor({ state: 'hidden' })
+  const hintCancel = manage.locator('.compact-hint').getByLabel('取消排队压缩')
+  const centers = await manage.locator('.working, .compact-hint, .compact-hint button')
+    .evaluateAll(nodes => nodes.map(node => {
+      const box = node.getBoundingClientRect()
+      return box.y + box.height / 2
+    }))
+  assert.ok(Math.max(...centers) - Math.min(...centers) < 1)
+  await hintCancel.click()
+  await hintCancel.waitFor({ state: 'detached' })
+  await manage.locator('.chat-bar').getByText('运行中', { exact: true }).tap()
+  await queueCompact.click()
+  await settingsCancel.waitFor()
+  assert.equal(compactCancels, 2)
   await manage.getByRole('button', { name: '重置卡 2 张' }).click()
   await manage.getByText(/2 张卡暂未提供有效期/).waitFor()
   withCards = false
@@ -861,7 +896,7 @@ try {
   const helper = tray.getByRole('button', { name: /子Agent.*1/ })
   await helper.click()
   await tray.getByText(/Codex CLI · 只读/).waitFor()
-  const card = await tray.boundingBox()
+  const card = await tray.locator('section').boundingBox()
   assert.ok(card.y + card.height <= (await bar.boundingBox()).y)
   // A single task should fit without an extra scroll inside the card.
   assert.ok(await tray.locator('section').evaluate((el) => el.scrollHeight <= el.clientHeight))
@@ -1575,6 +1610,7 @@ try {
   let offline = false
   let canSideChat = false
   let agentReads = 0
+  let kimiExited = false
   let details = 0
   const pages = []
   let onReconnect
@@ -1607,6 +1643,18 @@ try {
         assert.equal(url.searchParams.get('turn'), 'turn')
         return r.fulfill({ json: {
           name: 'DeepSeek', input: '检查样式', output: '样式通过', status: 'completed',
+        } })
+      }
+      if (task === 'proc/3-123/c') {
+        if (kimiExited) return r.fulfill({ status: 404, json: { detail: '进程已结束或无法读取' } })
+        return r.fulfill({ json: {
+          name: 'k3.2-flash',
+          info: 'Kimi Code',
+          input: 'Kimi 会话输入',
+          output: 'Kimi 会话输出',
+          status: 'inProgress',
+          kimiSession: true,
+          lastUsage: { input: 12345, output: 678 },
         } })
       }
       const cli = task === 'cli'
@@ -1722,6 +1770,13 @@ try {
   const agentLines = real.locator('.feed .tool-line[aria-haspopup="dialog"]')
   const cliLine = agentLines.filter({ hasText: 'DeepSeek-Flash' })
   await cliLine.getByText('进行中').waitFor()
+  assert.ok(await cliLine.evaluate(row => {
+    const title = row.querySelector('.summary').getBoundingClientRect()
+    const arrow = row.querySelector('svg:last-child').getBoundingClientRect()
+    const status = row.querySelector('small').getBoundingClientRect()
+    return Math.abs(arrow.left - title.right - parseFloat(getComputedStyle(row).columnGap)) < 1 &&
+      arrow.right <= status.left
+  }))
   await agentLines.filter({ hasText: 'gpt-6' }).getByText('进行中').waitFor()
   assert.equal(await agentLines.count(), 2)
   // A later reply must stay below the running agents, both live and after sync.
@@ -1783,6 +1838,11 @@ try {
   await agentLines.getByText('gpt-6 · 已启动').waitFor({ state: 'hidden' })
   assert.equal(await agentLines.count(), 4)
   await four.click()
+  const panel = tasks.locator('section')
+  const fourRows = await panel.boundingBox()
+  await commands.click()
+  assert.ok(Math.abs((await panel.boundingBox()).height - fourRows.height) < 1)
+  await four.click()
   await tasks.getByText('任务 · 检查样式').click()
   await result.getByText('样式通过').waitFor()
   await real.goBack()
@@ -1827,6 +1887,7 @@ try {
   await summary.waitFor()
   await agents.click()
   await tasks.getByText(/Codex 内置 · Atlas/).waitFor()
+  assert.ok((await panel.boundingBox()).height < fourRows.height)
   await tasks.getByText('DeepSeek-Flash').waitFor()
   await tasks.getByText('任务 · 审查最新提交的代码').waitFor()
   const preview = tasks.getByText(/任务 · 检查手机端/)
@@ -1876,12 +1937,57 @@ try {
   await commands.click()
   // A wrapper in the transcript should not reappear as Bash while its
   // individual workers are present in the background terminal list.
-  thread.tasks = ['甲', '乙'].map((name, i) => ({
-    id: 'proc/' + i + '-123/c', terminalId: 'c', name, agent: true,
-  }))
+  thread.tasks = [
+    { id: 'proc/3-123/c', name: 'k3.2-flash', info: 'Kimi Code', parentId: 'proc/2-123/c' },
+    { id: 'proc/1-123/c', name: 'DeepSeek' },
+    { id: 'proc/2-123/c', name: 'Kimi Code', parentId: 'proc/1-123/c' },
+  ].map(task => ({ ...task, terminalId: 'c', agent: true }))
   await real.clock.fastForward(3100)
   await tasks.getByRole('button', { name: /Bash/ }).waitFor({ state: 'hidden' })
-  await agents.waitFor()
+  const nested = tasks.getByRole('button', { name: /子Agent.*3/ })
+  const chatLayout = () => real.evaluate(() => [
+    document.querySelector('footer').offsetHeight,
+    document.querySelector('.feed').scrollTop,
+  ])
+  const collapsedLayout = await chatLayout()
+  await nested.click()
+  assert.deepEqual(await tasks.locator('.entry strong').allInnerTexts(),
+    ['DeepSeek', 'Kimi Code', 'k3.2-flash'])
+  const agentOffsets = await tasks.locator('.entry strong').evaluateAll(nodes =>
+    nodes.map(node => node.getBoundingClientRect().left))
+  assert.ok(agentOffsets[0] < agentOffsets[1] && agentOffsets[1] < agentOffsets[2])
+  await tasks.locator('.entry').last().click()
+  await agentPage.getByText('k3.2-flash').waitFor()
+  const kimiDetail = await agentPage.innerText()
+  assert.match(kimiDetail, /Kimi Code/)
+  assert.match(kimiDetail, /运行中/)
+  assert.match(kimiDetail, /Kimi 会话输入/)
+  assert.match(kimiDetail, /Kimi 会话输出/)
+  assert.match(kimiDetail, /最近一次调用.*输入\s*12,?345.*输出\s*678\s*tokens/)
+  const kimiWorking = agentPage.getByRole('status')
+  assert.equal(await kimiWorking.innerText(), '工作中')
+  assert.equal(await kimiWorking.evaluate(el => el.getAnimations().length), 0)
+  kimiExited = true
+  await real.clock.fastForward(3100)
+  await agentPage.getByText('已结束', { exact: true }).waitFor()
+  assert.equal(await kimiWorking.count(), 0)
+  await agentPage.getByText('Kimi 会话输出').waitFor()
+  await agentPage.getByLabel('关闭子Agent 详情').click()
+  await agentPage.waitFor({ state: 'hidden' })
+  thread.tasks.push(...Array.from({ length: 6 }, (_, i) => ({
+    ...thread.tasks[0], id: 'proc/' + (4 + i) + '-123/c',
+  })))
+  await real.clock.fastForward(3100)
+  await tasks.getByRole('button', { name: /子Agent.*9/ }).waitFor()
+  assert.deepEqual(await chatLayout(), collapsedLayout)
+  assert.equal(await panel.evaluate(el => {
+    const bottom = el.getBoundingClientRect().bottom
+    return [...el.children].filter(row => row.getBoundingClientRect().bottom <= bottom).length
+  }), 5)
+  await panel.locator('.entry').last().scrollIntoViewIfNeeded()
+  assert.ok(await panel.evaluate(el => el.scrollTop > 0))
+  await tasks.getByLabel('收起任务详情').click()
+  assert.deepEqual(await chatLayout(), collapsedLayout)
   thread.tasks = []
   await real.clock.fastForward(3000)
   await tasks.getByRole('button', { name: /Bash.*1/ }).waitFor()
@@ -2641,6 +2747,18 @@ try {
   })
   const mainDraft = desktop.getByLabel('消息', { exact: true })
   await mainDraft.fill('保留主对话草稿')
+  await desktop.getByLabel('添加', { exact: true }).tap()
+  const addMenu = desktop.getByRole('dialog', { name: '添加', exact: true })
+  const backToMenu = addMenu.getByRole('button', { name: '返回菜单' })
+  await backToMenu.waitFor()
+  const fileOption = await addMenu.getByText('添加文件').boundingBox()
+  const sideOption = await addMenu.getByText('侧栏提问').boundingBox()
+  assert.ok((await addMenu.getByText('远程桌面').boundingBox()).y < sideOption.y)
+  assert.ok(sideOption.y < fileOption.y)
+  assert.ok((await backToMenu.boundingBox()).y >= fileOption.y + fileOption.height)
+  await backToMenu.tap()
+  await addMenu.waitFor({ state: 'hidden' })
+  assert.equal(await mainDraft.inputValue(), '保留主对话草稿')
   await desktop.getByLabel('添加', { exact: true }).tap()
   await desktop.getByRole('button', { name: '远程桌面' }).tap()
   const remote = desktop.getByRole('dialog', { name: '远程桌面' })

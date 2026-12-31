@@ -229,6 +229,11 @@ class TurnTarget(BaseModel):
     turn: str = Field(min_length=1, max_length=128)
 
 
+class CancelCompact(BaseModel):
+    id: UUID
+    request: UUID
+
+
 class Receipt(BaseModel):
     id: UUID
     revision: str
@@ -248,6 +253,16 @@ class QueueAction(BaseModel):
     neighbor: str | None = Field(default=None, min_length=1, max_length=256)
     turn: str | None = None
     text: str = Field(default="", max_length=100000)
+
+
+@dataclass
+class Compaction:
+    # Only a waiting request has a cancellation token.
+    request: UUID | None = None
+
+    @property
+    def status(self):
+        return "queued" if self.request else "running"
 
 
 @dataclass
@@ -440,7 +455,7 @@ def create_app(cfg: Settings):
         raise ValueError("AGENT_POCKET_DESKTOP 需指定本机 X11 显示器，如 :99")
     viewers = asyncio.Semaphore(2)
     network = NetworkChecks(cfg.write and os.getenv("AGENT_POCKET_NETWORK_SOCKET"))
-    compactions: dict[str, str] = {}
+    compactions: dict[str, Compaction] = {}
     compact_results = OrderedDict()
     inboxes: dict[tuple[str, str], Inbox] = {}
     requests: dict[UUID, Run] = {}
@@ -682,8 +697,10 @@ def create_app(cfg: Settings):
                 ):
                     summary["autoCompacting"] = True
                 if cfg.write:
-                    if tid in compactions:
-                        summary["compact"] = compactions[tid]
+                    if job := compactions.get(tid):
+                        summary["compact"] = job.status
+                        if job.request:
+                            summary["compactRequest"] = str(job.request)
                     elif tid in compact_results:
                         status, expires = compact_results[tid]
                         if expires > time.monotonic():
@@ -1066,11 +1083,13 @@ def create_app(cfg: Settings):
         if len(compact_results) > 128:
             compact_results.popitem(last=False)
 
-    async def compact_when_idle(tid, cwd):
+    async def compact_when_idle(tid, cwd, job):
         status = "failed"
         try:
             while True:
                 await asyncio.sleep(COMPACT_POLL_SECONDS)
+                if compactions.get(tid) is not job:
+                    return
                 if tid in active:
                     continue
                 async with bridge.connect() as rpc:
@@ -1082,14 +1101,23 @@ def create_app(cfg: Settings):
                     if thread["status"]["type"] == "active":
                         continue
                     async with start_lock:
+                        # Cancellation or requeueing may have won during inspection.
+                        if compactions.get(tid) is not job:
+                            return
                         turn = await bridge.latest(rpc, tid)
                         if not turn:
                             return
-                        if not await bridge.try_compact(
-                            rpc, thread, turn, cfg.projects, all_chats=cfg.all_chats
-                        ):
-                            continue
-                        compactions[tid] = "running"
+                        try:
+                            if not await bridge.try_compact(
+                                rpc, thread, turn, cfg.projects, all_chats=cfg.all_chats
+                            ):
+                                continue
+                        except RPC_ERRORS:
+                            # A lost acknowledgement can still mean native start.
+                            # Invalidate cancellation before releasing the lock.
+                            job.request = None
+                            raise
+                        job.request = None
                     status = await bridge.compact_result(rpc, tid, turn["id"])
                     return
         except HTTPException:
@@ -1099,7 +1127,22 @@ def create_app(cfg: Settings):
             LOG.warning("Queued compaction error %s", type(exc).__name__)
             status = "unknown"
         finally:
-            finish_compact(tid, status)
+            if compactions.get(tid) is job:
+                finish_compact(tid, status)
+
+    @app.post("/api/compact/cancel")
+    async def cancel_compact(p: CancelCompact):
+        if not cfg.write:
+            raise HTTPException(403, "只读模式")
+        tid = str(p.id)
+        async with bridge.connect() as rpc:
+            await bridge.inspect_thread(rpc, tid, cfg.projects, all_chats=cfg.all_chats)
+        async with start_lock:
+            job = compactions.get(tid)
+            if not job or job.request != p.request:
+                raise HTTPException(409, "该压缩请求已不在排队中。")
+            del compactions[tid]
+        return {"ok": True}
 
     @app.post("/api/compact")
     async def compact(p: TurnTarget):
@@ -1112,7 +1155,7 @@ def create_app(cfg: Settings):
                     rpc, tid, cfg.projects, all_chats=cfg.all_chats
                 )
                 if tid in compactions:
-                    return {"status": compactions[tid]}
+                    return {"status": compactions[tid].status}
                 turn = await bridge.latest(rpc, tid)
                 if not turn or turn["id"] != p.turn:
                     raise HTTPException(409, "会话已更新，请核对后重试。")
@@ -1120,12 +1163,14 @@ def create_app(cfg: Settings):
                 if tid in active or not await bridge.try_compact(
                     rpc, thread, turn, cfg.projects, all_chats=cfg.all_chats
                 ):
-                    compactions[tid] = "queued"
-                    task = asyncio.create_task(compact_when_idle(tid, thread["cwd"]))
+                    job = compactions[tid] = Compaction(request=uuid4())
+                    task = asyncio.create_task(
+                        compact_when_idle(tid, thread["cwd"], job)
+                    )
                     jobs.add(task)
                     task.add_done_callback(jobs.discard)
                     return {"status": "queued"}
-                compactions[tid] = "running"
+                compactions[tid] = Compaction()
             status = "unknown"
             try:
                 status = await bridge.compact_result(rpc, tid, p.turn)

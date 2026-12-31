@@ -187,14 +187,32 @@ function updateQueue(thread: Thread, queue: Submit[]) {
 const copy = <T>(x: T) => structuredClone(x)
 let cardAvailable = true
 const compacted = new Set<string>()
+function finishQueuedCompact(thread: Thread) {
+  if (!thread.compactRequest) return
+  compacted.add(thread.id)
+  delete thread.compactRequest
+  thread.compact = 'completed'
+}
 export const preview: Client = {
   async context(id) {
     return { used: compacted.has(id) ? 12920 : 103360, limit: 258400 }
   },
   async compact(id) {
+    const thread = threads.find((t) => t.id === id)
+    if (thread?.turn) {
+      thread.compactRequest ??= crypto.randomUUID()
+      thread.compact = 'queued'
+      return { status: 'queued' }
+    }
     await new Promise(resolve => setTimeout(resolve, 1000))
     compacted.add(id)
     return { status: 'completed' }
+  },
+  async cancelCompact(id, request) {
+    const thread = threads.find((t) => t.id === id)
+    if (thread?.compactRequest !== request) throw new ApiError('该压缩请求已不在排队中。', undefined, 409)
+    delete thread.compactRequest
+    delete thread.compact
   },
   async resetQuota() {
     if (!cardAvailable) return { outcome: 'noCredit' }
@@ -346,6 +364,7 @@ export const preview: Client = {
       }
       messages[t.id] = []
     } else threads.splice(threads.indexOf(t), 1)
+    if (t.compact === 'completed') delete t.compact
     threads.unshift(t)
     const id = t.id,
       turn = crypto.randomUUID()
@@ -381,7 +400,7 @@ export const preview: Client = {
         if (next && q) {
           updateQueue(t, q)
           void preview.send(next)
-        }
+        } else finishQueuedCompact(t)
         clearInterval(timer)
         listeners.get(id)?.(null)
       }
@@ -415,6 +434,7 @@ export const preview: Client = {
       t.state = 'interrupted'
       delete t.turn
       delete t.turnStartedAt
+      finishQueuedCompact(t)
     }
   },
   listen(id, listener) {

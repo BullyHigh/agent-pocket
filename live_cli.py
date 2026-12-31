@@ -1,20 +1,52 @@
-"""Best-effort Linux discovery of Codex CLI workers including detached launchers."""
+"""Best-effort Linux discovery of Codex and Kimi Code workers."""
 
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
-from projection import agent_text, cli_args, terminal_tasks
+import kimi_session
+from projection import agent_text, cli_args, kimi_args, kimi_card, terminal_tasks
 
 PROC = Path("/proc")
 
 
-def _started(process):
-    # Field 22 follows the parenthesized command, which can contain spaces.
-    return int((process / "stat").read_bytes().rsplit(b") ", 1)[1].split()[19])
+def _stat(process):
+    # Fields 4 and 22 follow the parenthesized command, which can contain spaces.
+    fields = (process / "stat").read_bytes().rsplit(b") ", 1)[1].split()
+    return fields[1].decode(), int(fields[19])
 
 
-def _workers(tid, terminals, root):
+@dataclass
+class Worker:
+    process: Path
+    parent: str
+    start: int
+    started_ms: int
+    tid: str
+    session: str
+    calls: list[str]
+    kimi: bool
+
+    def parse(self):
+        argv = (self.process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        binary = argv[0].rsplit(b"/", 1)[-1]
+        args = [arg.decode(errors="replace") for arg in argv[1:]]
+        if self.kimi:
+            if binary not in (b"kimi", b"kimi-code"):
+                return
+            if not args and binary == b"kimi-code":
+                # Kimi rewrites its entire argv after startup. Don't guess a
+                # prompt from redirected logs, stdin or unrelated sessions.
+                if (self.process / "exe").readlink().name not in ("kimi", "kimi-code"):
+                    return
+                return {"name": "Kimi Code", "info": "", "preview": ""}, ""
+            return kimi_args(args, literal=True)
+        if binary == b"codex" and args[:1] == ["exec"]:
+            return cli_args(args[1:], literal=True)
+
+
+def _workers():
     if not hasattr(os, "getuid"):
         return
     try:
@@ -27,80 +59,185 @@ def _workers(tid, terminals, root):
         )
     except (OSError, ValueError, StopIteration, IndexError):
         return
-    thread = b"CODEX_THREAD_ID=" + tid.encode()
-    call = b"CODEX_TOOL_CALL_ID="
-    calls = {call + key.encode(): key for key in terminals}
     for p in processes:
         if not p.name.isdecimal():
             continue
         try:
-            if (
-                p.stat().st_uid != os.getuid()
-                or (p / "comm").read_bytes() != b"codex\n"
-            ):
+            if p.stat().st_uid != os.getuid():
                 continue
-            start = _started(p)
-            # processId in backgroundTerminals/list is a session handle, not
-            # a PID. Codex passes these two IDs through shell and Python wrappers.
-            env = (p / "environ").read_bytes().split(b"\0")
-            if thread not in env:
+            comm = (p / "comm").read_bytes().strip()
+            if comm not in (b"codex", b"kimi", b"kimi-code"):
                 continue
-            key = next((calls[e] for e in env if e in calls), None)
-            if not key:
-                # A scheduler may outlive both its terminal and the loaded thread.
-                # Require an unambiguous call ID and the verified working tree.
-                ids = {e[len(call) :] for e in env if e.startswith(call)}
-                if len(ids) != 1:
-                    continue
-                raw = ids.pop()
-                if not re.fullmatch(rb"[a-zA-Z0-9_.-]{1,160}", raw):
-                    continue
-                if not (p / "cwd").readlink().is_relative_to(root):
-                    continue
-                key = raw.decode()
-            argv = (p / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
-            if (
-                argv[0].rsplit(b"/", 1)[-1] != b"codex"
-                or argv[1:2] != [b"exec"]
-                or start != _started(p)
-            ):
-                continue
-            yield (
-                key,
-                f"proc/{p.name}-{start}/{key}",
+            parent, start = _stat(p)
+            # Keep only scope identifiers, never the rest of the environment.
+            ids = {}
+            calls = []
+            for entry in (p / "environ").read_bytes().split(b"\0"):
+                key, _, value = entry.partition(b"=")
+                if key in (b"CODEX_THREAD_ID", b"CODEX_SESSION_ID"):
+                    ids[key] = value.decode()
+                elif key == b"CODEX_TOOL_CALL_ID":
+                    calls.append(value.decode())
+            yield Worker(
+                p,
+                parent,
+                start,
                 boot * 1000 + start * 1000 // ticks,
-                [arg.decode(errors="replace") for arg in argv[2:]],
+                ids.get(b"CODEX_THREAD_ID", ""),
+                ids.get(b"CODEX_SESSION_ID", ""),
+                calls,
+                comm != b"codex",
             )
         except (OSError, ValueError, IndexError):
-            # The worker may have exited or procfs may restrict access.
             continue
 
 
-def live_tasks(thread, rows, detail=None):
+def worker_snapshot():
+    return list(_workers())
+
+
+def _ancestor(worker, candidates):
+    # Nested CLI agents may replace the Codex IDs. Walk past shells and
+    # launchers, but never cross users or a reused parent PID.
+    pid, start = worker.parent, worker.start
+    seen = set()
+    while pid not in ("0", "1") and pid not in seen:
+        seen.add(pid)
+        p = PROC / pid
+        if p.stat().st_uid != os.getuid():
+            break
+        parent, born = _stat(p)
+        if born > start:
+            break
+        if pid in candidates and candidates[pid].start == born:
+            return pid
+        pid, start = parent, born
+
+
+def live_tasks(thread, rows, detail=None, *, children=(), workers=None):
     groups = {row.get("itemId") or row["id"]: terminal_tasks(row) for row in rows}
-    workers = {}
-    for key, task_id, started, args in _workers(
-        thread["id"], groups, Path(thread["cwd"])
-    ):
-        if detail and task_id != detail:
-            continue
-        if not (parsed := cli_args(args, literal=True)):
-            continue
+    tid = thread["id"]
+    roots = {t["id"]: Path(t["cwd"]) for t in (thread, *children)}
+    candidates = {
+        w.process.name: w for w in (_workers() if workers is None else workers)
+    }
+    linked = {}
+    by_call = {}
+    nested = []
+    locks = None
+    sessions = {}
+
+    # Resolve parent cards before their children regardless of procfs order.
+    def link(pid):
+        nonlocal locks
+        if pid in linked:
+            return linked[pid]
+        linked[pid] = None
+        worker = candidates[pid]
+        p = worker.process
+        try:
+            ancestor = _ancestor(worker, candidates)
+            parent = link(ancestor) if ancestor else None
+            owner = worker.tid if worker.tid in roots else parent and parent[0]
+            if not owner:
+                return
+            key = next(
+                (k for k in worker.calls if worker.tid == tid and k in groups), None
+            )
+            if not key:
+                if not (p / "cwd").readlink().is_relative_to(roots[owner]):
+                    return
+                if len(set(worker.calls)) == 1:
+                    key = worker.calls[0]
+                elif parent and not worker.calls:
+                    key = parent[1]["terminalId"]
+                if not key or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,160}", key):
+                    return
+            parsed = worker.parse()
+            if not parsed:
+                return
+            task_id = f"proc/{pid}-{worker.start}/{key}"
+            if worker.kimi and (not detail or detail in (task_id, key)):
+                if locks is None:
+                    locks = kimi_session.locks()
+                session = kimi_session.read(worker, locks, detail=bool(detail))
+                if session:
+                    kimi_card(parsed[0], session)
+                    sessions[task_id] = session
+            if _stat(p) != (worker.parent, worker.start):
+                return
+        except (OSError, ValueError, IndexError):
+            return
         agent, prompt = parsed
-        source = "运行进程" if key in groups else "后台进程"
+        source = "运行进程" if key in groups or parent else "后台进程"
+        if worker.kimi:
+            source = f"#{pid} · {source}"
         agent["info"] = " · ".join(filter(None, (agent["info"], source)))
-        if detail:
-            return dict(agent, input=agent_text(prompt), output="", status="inProgress")
-        workers.setdefault(key, []).append(
-            dict(agent, agent=True, id=task_id, terminalId=key, startedAtMs=started)
+        task = dict(
+            agent,
+            agent=True,
+            id=task_id,
+            terminalId=key,
+            startedAtMs=worker.started_ms,
         )
+        if parent:
+            task["parentId"] = parent[1]["id"]
+            nested.append(task)
+        elif owner != tid:
+            task["parentId"] = "agent/" + owner
+            nested.append(task)
+        else:
+            by_call.setdefault(key, []).append(task)
+        linked[pid] = owner, task, prompt
+        return linked[pid]
+
+    for pid in candidates:
+        link(pid)
     if detail:
+        # A single foreground CLI retains its original terminal/history ID.
+        direct = [] if detail.startswith("proc/") else by_call.get(detail, [])
+        target = direct[0]["id"] if len(direct) == 1 else detail
+        for result in linked.values():
+            if not result or result[1]["id"] != target:
+                continue
+            _, task, prompt = result
+            session = sessions.get(target)
+            if target != detail and not session:
+                return None
+            data = {
+                "name": task["name"],
+                "info": task["info"],
+                "effort": task.get("effort"),
+                "input": agent_text(prompt),
+                "output": "",
+                "status": "inProgress",
+            }
+            if session:
+                data.update(
+                    kimiSession=True,
+                    input=session["input"] or data["input"],
+                    output=session["output"],
+                )
+                if session["lastUsage"]:
+                    data["lastUsage"] = session["lastUsage"]
+            return data
         return None
-    for key, live in workers.items():
-        # Preserve static batch IDs and direct CLI links into command history.
+    aliases = {}
+    for key, live in by_call.items():
+        # Preserve direct links into history and point their children to the
+        # same visible card rather than a hidden process ID.
         if key in groups:
             first = groups[key][0]
             if first["agent"] and (len(live) == 1 or first["id"] != key):
+                if len(live) == 1 and len(groups[key]) == 1:
+                    aliases[live[0]["id"]] = first["id"]
+                    if first["name"] == "Kimi Code" and (
+                        session := sessions.get(live[0]["id"])
+                    ):
+                        kimi_card(first, session)
                 continue
         groups[key] = live
-    return [task for group in groups.values() for task in group]
+    for task in nested:
+        if task["parentId"] in aliases:
+            task["parentId"] = aliases[task["parentId"]]
+    return [task for group in groups.values() for task in group] + nested
