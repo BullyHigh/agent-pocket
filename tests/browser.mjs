@@ -95,6 +95,7 @@ try {
   const plus = await add.locator('svg').boundingBox()
   // A slightly off-center tap in the left padding still belongs to the plus.
   await page.touchscreen.tap(plus.x - 6, plus.y + plus.height / 2)
+  assert.equal(await page.getByRole('button', { name: '远程桌面' }).count(), 0)
   const chooser = page.waitForEvent('filechooser')
   await page.getByRole('button', { name: '添加文件' }).tap()
   await (await chooser).setFiles({
@@ -2602,6 +2603,145 @@ try {
   await restarting.close()
   await context.close()
   console.log('Parallel startup, retry and config denial OK')
+  // A minimal local RFB handshake exercises noVNC without touching a real desktop.
+  const desktop = await browser.newPage({
+    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+  })
+  desktop.setDefaultTimeout(6000)
+  desktop.on('pageerror', (e) => errors.push(e.message))
+  await desktop.route('**/api/config', (route) => route.fulfill({
+    json: { projects: ['test'], writable: true, canDesktop: true, scope: 'desktop' },
+  }))
+  const events = []
+  await desktop.routeWebSocket('**/api/live/desktop', (ws) => {
+    const handshake = [
+      Buffer.from([1, 1]), Buffer.alloc(4),
+      // 1600 × 1000, 32-bit true color, no name.
+      Buffer.from([6, 64, 3, 232, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ]
+    ws.onMessage((message) => {
+      if (handshake.length) ws.send(handshake.shift())
+      else if (typeof message === 'string') {
+        events.push(message)
+        ws.send('typed')
+      } else if ([4, 5].includes(message[0])) events.push(message)
+    })
+    ws.send(Buffer.from('RFB 003.008\n'))
+  })
+  await desktop.goto(root + '#/new')
+  // noVNC checks only the immediate prototype. Playwright adds an empty
+  // subclass to its mock socket, so use the mock itself on this test page.
+  await desktop.evaluate(() => {
+    if (!Object.hasOwn(WebSocket.prototype, 'send'))
+      window.WebSocket = Object.getPrototypeOf(WebSocket)
+    // Opening a desktop must work even when the mobile decoder probe hangs.
+    window.VideoDecoder = class {
+      static isConfigSupported() { return new Promise(() => {}) }
+    }
+  })
+  const mainDraft = desktop.getByLabel('消息', { exact: true })
+  await mainDraft.fill('保留主对话草稿')
+  await desktop.getByLabel('添加', { exact: true }).tap()
+  await desktop.getByRole('button', { name: '远程桌面' }).tap()
+  const remote = desktop.getByRole('dialog', { name: '远程桌面' })
+  const field = remote.getByLabel('桌面键盘输入')
+  const showKeys = remote.getByLabel('打开键盘')
+  const hideKeys = remote.getByLabel('收起键盘')
+  await field.waitFor()
+  assert.equal(await remote.getByLabel('平移').count(), 0)
+  const enterFull = remote.getByLabel('进入全屏')
+  const exitFull = remote.getByLabel('退出全屏')
+  const canvas = remote.locator('canvas')
+  await desktop.setViewportSize({ width: 844, height: 390 })
+  await enterFull.tap()
+  await exitFull.waitFor()
+  await settle(desktop)
+  assert.ok(await remote.evaluate(dialog => {
+    const target = document.fullscreenElement
+    return target !== dialog && dialog.contains(target) && target.contains(dialog.querySelector('canvas'))
+  }))
+  assert.equal(await remote.locator('header').isVisible(), false)
+  await desktop.waitForFunction(() =>
+    Math.abs(document.querySelector('dialog canvas').getBoundingClientRect().height - innerHeight) < 1)
+  await exitFull.tap()
+  await enterFull.waitFor()
+  assert.ok(await desktop.evaluate(() => !document.fullscreenElement))
+  await desktop.setViewportSize({ width: 390, height: 844 })
+  await enterFull.tap()
+  await exitFull.waitFor()
+  await settle(desktop)
+  const desktopTouch = await desktop.context().newCDPSession(desktop)
+  const gestureDesktop = async (...points) => {
+    for (const [i, [center, r]] of points.entries()) {
+      await desktopTouch.send('Input.dispatchTouchEvent', {
+        type: i ? 'touchMove' : 'touchStart',
+        touchPoints: [center - r, center + r].map((x, id) => ({ x, y: 398, id })),
+      })
+    }
+    // Pause with both fingers down so noVNC can finish classifying the gesture.
+    await desktop.waitForTimeout(100)
+    await desktopTouch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await settle(desktop)
+  }
+  const fit = await canvas.boundingBox()
+  await gestureDesktop([155, 40], [155, 60], [155, 90], [155, 120])
+  const enlarged = await canvas.boundingBox()
+  assert.ok(enlarged.width > fit.width * 2.9)
+  await gestureDesktop([155, 50], [175, 50], [205, 50])
+  const shifted = await canvas.boundingBox()
+  assert.ok(Math.abs(shifted.x - enlarged.x - 50) < 2)
+  assert.equal(await desktop.evaluate(() => visualViewport.scale), 1)
+  assert.deepEqual(events, [])
+  await desktop.touchscreen.tap(205, 398)
+  await showKeys.tap()
+  assert.ok(await field.evaluate(el => el === document.activeElement))
+  await desktopTouch.send('Input.imeSetComposition', { text: 'zhuo', selectionStart: 4, selectionEnd: 4 })
+  await settle(desktop)
+  assert.ok(events.every(msg => msg[0] === 5))
+  await desktopTouch.send('Input.insertText', { text: '桌面文字' })
+  await desktop.keyboard.type('a')
+  await desktop.keyboard.press('Backspace')
+  await desktop.keyboard.press('Enter')
+  await settle(desktop)
+  const click = events.find((msg) => msg[0] === 5 && msg[1] === 1)
+  assert.ok(Math.abs(click.readUInt16BE(2) - 155 * 1600 / fit.width) < 5)
+  assert.deepEqual(events.filter(msg => typeof msg === 'string'), ['桌面文字'])
+  const downKeys = () => events.filter(msg => msg[0] === 4 && msg[1] === 1).map(msg => msg.readUInt32BE(4))
+  assert.deepEqual(downKeys(), [97, 0xff08, 0xff0d])
+  assert.ok(await field.evaluate(el => el === document.activeElement))
+  await hideKeys.tap()
+  await showKeys.waitFor()
+  await gestureDesktop([195, 120], [195, 90], [195, 60], [195, 30])
+  assert.ok(Math.abs((await canvas.boundingBox()).width - fit.width) < 1)
+  // Only a touch followed by a blinking text caret should request the keyboard.
+  await desktop.touchscreen.tap(195, fit.y + fit.height / 2)
+  await canvas.evaluate(async el => {
+    const ctx = el.getContext('2d')
+    await new Promise(resolve => setTimeout(resolve, 350))
+    ctx.fillStyle = 'white'
+    ctx.fillRect(100, 490, 2, 20)
+  })
+  await desktop.waitForFunction(() => document.activeElement === document.querySelector('dialog textarea'))
+  await desktop.setViewportSize({ width: 390, height: 420 })
+  await hideKeys.waitFor()
+  // Some mobile keyboards edit the textarea without a usable keydown.
+  await field.evaluate(el => {
+    el.value = ''
+    el.dispatchEvent(new InputEvent('input', { inputType: 'deleteContentBackward' }))
+  })
+  await settle(desktop)
+  assert.deepEqual(downKeys(), [97, 0xff08, 0xff0d, 0xff08])
+  // Mouse capture must not leave an invisible overlay intercepting chat taps.
+  await canvas.click()
+  await desktop.goBack()
+  await remote.waitFor({ state: 'hidden' })
+  await desktop.waitForFunction(() => !document.fullscreenElement)
+  assert.equal(await mainDraft.inputValue(), '保留主对话草稿')
+  await desktop.getByLabel('添加', { exact: true }).tap()
+  await desktop.getByRole('button', { name: '远程桌面' }).waitFor()
+  await desktop.close()
+  console.log('Remote desktop fullscreen, pinch, two-finger pan, pointer alignment, text and return OK')
+
   const files = await browser.newPage({
     permissions: ['clipboard-write', 'clipboard-read'],
     viewport: { width: 360, height: 740 },

@@ -730,6 +730,77 @@ def test_side_chat_requires_write_and_parent_access(fake):
     assert "thread/fork" not in fake["calls"]
 
 
+@pytest.mark.parametrize(
+    "write, display, headers",
+    [
+        (False, ":99", HEADERS),
+        (True, "", HEADERS),
+        (True, ":99", {"origin": "https://other.example"}),
+    ],
+)
+def test_desktop_requires_opt_in_write_and_origin(monkeypatch, write, display, headers):
+    from starlette.websockets import WebSocketDisconnect
+
+    monkeypatch.setenv("AGENT_POCKET_DESKTOP", display)
+    monkeypatch.setattr(
+        server.desktop, "viewer", lambda _: pytest.fail("opened desktop")
+    )
+    with client(write=write) as c:
+        assert c.get("/api/config").json()["canDesktop"] is bool(write and display)
+        with (
+            pytest.raises(WebSocketDisconnect) as denied,
+            c.websocket_connect(
+                "ws://127.0.0.1:8787/api/live/desktop", headers=headers
+            ),
+        ):
+            pytest.fail("accepted untrusted connection")
+        assert denied.value.code == 1008
+
+
+def test_desktop_relay_and_paste(monkeypatch):
+    import socket
+    from contextlib import asynccontextmanager
+
+    from starlette.websockets import WebSocketDisconnect
+
+    local, remote = socket.socketpair()
+    remote.settimeout(2)
+    pasted = []
+
+    @asynccontextmanager
+    async def viewer(display):
+        assert display == ":42"
+        with local:
+            local.setblocking(False)
+            yield local
+
+    async def paste(display, text):
+        pasted.append((display, text))
+
+    monkeypatch.setenv("AGENT_POCKET_DESKTOP", ":42")
+    monkeypatch.setattr(server.desktop, "viewer", viewer)
+    monkeypatch.setattr(server.desktop, "paste", paste)
+    with (
+        remote,
+        client() as c,
+        c.websocket_connect(
+            "ws://127.0.0.1:8787/api/live/desktop", headers=HEADERS
+        ) as ws,
+    ):
+        remote.sendall(b"RFB 003.008\n")
+        assert ws.receive_bytes() == b"RFB 003.008\n"
+        ws.send_bytes(b"\x01")
+        assert remote.recv(1) == b"\x01"
+        ws.send_text("中文输入")
+        assert ws.receive_text() == "typed"
+        assert pasted == [(":42", "中文输入")]
+        ws.send_text("文" * 501)
+        with pytest.raises(WebSocketDisconnect) as denied:
+            ws.receive_text()
+        assert denied.value.code == 1008
+        assert remote.recv(1) == b""
+
+
 def test_web_stream_rejoins_after_lost_connection(fake, monkeypatch):
     import asyncio
 

@@ -20,6 +20,7 @@ import {
   Shield,
   Paperclip,
   MessageSquarePlus,
+  Monitor,
   Clock3,
   CircleAlert,
   X,
@@ -31,6 +32,7 @@ import ModelSheet from './ModelSheet.vue'
 import HistoryResults from './HistoryResults.vue'
 import QueueSheet from './QueueSheet.vue'
 import RunningTasks from './RunningTasks.vue'
+import RemoteDesktop from './RemoteDesktop.vue'
 import SideChat from './SideChat.vue'
 import ApprovalSheet from './ApprovalSheet.vue'
 import QuestionCard, { type Answer } from './QuestionCard.vue'
@@ -116,7 +118,7 @@ const questionDrafts = ref<Record<string, Answer[]>>({})
 const questionResults = ref(new Map<string, 'answered' | 'skipped'>())
 const answered = computed(() => answeredForms(items.value, current.value?.inserts))
 type Panel =
-  | 'add' | 'side'
+  | 'add' | 'side' | 'desktop'
   | 'threads' | 'model' | 'model-list' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval' | 'permissions'
 const sheet = ref<Panel>()
 const canSideChat = computed(() => demo || !!config.value.canSideChat)
@@ -131,8 +133,11 @@ const sideChip = computed(() => {
 function showSideChat() {
   sideChats.value[id.value] ??= 'draft'
   if (sheet.value !== 'add') return showSheet('side')
-  history.replaceState({ panel: 'side' }, '', location.href)
-  sheet.value = 'side'
+  replaceAdd('side')
+}
+function replaceAdd(panel: 'side' | 'desktop') {
+  history.replaceState({ panel }, '', location.href)
+  sheet.value = panel
 }
 function closeSideChat() {
   delete sideChats.value[id.value]
@@ -1988,8 +1993,12 @@ onBeforeUnmount(() => {
           <small v-else-if="!canSideChat">等待服务就绪，可先写问题</small>
           <small v-else-if="sideChip">继续侧问</small>
         </button>
+        <button v-if="config.canDesktop" @click="replaceAdd('desktop')">
+          <Monitor />远程桌面
+        </button>
       </div>
     </BottomSheet>
+    <RemoteDesktop v-if="sheet === 'desktop' && config.canDesktop" @close="closeSheet()" />
     <SideChat
       v-for="(_, parent) in sideChats"
       :key="parent"
