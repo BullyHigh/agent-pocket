@@ -84,6 +84,8 @@ def fake(tmp_path, monkeypatch):
                 "updatedAt": state.get("updated", 123),
                 "status": {"type": "active" if state["busy"] else "idle"},
             }
+            if state.get("unloaded"):
+                thread["status"] = {"type": "notLoaded"}
             if state.get("failure") and not state["busy"]:
                 thread.update(status={"type": "systemError"}, canAcceptDirectInput=True)
             if state.get("prompts") and state["busy"]:
@@ -2045,7 +2047,8 @@ def test_queue_survives_client_restart_and_temporary_list_failure(fake):
         )
 
 
-def test_nested_cli_workers_are_scoped_to_live_terminal(fake, monkeypatch, tmp_path):
+@pytest.fixture
+def cli_worker(monkeypatch, tmp_path):
     proc = tmp_path / "proc"
     proc.mkdir()
     monkeypatch.setattr(live_cli, "PROC", proc)
@@ -2064,11 +2067,17 @@ def test_nested_cli_workers_are_scoped_to_live_terminal(fake, monkeypatch, tmp_p
         )
         return folder
 
-    first = worker(11, "wrap")
-    worker(12, "wrap")
-    worker(13, "wrap", "other")
-    worker(14, "finished")
-    worker(15, "direct")
+    return worker
+
+
+def test_nested_cli_prefers_live_terminal_and_rechecks_pid(
+    fake, monkeypatch, tmp_path, cli_worker
+):
+    first = cli_worker(11, "wrap")
+    cli_worker(12, "old\0CODEX_TOOL_CALL_ID=wrap")
+    cli_worker(13, "wrap", "other")
+    cli_worker(14, "finished")
+    cli_worker(15, "direct")
     fake["terminals"] = [
         {"itemId": "wrap", "command": "python3 research.py"},
         {"itemId": "direct", "command": "codex exec '直接调用'"},
@@ -2085,11 +2094,45 @@ def test_nested_cli_workers_are_scoped_to_live_terminal(fake, monkeypatch, tmp_p
         assert "任务 11" in detail["input"] and "hidden-value" not in str(detail)
         (first / "stat").write_text("11 (codex) " + "0 " * 19 + "20")
         assert c.get(url + "/agent", params={"task": task["id"]}).status_code == 404
-        fake["terminals"].clear()
-        assert c.get(url + "/agent", params={"task": task["id"]}).status_code == 404
         monkeypatch.setattr(live_cli, "PROC", tmp_path / "missing")
         fake["terminals"] = [{"itemId": "shell", "command": "python3 task.py"}]
         assert not c.get(url).json()["thread"]["tasks"][0]["agent"]
+
+
+def test_detached_cli_survives_terminal_and_thread_unload(fake, cli_worker):
+    for pid, call, tid, cwd in (
+        (21, "pool", ID, ROOT / "work"),
+        (22, "pool", ID, ROOT),
+        (23, "pool", "other", ROOT),
+        (24, "", ID, ROOT),
+        (25, "outside", ID, ROOT.parent),
+        (26, "invalid/id", ID, ROOT),
+    ):
+        folder = cli_worker(pid, call, tid)
+        (folder / "cwd").symlink_to(cwd)
+    fake["terminals"] = [{"itemId": "pool", "command": "python3 pool.py"}]
+    url = f"/api/threads/{ID}"
+    with client(write=False) as c:
+        active = c.get(url).json()["thread"]["tasks"]
+        fake["terminals"].clear()
+        detached = c.get(url).json()["thread"]["tasks"]
+        fake["unloaded"] = True
+        page = c.get(url).json()
+        tasks = page["thread"]["tasks"]
+        for rows in (active, detached, tasks):
+            assert sorted(t["id"] for t in rows) == [
+                "proc/21-10/pool",
+                "proc/22-10/pool",
+            ]
+        params = {"task": tasks[0]["id"]}
+        detail = c.get(url + "/agent", params=params).json()
+        assert detail["status"] == "inProgress" and "任务" in detail["input"]
+        assert "hidden-value" not in str(detail)
+        for pid in (21, 22):
+            (live_cli.PROC / str(pid) / "cmdline").unlink()
+        assert c.get(url + "/agent", params=params).status_code == 404
+        changed = c.get(url, headers={"x-page-version": page["version"]}).json()
+        assert changed["thread"]["tasks"] == []
 
 
 def test_running_tasks_scoped_and_independent_of_chat_history(fake):
@@ -3164,6 +3207,30 @@ def test_unmatched_tool_outputs_are_not_previewed(fake, tmp_path):
                     f.write(json.dumps(row) + "\n")
             assert c.get(url).json()["items"][0]["imageUnavailable"]
             assert c.get(url + "/media?item=t/seen&index=0").status_code == 404
+
+
+def test_process_report_replaces_only_the_matching_worker(fake, cli_worker):
+    proc = cli_worker(51, "pool")
+    (proc / "cwd").symlink_to(ROOT)
+    folder = file_access.STORE / "agent-reports"
+    folder.mkdir(parents=True)
+    report = {
+        "id": "lane1",
+        "parent": "t/answer",
+        "title": "第 1 路",
+        "name": "Flash",
+        "status": "inProgress",
+        "process": "proc/51-10/pool",
+    }
+    (folder / f"{ID}.json").write_text(json.dumps([report]))
+    with client() as c:
+        url = f"/api/threads/{ID}"
+        (task,) = c.get(url).json()["thread"]["tasks"]
+        assert task["id"] == "report/lane1" and task["reportTurn"] == "t"
+        assert task["preview"] == "第 1 路" and task["startedAtMs"]
+        (proc / "stat").write_text("51 (codex) " + "0 " * 19 + "20")
+        (other,) = c.get(url).json()["thread"]["tasks"]
+        assert other["id"] == "proc/51-20/pool"
 
 
 def test_detached_reports_survive_parent_completion(fake, tmp_path, monkeypatch):

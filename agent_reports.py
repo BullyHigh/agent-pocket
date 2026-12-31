@@ -16,6 +16,7 @@ class Report(BaseModel):
     info: str = ""
     effort: str = ""
     status: Literal["completed", "inProgress", "failed"]
+    process: str = ""
     input: str = ""
     output: str = ""
 
@@ -58,6 +59,11 @@ def load(tid):
 
 def attach(reports, items, thread):
     parents = {m["id"]: m for m in items if m["role"] == "assistant"}
+    processes = {
+        task["id"]: task
+        for task in (thread or {}).get("tasks", [])
+        if task["id"].startswith("proc/")
+    }
     for report in reports.values():
         turn = report.parent.partition("/")[0]
         title = agent_text(report.title)[:120]
@@ -72,13 +78,15 @@ def attach(reports, items, thread):
                 }
             )
         if thread is not None and report.status == "inProgress":
-            thread.setdefault("tasks", []).append(
-                {
-                    "id": report.task,
-                    "agent": True,
-                    "name": agent_text(report.name),
-                    "effort": agent_text(report.effort),
-                    "preview": title,
-                    "reportTurn": turn,
-                }
-            )
+            # A process-bound report enriches an observed worker. It cannot
+            # keep the card alive after the worker exits or its PID is reused.
+            if report.process:
+                task = processes.pop(report.process, None)
+                if task is None:
+                    continue
+            else:
+                task = {"agent": True}
+                thread.setdefault("tasks", []).append(task)
+            task.update(id=report.task, preview=title, reportTurn=turn)
+            task.setdefault("name", agent_text(report.name))
+            task.setdefault("effort", agent_text(report.effort))

@@ -180,7 +180,11 @@ def _effort(value):
 
 
 # Don't let command text select a file on the host.
-_PROFILE_FILES = {"": "config.toml", "deepseek": "deepseek.config.toml"}
+_PROFILE_FILES = {
+    "": "config.toml",
+    "deepseek": "deepseek.config.toml",
+    "deepseek-flash": "deepseek-flash.config.toml",
+}
 _CLI_FLAGS = frozenset(
     [
         "--ephemeral",

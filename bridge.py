@@ -542,23 +542,32 @@ async def check_directory_idle(rpc, path, running):
             raise HTTPException(409, "目录内还有运行中的任务，请等任务结束后再操作。")
 
 
-async def running_tasks(rpc, tid, projects, *, all_chats=False):
-    """Current terminals and direct children, independent of history pages."""
-    tasks = {}
+async def _terminals(rpc, thread):
+    if thread["status"]["type"] == "notLoaded":
+        return []
     terminals = []
     # These methods are optional on older servers. Bound the extra wait and
     # let one source report even if the other is unavailable.
     try:
         async with asyncio.timeout(1):
             async for row in _rows(
-                rpc, "thread/backgroundTerminals/list", threadId=tid, limit=100
+                rpc, "thread/backgroundTerminals/list", threadId=thread["id"], limit=100
             ):
                 terminals.append(row)
     except (RpcError, TimeoutError):
         pass
 
-    for task in await asyncio.to_thread(live_tasks, tid, terminals):
-        tasks[task["id"]] = task
+    return terminals
+
+
+async def running_tasks(rpc, thread, projects, *, all_chats=False):
+    """Current terminals, CLI workers and direct children, independent of history pages."""
+    terminals = await _terminals(rpc, thread)
+    live = await asyncio.to_thread(live_tasks, thread, terminals)
+    if thread["status"]["type"] == "notLoaded":
+        return live
+    tid = thread["id"]
+    tasks = {task["id"]: task for task in live}
     paths = set(map(str, projects.values()))
     try:
         async with asyncio.timeout(1):
@@ -589,7 +598,7 @@ async def running_tasks(rpc, tid, projects, *, all_chats=False):
 
 
 async def agent_detail(rpc, tid, task, turn, projects, *, all_chats=False):
-    await inspect_thread(rpc, tid, projects, all_chats=all_chats)
+    thread = await inspect_thread(rpc, tid, projects, all_chats=all_chats)
     if task.startswith("report/"):
         reports = await asyncio.to_thread(agent_reports.load, tid)
         report = reports.get(task)
@@ -599,13 +608,8 @@ async def agent_detail(rpc, tid, task, turn, projects, *, all_chats=False):
                 return report.detail()
         raise HTTPException(404, "未找到这个子 Agent 的任务记录")
     if task.startswith("proc/"):
-        rows = [
-            row
-            async for row in _rows(
-                rpc, "thread/backgroundTerminals/list", threadId=tid, limit=100
-            )
-        ]
-        if data := await asyncio.to_thread(live_tasks, tid, rows, task):
+        rows = await _terminals(rpc, thread)
+        if data := await asyncio.to_thread(live_tasks, thread, rows, task):
             return data
         raise HTTPException(404, "进程已结束或无法读取")
     if task.startswith("agent/"):
