@@ -701,12 +701,20 @@ def child_task(child: dict) -> dict:
         value = child.get(field)
         if value and value != name:
             info.append(_command_text(value))
+    preview = child.get("name") or child.get("preview")
+    if not preview:
+        # Show the same task name as the chat when only a nickname was provided.
+        path = child.get("agentPath")
+        match child.get("source"):
+            case {"subAgent": {"thread_spawn": {"agent_path": agent_path}}}:
+                path = path or agent_path
+        preview = _file_name(path)
     task = {
         "id": "agent/" + child["id"],
         "agent": True,
         "name": _command_text(name)[:80],
         "info": " · ".join(info)[:120],
-        "preview": _preview(child.get("name") or child.get("preview")),
+        "preview": _preview(preview),
     }
     if effort := _effort(child.get("reasoningEffort")):
         task["effort"] = effort

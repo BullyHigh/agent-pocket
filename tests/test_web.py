@@ -187,7 +187,12 @@ def fake(tmp_path, monkeypatch):
                     "sandbox": {"type": state["sandbox"]},
                 }
             if method == "thread/backgroundTerminals/list":
-                result = {"data": state.get("terminals", [])}
+                tid = params["threadId"]
+                result = {
+                    "data": state.get("terminals", [])
+                    if tid == ID
+                    else state.get("child_terminals", {}).get(tid, [])
+                }
             if method == "thread/list" and "parentThreadId" in params:
                 parent = params["parentThreadId"]
                 result = {
@@ -2210,6 +2215,49 @@ def test_isolated_cli_matches_only_its_live_launcher(fake, cli_worker):
         assert c.get(url + "/agent", params=params).status_code == 404
         wrapper.write_bytes(b"")
         (launcher / "stat").write_text("30 (python3) " + "0 " * 19 + "50")
+        assert c.get(url + "/agent", params=params).status_code == 404
+
+
+def test_isolated_workers_use_their_own_child_terminal(fake, cli_worker):
+    fake["children"] = [
+        {
+            "id": cid,
+            "cwd": str(ROOT),
+            "parentThreadId": ID,
+            "status": {"type": "active"},
+            "agentNickname": cid,
+        }
+        for cid in ("builder", "reviewer")
+    ]
+    fake["children"][0]["source"] = {
+        "subAgent": {"thread_spawn": {"agent_path": "/root/craftmaster"}}
+    }
+    pool = [{"itemId": "pool", "command": "python3 send.py"}]
+    fake["child_terminals"] = {"builder": pool}
+    for pid, owner in [(41, "builder"), (42, "builder"), (43, "reviewer")]:
+        launcher = cli_worker(pid + 10, "pool", owner)
+        (launcher / "comm").write_text("bwrap\n")
+        p = cli_worker(pid, "pool")
+        (p / "environ").write_bytes(b"")
+        (p / "stat").write_text(f"{pid} (codex) S {pid + 10} " + "0 " * 17 + "20")
+        (p / "cwd").symlink_to("/data")
+
+    url = f"/api/threads/{ID}"
+    with client(write=False) as c:
+        tasks = {t["id"]: t for t in c.get(url).json()["thread"]["tasks"]}
+        assert set(tasks) == {
+            "agent/builder",
+            "agent/reviewer",
+            "proc/41-20/pool",
+            "proc/42-20/pool",
+        }
+        assert tasks["agent/builder"]["preview"] == "craftmaster"
+        for key in ("proc/41-20/pool", "proc/42-20/pool"):
+            assert tasks[key]["parentId"] == "agent/builder"
+        params = {"task": "proc/41-20/pool"}
+        assert "任务 41" in c.get(url + "/agent", params=params).json()["input"]
+        fake["child_terminals"] = {"reviewer": pool}
+        fake["terminals"] = pool
         assert c.get(url + "/agent", params=params).status_code == 404
 
 

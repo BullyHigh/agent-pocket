@@ -27,6 +27,7 @@ class Worker:
     session: str
     calls: list[str]
     kimi: bool
+    launcher: tuple[str, list[str]] | None = None
 
     def parse(self):
         argv = (self.process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
@@ -94,18 +95,10 @@ def _workers():
             continue
 
 
-def worker_snapshot():
-    return list(_workers())
-
-
-def _ancestor(worker, candidates, tid, terminals):
-    # Nested CLI agents may replace the Codex IDs. Walk past shells and
-    # launchers, but never cross users or a reused parent PID.
+def _parents(worker, candidates):
+    # Walk past shells and launchers, but never cross users or a reused PID.
     pid, start = worker.parent, worker.start
     seen = set()
-    find_launcher = bool(terminals) and not (
-        worker.tid or worker.session or worker.calls
-    )
     while pid not in ("0", "1") and pid not in seen:
         seen.add(pid)
         p = PROC / pid
@@ -114,33 +107,55 @@ def _ancestor(worker, candidates, tid, terminals):
         parent, born = _stat(p)
         if born > start:
             break
-        if pid in candidates and candidates[pid].start == born:
-            return pid, None
-        if find_launcher:
-            # An isolated CLI (e.g. bwrap --clearenv) can lose all its IDs.
-            # Only the nearest scoped launcher can tie it to a live terminal.
-            try:
-                owner, session, calls = _scope(p)
-            except (OSError, ValueError):
-                # We can still find a parent CLI without reading its launcher's IDs.
-                find_launcher = False
-            else:
-                if _stat(p) != (parent, born):
-                    break
-                find_launcher = not (owner or session or calls)
-                matches = terminals.keys() & calls
-                if owner == tid and len(matches) == 1:
-                    return None, matches.pop()
+        yield p, parent, born
+        if pid in candidates:
+            break
         pid, start = parent, born
-    return None, None
 
 
-def live_tasks(thread, rows, detail=None, *, children=(), workers=None):
+def _launcher(worker, candidates):
+    # A sandbox may clear all IDs. Only consider the nearest scoped launcher
+    # between the worker and its parent CLI, never a different agent's scope.
+    for p, parent, born in _parents(worker, candidates):
+        if p.name in candidates:
+            break
+        owner, session, calls = _scope(p)
+        if _stat(p) != (parent, born):
+            break
+        if owner or session or calls:
+            if owner and calls:
+                return owner, calls
+            break
+
+
+def worker_snapshot():
+    workers = list(_workers())
+    candidates = {w.process.name for w in workers}
+    for w in workers:
+        if not (w.tid or w.session or w.calls):
+            try:
+                w.launcher = _launcher(w, candidates)
+            except (OSError, ValueError, IndexError):
+                # An unreadable launcher does not break a parent CLI link.
+                pass
+    return workers
+
+
+def _ancestor(worker, candidates):
+    for p, _, born in _parents(worker, candidates):
+        if p.name in candidates and candidates[p.name].start == born:
+            return p.name
+
+
+def live_tasks(
+    thread, rows, detail=None, *, children=(), workers=None, child_calls=None
+):
     groups = {row.get("itemId") or row["id"]: terminal_tasks(row) for row in rows}
     tid = thread["id"]
     roots = {t["id"]: Path(t["cwd"]) for t in (thread, *children)}
+    terminals = {**(child_calls or {}), tid: groups.keys()}
     candidates = {
-        w.process.name: w for w in (_workers() if workers is None else workers)
+        w.process.name: w for w in (worker_snapshot() if workers is None else workers)
     }
     linked = {}
     by_call = {}
@@ -157,15 +172,25 @@ def live_tasks(thread, rows, detail=None, *, children=(), workers=None):
         worker = candidates[pid]
         p = worker.process
         try:
-            ancestor, key = _ancestor(worker, candidates, tid, groups)
+            owner = worker.tid
+            key = next((k for k in worker.calls if k in terminals.get(owner, ())), None)
+            if worker.launcher:
+                launcher, calls = worker.launcher
+                matches = set(calls).intersection(terminals.get(launcher, ()))
+                if len(matches) == 1:
+                    # The snapshot only selected which terminals to query.
+                    # Recheck the launcher after those RPCs before trusting it.
+                    if _launcher(worker, candidates) != worker.launcher:
+                        return
+                    owner, key = launcher, matches.pop()
+            ancestor = (
+                None if worker.launcher and key else _ancestor(worker, candidates)
+            )
             parent = link(ancestor) if ancestor else None
-            owner = tid if key else worker.tid
             if owner not in roots:
                 owner = parent and parent[0]
             if not owner:
                 return
-            if worker.tid == tid:
-                key = next((k for k in worker.calls if k in groups), None)
             if not key:
                 if not (p / "cwd").readlink().is_relative_to(roots[owner]):
                     return
@@ -191,7 +216,7 @@ def live_tasks(thread, rows, detail=None, *, children=(), workers=None):
         except (OSError, ValueError, IndexError):
             return
         agent, prompt = parsed
-        source = "运行进程" if key in groups or parent else "后台进程"
+        source = "运行进程" if key in terminals.get(owner, ()) or parent else "后台进程"
         if worker.kimi or not agent["preview"]:
             source = f"#{pid} · {source}"
         agent["info"] = " · ".join(filter(None, (agent["info"], source)))
