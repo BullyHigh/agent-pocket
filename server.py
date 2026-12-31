@@ -8,7 +8,7 @@ import os
 import re
 import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
@@ -27,6 +27,7 @@ from websockets.exceptions import WebSocketException
 import agent_reports
 import attachments
 import bridge
+import desktop
 import projects
 import rollout
 from approvals import Inbox
@@ -434,6 +435,10 @@ def create_app(cfg: Settings):
             inserts.popitem(last=False)
 
     active: dict[str, Preview] = {}
+    display = os.getenv("AGENT_POCKET_DESKTOP", "") if cfg.write else ""
+    if display and not re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", display):
+        raise ValueError("AGENT_POCKET_DESKTOP 需指定本机 X11 显示器，如 :99")
+    viewers = asyncio.Semaphore(2)
     network = NetworkChecks(cfg.write and os.getenv("AGENT_POCKET_NETWORK_SOCKET"))
     compactions: dict[str, str] = {}
     compact_results = OrderedDict()
@@ -489,6 +494,7 @@ def create_app(cfg: Settings):
             "writable": cfg.write,
             "canSetPermissions": cfg.write,
             "canSideChat": cfg.write,
+            "canDesktop": bool(display),
             "hasCliIcon": CLI_ICON.is_file(),
             "scope": scope,
             "canCreateProject": can_create,
@@ -1217,6 +1223,26 @@ def create_app(cfg: Settings):
             await ws.close()
         except (WebSocketDisconnect, OSError):
             pass
+
+    @app.websocket("/api/live/desktop")
+    async def remote_desktop(ws: WebSocket):
+        expiry = await cfg.authorize(ws)
+        if not display or expiry <= time.time():
+            return await ws.close(code=1008)
+        await ws.accept()
+        if viewers.locked():
+            return await ws.close(code=1013)
+        try:
+            async with viewers, asyncio.timeout(expiry - time.time()):
+                code = await desktop.stream(ws, display)
+        except WebSocketDisconnect:
+            return
+        except TimeoutError:
+            code = 1008
+        except OSError:
+            code = 1011
+        with suppress(WebSocketDisconnect, OSError):
+            await ws.close(code=code)
 
     @app.websocket("/api/live/{thread}")
     async def live(ws: WebSocket, thread: UUID):

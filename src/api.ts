@@ -8,6 +8,7 @@ export interface Config {
   writable: boolean
   canSetPermissions?: boolean
   canSideChat?: boolean
+  canDesktop?: boolean
   hasCliIcon?: boolean
   scope: string
 }
