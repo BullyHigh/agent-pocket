@@ -604,13 +604,38 @@ async def _children(rpc, thread, projects, workers, all_chats):
     return children
 
 
-async def running_tasks(rpc, thread, projects, *, all_chats=False):
-    terminals = await _terminals(rpc, thread)
+async def _live_tasks(rpc, thread, projects, all_chats, detail=None):
+    rows = await _terminals(rpc, thread)
     workers = await asyncio.to_thread(worker_snapshot)
     children = await _children(rpc, thread, projects, workers, all_chats)
+    # Worker IDs only select which verified children to query. Keep terminal
+    # IDs scoped to their owner and never project a child's shell commands.
+    owners = {w.launcher[0] if w.launcher else w.tid for w in workers}
+    child_calls = {}
+    try:
+        async with asyncio.timeout(1):
+            for cid, child in children.items():
+                if cid in owners and child["status"]["type"] == "active":
+                    child_calls[cid] = {
+                        row.get("itemId") or row["id"]
+                        for row in await _terminals(rpc, child)
+                    }
+    except TimeoutError:
+        pass
     live = await asyncio.to_thread(
-        live_tasks, thread, terminals, children=children.values(), workers=workers
+        live_tasks,
+        thread,
+        rows,
+        detail,
+        children=children.values(),
+        workers=workers,
+        child_calls=child_calls,
     )
+    return live, children
+
+
+async def running_tasks(rpc, thread, projects, *, all_chats=False):
+    live, children = await _live_tasks(rpc, thread, projects, all_chats)
     tasks = {task["id"]: task for task in live}
     for child in children.values():
         if child["status"]["type"] != "active":
@@ -633,12 +658,7 @@ async def agent_detail(rpc, tid, task, turn, projects, *, all_chats=False):
                 return report.detail()
         raise HTTPException(404, "未找到这个子 Agent 的任务记录")
     if task.startswith("proc/"):
-        rows = await _terminals(rpc, thread)
-        workers = await asyncio.to_thread(worker_snapshot)
-        children = await _children(rpc, thread, projects, workers, all_chats)
-        data = await asyncio.to_thread(
-            live_tasks, thread, rows, task, children=children.values(), workers=workers
-        )
+        data, _ = await _live_tasks(rpc, thread, projects, all_chats, task)
         if data:
             return data
         raise HTTPException(404, "进程已结束或无法读取")
