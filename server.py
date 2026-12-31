@@ -683,10 +683,9 @@ def create_app(cfg: Settings):
                         if expires > time.monotonic():
                             summary["compact"] = status
                     summary["queue"] = await bridge.queued(rpc, tid, root)
-                if t["status"]["type"] != "notLoaded":
-                    summary["tasks"] = await bridge.running_tasks(
-                        rpc, tid, cfg.projects, all_chats=cfg.all_chats
-                    )
+                summary["tasks"] = await bridge.running_tasks(
+                    rpc, t, cfg.projects, all_chats=cfg.all_chats
+                )
         if not cursor:
             network.annotate(summary)
             refresh = checkPermission or not request.headers.get("x-page-version")

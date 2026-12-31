@@ -403,6 +403,11 @@ def test_cli_effort_precedence_and_recorded_header(tmp_path, monkeypatch):
     assert task("")["effort"] == "high"
     assert task("-p deepseek -m another")["effort"] == "low"
     assert task("-p deepseek")["effortFromConfig"]
+    (tmp_path / "deepseek-flash.config.toml").write_text(
+        'model = "DeepSeek-Flash"\nmodel_reasoning_effort = "low"'
+    )
+    flash = task("-p deepseek-flash --ephemeral -o result.js")
+    assert flash["name"] == "DeepSeek-Flash" and flash["effort"] == "low"
     override = task("--profile=deepseek -c 'model_reasoning_effort=\"xhigh\"'")
     assert override["effort"] == "xhigh" and not override.get("effortFromConfig")
     assert not task("--ignore-user-config").get("effort")

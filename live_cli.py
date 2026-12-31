@@ -1,6 +1,7 @@
-"""Best-effort Linux discovery of Codex CLI workers inside active terminals."""
+"""Best-effort Linux discovery of Codex CLI workers including detached launchers."""
 
 import os
+import re
 from pathlib import Path
 
 from projection import agent_text, cli_args, terminal_tasks
@@ -13,8 +14,8 @@ def _started(process):
     return int((process / "stat").read_bytes().rsplit(b") ", 1)[1].split()[19])
 
 
-def _workers(tid, terminals):
-    if not terminals or not hasattr(os, "getuid"):
+def _workers(tid, terminals, root):
+    if not hasattr(os, "getuid"):
         return
     try:
         processes = list(PROC.iterdir())
@@ -27,7 +28,8 @@ def _workers(tid, terminals):
     except (OSError, ValueError, StopIteration, IndexError):
         return
     thread = b"CODEX_THREAD_ID=" + tid.encode()
-    calls = {b"CODEX_TOOL_CALL_ID=" + key.encode(): key for key in terminals}
+    call = b"CODEX_TOOL_CALL_ID="
+    calls = {call + key.encode(): key for key in terminals}
     for p in processes:
         if not p.name.isdecimal():
             continue
@@ -45,7 +47,17 @@ def _workers(tid, terminals):
                 continue
             key = next((calls[e] for e in env if e in calls), None)
             if not key:
-                continue
+                # A scheduler may outlive both its terminal and the loaded thread.
+                # Require an unambiguous call ID and the verified working tree.
+                ids = {e[len(call) :] for e in env if e.startswith(call)}
+                if len(ids) != 1:
+                    continue
+                raw = ids.pop()
+                if not re.fullmatch(rb"[a-zA-Z0-9_.-]{1,160}", raw):
+                    continue
+                if not (p / "cwd").readlink().is_relative_to(root):
+                    continue
+                key = raw.decode()
             argv = (p / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
             if (
                 argv[0].rsplit(b"/", 1)[-1] != b"codex"
@@ -64,16 +76,19 @@ def _workers(tid, terminals):
             continue
 
 
-def live_tasks(tid, rows, detail=None):
+def live_tasks(thread, rows, detail=None):
     groups = {row.get("itemId") or row["id"]: terminal_tasks(row) for row in rows}
     workers = {}
-    for key, task_id, started, args in _workers(tid, groups):
+    for key, task_id, started, args in _workers(
+        thread["id"], groups, Path(thread["cwd"])
+    ):
         if detail and task_id != detail:
             continue
         if not (parsed := cli_args(args, literal=True)):
             continue
         agent, prompt = parsed
-        agent["info"] = " · ".join(filter(None, (agent["info"], "运行进程")))
+        source = "运行进程" if key in groups else "后台进程"
+        agent["info"] = " · ".join(filter(None, (agent["info"], source)))
         if detail:
             return dict(agent, input=agent_text(prompt), output="", status="inProgress")
         workers.setdefault(key, []).append(
@@ -83,7 +98,9 @@ def live_tasks(tid, rows, detail=None):
         return None
     for key, live in workers.items():
         # Preserve static batch IDs and direct CLI links into command history.
-        first = groups[key][0]
-        if not first["agent"] or (len(live) > 1 and first["id"] == key):
-            groups[key] = live
+        if key in groups:
+            first = groups[key][0]
+            if first["agent"] and (len(live) == 1 or first["id"] != key):
+                continue
+        groups[key] = live
     return [task for group in groups.values() for task in group]
