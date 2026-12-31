@@ -8,7 +8,7 @@ import os
 import re
 import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
@@ -1241,7 +1241,8 @@ def create_app(cfg: Settings):
             code = 1008
         except OSError:
             code = 1011
-        await ws.close(code=code)
+        with suppress(WebSocketDisconnect, OSError):
+            await ws.close(code=code)
 
     @app.websocket("/api/live/{thread}")
     async def live(ws: WebSocket, thread: UUID):

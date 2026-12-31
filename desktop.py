@@ -105,7 +105,12 @@ async def stream(ws, display):
                     return 1008
                 try:
                     await paste(display, text)
-                except (OSError, TimeoutError, asyncio.IncompleteReadError):
+                except (
+                    OSError,
+                    TimeoutError,
+                    asyncio.IncompleteReadError,
+                    asyncio.LimitOverrunError,
+                ):
                     await ws.send_text("failed")
                 else:
                     await ws.send_text("typed")
