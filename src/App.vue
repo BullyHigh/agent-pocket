@@ -746,7 +746,7 @@ function problem(e: unknown) {
       usage.clear()
       // Leave the URL intact so a successful retry also reopens the socket.
       generation++
-      indexing = undefined
+      indexing.value = undefined
       clearTimeout(search)
       history.replaceState({}, '', location.href)
       sheet.value = undefined
@@ -928,14 +928,20 @@ watch([unread, syncedAt], async ([revision]) => {
 }, { flush: 'post' })
 
 let refreshAfterPaging = false
-let indexing: { id: string; delays: number[] } | undefined
-// The network may lag behind the window. Retry a transport failure just
-// once on startup/return. HTTP errors, especially denials, pass through.
-async function wakeRead<T>(first: Promise<T>, retry: () => Promise<T>, current = () => true) {
+const indexing = ref<{ id: string; delays: number[] }>()
+const pendingIndex = computed(() => indexing.value?.id === id.value ? indexing.value : undefined)
+// Retry a transient read once. Never retry a submission or an access denial.
+async function wakeRead<T>(
+  first: Promise<T>,
+  retry: () => Promise<T>,
+  current = () => true,
+  retryGateway = false,
+) {
   try {
     return await first
   } catch (e) {
-    if (!(e instanceof TypeError) || !navigator.onLine || document.hidden || !current()) throw e
+    const gateway = retryGateway && e instanceof ApiError && [502, 503, 504].includes(e.code)
+    if (!(e instanceof TypeError || gateway) || !navigator.onLine || document.hidden || !current()) throw e
     await new Promise((resolve) => setTimeout(resolve, 450))
     if (document.hidden || !navigator.onLine || !current()) throw e
     return retry()
@@ -962,12 +968,13 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
     const preview = live.value
     const read = () => api.read(id.value, cursor, base, checkPermission)
     const request = firstRead ?? read()
-    const p = reconnect || firstRead
-      ? await wakeRead(request, read, () => g === generation && v === readVersion)
+    const created = !!pendingIndex.value
+    const p = reconnect || firstRead || created
+      ? await wakeRead(request, read, () => g === generation && v === readVersion, created)
       : await request
     if (g !== generation || v !== readVersion) return
-    if (indexing?.id === id.value) {
-      indexing = undefined
+    if (created) {
+      indexing.value = undefined
       listen(id.value)
     }
     outgoing.reconcile(p, more)
@@ -1045,14 +1052,14 @@ async function sync(more = false, firstRead?: Promise<Page>, checkPermission = f
   } catch (e) {
     if (g !== generation || v !== readVersion) return
     // turn/start can finish before Codex lists the new thread for this account.
-    // Retry only the read, without treating the new URL as a stale bookmark.
-    if (indexing?.id === id.value && e instanceof ApiError && e.code === 404) {
-      const delay = indexing.delays.shift()
+    // After the quick retries, leave it to the regular poll. The server
+    // answered, so keep other chats online while this one is being indexed.
+    if (pendingIndex.value && e instanceof ApiError && e.code === 404) {
+      if (navigator.onLine) ok()
+      const delay = pendingIndex.value.delays.shift()
       if (delay !== undefined) {
         await new Promise((resolve) => setTimeout(resolve, delay))
         if (g === generation && v === readVersion) void sync()
-      } else {
-        problem(new ApiError('新会话暂时无法读取，请稍后重试。'))
       }
     } else if (e instanceof TypeError && document.hidden && current.value) lost()
     else problem(e)
@@ -1210,13 +1217,13 @@ function open(target: string, options: {
       cacheMode(cached.thread.sandbox || cached.thread.lastSandbox)
       nextTick(bottom)
     }
-    if (indexing?.id !== target) listen(target)
+    if (!pendingIndex.value) listen(target)
     void sync(false, firstRead, !cached?.thread.sandbox)
   }
   nextTick(resize)
 }
 function openCreated(target: string, sandbox?: string) {
-  indexing = { id: target, delays: [100, 300, 900] }
+  indexing.value = { id: target, delays: [100, 300, 900] }
   history.replaceState({}, '', '#/' + target)
   open(target, { sandbox })
 }
@@ -1550,6 +1557,7 @@ function resume(event?: Event) {
     (!fetching.value || event || paging.value) &&
     (event ||
       !online.value ||
+      pendingIndex.value ||
       active.value ||
       current.value?.networkChecking ||
       live.value ||
@@ -1958,6 +1966,10 @@ onBeforeUnmount(() => {
           <button @click="outgoing.dismiss(m.thread, m.clientId)">收起</button>
         </small>
       </div>
+      <small v-if="pendingIndex && !loading && online" class="compact-hint" role="status">
+        正在同步新会话…
+        <button :disabled="!!fetching" @click="sync()">立即重试</button>
+      </small>
       <aside v-if="current?.state === 'failed' && !loading && !busy" class="error reply-error" role="alert">
         <CircleAlert />
         {{ current.replyError || 'AI 回复失败，请稍后重试。' }}
@@ -2265,7 +2277,7 @@ onBeforeUnmount(() => {
           <span v-if="current" class="project-name">{{ current.project }}</span>
           <span v-if="current">/</span>
           <strong>{{
-            newChat
+            newChat || pendingIndex
               ? '新建会话'
               : current?.title || (loading ? 'Agent Pocket' : '选择会话')
           }}</strong>

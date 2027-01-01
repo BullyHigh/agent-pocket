@@ -2342,7 +2342,7 @@ try {
     ...prior, id: targetId, title: '刚创建的会话',
     sandbox: 'dangerFullAccess', approval: 'never',
   }
-  let sends = 0, reads = 0, firstRequest = ''
+  let sends = 0, reads = 0, indexed = false, firstRequest = ''
   let releaseFirstSend
   const firstSendAck = new Promise((resolve) => { releaseFirstSend = resolve })
   await fresh.routeWebSocket('**/api/live/*', () => {})
@@ -2361,7 +2361,8 @@ try {
       return r.fulfill({ json: { id: created.id, turn: 'first' } })
     }
     if (path.endsWith(created.id)) {
-      if (++reads <= 2) return r.fulfill({ status: 404, json: { detail: '当前账号下找不到该会话' } })
+      if (++reads === 1) return r.fulfill({ status: 503 })
+      if (!indexed) return r.fulfill({ status: 404, json: { detail: '当前账号下找不到该会话' } })
       return r.fulfill({ json: { thread: created, items: [{ id: 'first/u', clientId: firstRequest, role: 'user', text: '第一条消息' }] } })
     }
     return r.fulfill({ json: { thread: prior, items: [] } })
@@ -2391,7 +2392,17 @@ try {
   assert.equal(firstPayload.sandbox, prior.sandbox)
   assert.equal(firstPayload.approval, prior.approval)
   releaseFirstSend()
+  // A transient gateway error and a lagging account list can follow a
+  // successful send. Keep showing the same message until the next poll.
+  const syncingNew = fresh.getByRole('status').filter({ hasText: '同步新会话' })
+  const connectionAlert = fresh.locator('main > [role="alert"]')
+  await syncingNew.or(connectionAlert).first().waitFor()
+  assert.equal(await connectionAlert.count(), 0)
+  assert.equal(await firstPreview.count(), 1)
+  indexed = true
   await fresh.locator('.chat-bar').getByText(created.title, { exact: true }).waitFor()
+  await syncingNew.waitFor({ state: 'hidden' })
+  assert.equal(sends, 1)
   assert.equal(await firstPreview.count(), 1)
   assert.equal(new URL(fresh.url()).hash, '#/' + created.id)
   assert.equal(await fresh.evaluate(() => localStorage.getItem('last.fresh')), created.id)
