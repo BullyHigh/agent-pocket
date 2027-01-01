@@ -563,7 +563,7 @@ async def _terminals(rpc, thread):
 async def _children(rpc, thread, projects, workers, all_chats):
     """Follow verified parent links. Session IDs alone never authorize a worker."""
     root = thread["id"]
-    owners = {w.tid for w in workers if w.session == root}
+    owners = {w.origin.tid for w in workers if w.origin.session == root}
     if thread["status"]["type"] == "notLoaded" and not owners - {root}:
         return {}
     seen = {root}
@@ -610,7 +610,7 @@ async def _live_tasks(rpc, thread, projects, all_chats, detail=None):
     children = await _children(rpc, thread, projects, workers, all_chats)
     # Worker IDs only select which verified children to query. Keep terminal
     # IDs scoped to their owner and never project a child's shell commands.
-    owners = {w.launcher[0] if w.launcher else w.tid for w in workers}
+    owners = {w.origin.tid for w in workers}
     child_calls = {}
     try:
         async with asyncio.timeout(1):

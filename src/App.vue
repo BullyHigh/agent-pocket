@@ -40,7 +40,7 @@ import { answeredForms, answerText, encodeReply } from './questionReplies'
 import AgentPage from './AgentPage.vue'
 import SyncStatus from './SyncStatus.vue'
 import ActivityGroup from './ActivityGroup.vue'
-import Attachments from './Attachments.vue'
+import Attachments, { type ImageDraft } from './Attachments.vue'
 import SettingsSheet from './SettingsSheet.vue'
 import PermissionSheet from './PermissionSheet.vue'
 import { presetName } from './permissions'
@@ -52,6 +52,8 @@ import {
   type ModelChoice,
   client,
   demo,
+  isImage,
+  readImage,
   ApiError,
   type Client,
   type Config,
@@ -309,25 +311,65 @@ const draft = computed({
   },
 })
 const picker = ref<HTMLInputElement>()
+const pickedRow = ref<HTMLElement>()
 const fileDrafts = ref<Record<string, Picked[]>>({})
 const files = computed(() => fileDrafts.value[id.value] || [])
 const hasInput = computed(() => !!draft.value.trim() || files.value.length > 0)
-function pick(list: FileList | null) {
-  if (!list?.length || busy.value) return
-  if (files.value.length + list.length > 8) {
-    warning.value = '每次最多发送 8 个附件'
-    return
+const pendingImages = ref(new Set<string>())
+const imageDraft = computed<ImageDraft | undefined>(() => {
+  if (!config.value.writable) return
+  return {
+    add: addImage,
+    selected: new Set(files.value.flatMap(f => f.source ? [f.source] : [])),
+    pending: pendingImages.value,
+    disabled: busy.value,
   }
+})
+function canPick(count: number) {
+  if (files.value.length + pendingImages.value.size + count > 8) {
+    warning.value = '每次最多发送 8 个附件'
+    return false
+  }
+  return true
+}
+let imageError: { src: string; message: string } | undefined
+function resetImageRequests() {
+  pendingImages.value.clear()
+  imageError = undefined
+}
+async function addImage(src: string, name: string) {
+  const target = imageDraft.value
+  if (!target || target.disabled || target.selected.has(src) || target.pending.has(src) || !canPick(1)) return
+  if (imageError?.src === src && warning.value === imageError.message) warning.value = ''
+  const g = generation
+  pendingImages.value.add(src)
+  let file: File
+  try {
+    file = await readImage(src, name)
+  } catch (e) {
+    if (g !== generation) return
+    if (e instanceof ApiError && e.code === 401) return problem(e)
+    warning.value = e instanceof ApiError ? e.message : '添加图片失败，请检查网络后重试。'
+    imageError = { src, message: warning.value }
+    return
+  } finally {
+    if (g === generation) pendingImages.value.delete(src)
+  }
+  if (g !== generation || !config.value.writable) return
+  pick([file], src)
+  await nextTick()
+  if (pickedRow.value) pickedRow.value.scrollLeft = pickedRow.value.scrollWidth
+}
+function pick(list: FileList | File[] | null, source?: string) {
+  if (!list?.length || (busy.value && !source) || !canPick(list.length)) return
   if (Array.from(list).some((file) => file.size > 25 * 1024 * 1024)) {
     warning.value = '单个附件不能超过 25 MiB'
     return
   }
   const target = (fileDrafts.value[id.value] ||= [])
   for (const file of Array.from(list)) {
-    const preview = /^image\/(png|jpeg|gif|webp)$/i.test(file.type)
-      ? URL.createObjectURL(file)
-      : undefined
-    target.push({ file, preview })
+    const preview = isImage(file) ? URL.createObjectURL(file) : undefined
+    target.push({ file, preview, source })
   }
 }
 function selectedFiles() {
@@ -746,6 +788,7 @@ function problem(e: unknown) {
       usage.clear()
       // Leave the URL intact so a successful retry also reopens the socket.
       generation++
+      resetImageRequests()
       indexing.value = undefined
       clearTimeout(search)
       history.replaceState({}, '', location.href)
@@ -1181,6 +1224,7 @@ function open(target: string, options: {
     : current.value?.project
   closeLive()
   generation++
+  resetImageRequests()
   sheet.value = savedPanel()
   selectedAgent.value = history.state?.agent
   jumpTo = ''
@@ -1253,7 +1297,7 @@ async function submit(mode: SendMode = 'start', reply?: { key: string; text: str
     busy.value ||
     loading.value ||
     !online.value ||
-    (!reply && !hasInput.value) ||
+    (!reply && (!hasInput.value || pendingImages.value.size)) ||
     (mode === 'start' ? active.value : !canFollow.value) ||
     (!newChat.value && !current.value)
   )
@@ -1891,6 +1935,7 @@ onBeforeUnmount(() => {
               v-if="m.attachments?.length"
               :message="m"
               :thread="id"
+              :image-draft="imageDraft"
             />
           </div>
           <ActivityGroup
@@ -1898,6 +1943,7 @@ onBeforeUnmount(() => {
             :calls="m.calls"
             :expand="expand"
             :thread="id"
+            :image-draft="imageDraft"
             :load="api.command"
             @agent="showAgent"
             @denied="problem"
@@ -1916,7 +1962,7 @@ onBeforeUnmount(() => {
               @draft="draftAnswer"
               @answer="answerQuestion(m, $event)"
             />
-            <Attachments :message="m" :thread="id" :reply="!m.questions?.length">
+            <Attachments :message="m" :thread="id" :reply="!m.questions?.length" :image-draft="imageDraft">
               <div v-if="finalReplies.has(m.id)" class="reply-meta">
                 <time v-if="m.completedAtMs" :title="new Date(m.completedAtMs).toLocaleString()">
                   {{ new Date(m.completedAtMs).toTimeString().slice(0, 5) }}
@@ -2123,7 +2169,7 @@ onBeforeUnmount(() => {
       >
         队列暂时不可用 · 点此重试
       </button>
-      <div v-if="config.writable && files.length" class="picked">
+      <div v-if="config.writable && files.length" ref="pickedRow" class="picked">
         <div v-for="(f, i) in files" :key="i">
           <img v-if="f.preview" :src="f.preview" alt="" />
           <span :title="f.file.name">{{ f.file.name }}</span>
@@ -2230,14 +2276,14 @@ onBeforeUnmount(() => {
         <div v-if="active" class="running-actions">
           <template v-if="hasInput">
             <button
-              :disabled="!canFollow || current?.queue === null"
+              :disabled="!canFollow || pendingImages.size > 0 || current?.queue === null"
               @click="submit('queue')"
               title="本轮结束后发送"
             >
               排队
             </button>
             <button
-              :disabled="!canFollow"
+              :disabled="!canFollow || pendingImages.size > 0"
               @click="submit('steer')"
               title="插入当前轮"
             >
@@ -2257,7 +2303,7 @@ onBeforeUnmount(() => {
           v-else
           class="icon send"
           :disabled="
-            loading || busy || compacting || !online || !hasInput || (!newChat && !current)
+            loading || busy || compacting || !online || pendingImages.size > 0 || !hasInput || (!newChat && !current)
           "
           aria-label="发送"
           @click="submit()"

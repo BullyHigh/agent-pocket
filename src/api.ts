@@ -151,6 +151,7 @@ export type SendMode = 'start' | 'steer' | 'queue'
 export interface Picked {
   file: File
   preview?: string
+  source?: string
   uploaded?: { target: string; id: string }
 }
 export interface Attachment {
@@ -268,6 +269,25 @@ export class ApiError extends Error {
   }
 }
 export const demo = import.meta.env.MODE === 'demo'
+
+export function isImage(file: Blob) {
+  return /^image\/(png|jpeg|gif|webp)$/i.test(file.type)
+}
+
+// Read the versioned image shown in the conversation, including recorded
+// tool images. The normal send path uploads the resulting file on demand.
+export async function readImage(src: string, name: string) {
+  const response = await fetch(src, {
+    redirect: 'manual',
+    signal: AbortSignal.timeout(30000),
+  })
+  await checkResponse(response, src)
+  const blob = await response.blob()
+  if (!isImage(blob))
+    throw new ApiError('无法读取这张图片，请刷新会话后重试。')
+  return new File([blob], name, { type: blob.type })
+}
+
 async function request(path: string, body?: object, version?: string) {
   const r = await fetch('/api/' + path, {
     method: body ? 'POST' : 'GET',
@@ -281,6 +301,9 @@ async function request(path: string, body?: object, version?: string) {
     },
     signal: AbortSignal.timeout(body instanceof File ? 180000 : 30000),
   })
+  return checkResponse(r, path)
+}
+async function checkResponse(r: Response, path: string) {
   // An access gateway can redirect to sign-in or serve a login page as HTTP 200.
   if (r.type === 'opaqueredirect' || (r.ok && r.headers.get('Content-Type')?.includes('text/html')))
     throw new ApiError('网页未登录或登录已过期，请刷新页面重新登录。', undefined, 401)

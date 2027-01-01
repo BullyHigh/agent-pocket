@@ -3082,6 +3082,9 @@ try {
   for (const photo of photos)
     await files.getByLabel('移除 ' + photo.name).click()
   await files.locator('.tool-line').click()
+  const toolCard = files.locator('.tool-detail')
+  assert.equal(await toolCard.getByLabel('下载 图标.png').count(), 0)
+  const addImage = toolCard.getByRole('button', { name: '添加到对话 图标.png', exact: true })
   await files.locator('.tool-detail').getByLabel('预览 图标.png').click()
   await files.waitForFunction(
     () => document.querySelector('dialog[open] img')?.naturalWidth === 192,
@@ -3092,6 +3095,9 @@ try {
   await files.locator('.tool-detail').getByLabel('预览 图标.png').click()
   await fileDialog.getByRole('alert').filter({ hasText: '原图已移除' }).waitFor()
   await files.getByLabel('关闭预览').click()
+  await addImage.tap()
+  await files.getByRole('alert').filter({ hasText: '原图已移除' }).waitFor()
+  assert.equal(await files.locator('.picked').count(), 0)
   missingImage = false
   const unsolicited = []
   files.on('download', d => unsolicited.push(d))
@@ -3142,11 +3148,22 @@ try {
   const sendFiles = files.getByLabel('发送', { exact: true })
   assert.ok(await sendFiles.isDisabled())
   await files.locator('input[type=file]').setInputFiles([
-    { name: pic.name, mimeType: 'image/png', buffer: icon },
     { name: note.name, mimeType: 'text/plain', buffer: Buffer.from('测试') },
     { name: '临时.txt', mimeType: 'text/plain', buffer: Buffer.from('x') },
   ])
   await files.getByLabel('移除 临时.txt').click()
+  const fileDraft = files.getByLabel('消息', { exact: true })
+  await fileDraft.fill('保留这段文字')
+  await addImage.tap()
+  await files.locator('.picked img').evaluate(img => img.decode())
+  assert.equal(await files.getByRole('alert').filter({ hasText: '原图已移除' }).count(), 0)
+  assert.equal(await fileDraft.inputValue(), '保留这段文字')
+  assert.equal(uploads.length + submissions.length, 0)
+  assert.ok(await toolCard.getByLabel('已添加到对话 图标.png').isDisabled())
+  await files.getByLabel('移除 图标.png').tap()
+  await addImage.tap()
+  await files.getByLabel('移除 图标.png').waitFor()
+  await fileDraft.fill('')
   assert.equal(await files.locator('.picked button').count(), 2)
   assert.ok(
     await files
@@ -3162,8 +3179,8 @@ try {
   await files.waitForFunction(() => !document.querySelector('.composer textarea').readOnly)
   await files.locator('.picked').waitFor({ state: 'hidden' })
   assert.deepEqual(uploads, [
-    [pic.name, icon],
     [note.name, Buffer.from('测试')],
+    [pic.name, icon],
   ])
   assert.equal(submissions.length, 2)
   assert.equal(submissions[1].text, '')

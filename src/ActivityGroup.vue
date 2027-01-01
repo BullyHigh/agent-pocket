@@ -3,13 +3,14 @@ import { computed, ref, watch } from 'vue'
 import { ChevronRight, Terminal } from 'lucide-vue-next'
 import { AgentIcon } from './AgentIcon'
 import { ApiError, type Client, type CommandDetail, type Message } from './api'
-import Attachments from './Attachments.vue'
+import Attachments, { type ImageDraft } from './Attachments.vue'
 
 const props = defineProps<{
   calls: Message[]
   thread: string
   load: Client['command']
   expand: boolean
+  imageDraft?: ImageDraft
 }>()
 const emit = defineEmits<{ denied: [error: ApiError]; agent: [id: string, turn: string] }>()
 const states = {
@@ -142,6 +143,7 @@ watch(
             v-if="m.attachments?.length"
             :message="m"
             :thread="thread"
+            :image-draft="imageDraft"
           />
           <span v-else-if="m.imageUnavailable">没有匹配的看图记录，当前会话也无法读取原路径。任务结束后若仍看不到，请让 Agent 重新附图。</span>
           <pre v-else-if="!m.hasCommand">{{ m.detail }}</pre>

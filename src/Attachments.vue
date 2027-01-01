@@ -1,14 +1,22 @@
 <script setup lang="ts">
 import { ref, computed, shallowRef } from 'vue'
-import { Download, FileText, X } from 'lucide-vue-next'
+import { Check, Download, FileText, LoaderCircle, MessageSquarePlus, X } from 'lucide-vue-next'
 import AttachmentPreview from './AttachmentPreview.vue'
 import { renderReply } from './markdown'
 import type { Message } from './api'
+
+export interface ImageDraft {
+  add: (src: string, name: string) => void
+  pending: ReadonlySet<string>
+  selected: ReadonlySet<string>
+  disabled: boolean
+}
 
 const props = defineProps<{
   thread: string
   message: Message
   reply?: boolean
+  imageDraft?: ImageDraft
 }>()
 const dialog = ref<HTMLDialogElement>()
 const failed = ref<Record<string, boolean>>({})
@@ -38,7 +46,11 @@ const body = computed(() =>
 )
 const cards = computed(() => {
   const linked = body.value?.linked
-  return files.value.filter((file) => !linked?.has(file.index))
+  return files.value.filter(file => !linked?.has(file.index)).map(file => ({
+    ...file,
+    added: props.imageDraft?.selected.has(file.src),
+    adding: props.imageDraft?.pending.has(file.src),
+  }))
 })
 function openAttachment(event: MouseEvent) {
   const link = (event.target as Element).closest<HTMLAnchorElement>(
@@ -96,12 +108,25 @@ function show(i: number) {
           <FileText v-if="!file.image" /><span>{{ file.name }}</span>
         </button>
         <a
+          v-if="!file.image"
           :href="file.download"
           :download="file.name"
           :aria-label="'下载 ' + file.name"
         >
           <Download />
         </a>
+        <button
+          v-else-if="imageDraft"
+          class="add-image"
+          :aria-label="(file.added ? '已添加到对话 ' : '添加到对话 ') + file.name"
+          :aria-busy="file.adding"
+          :disabled="imageDraft.disabled || file.adding || file.added"
+          @click="imageDraft.add(file.src, file.name)"
+        >
+          <Check v-if="file.added" />
+          <LoaderCircle v-else-if="file.adding" class="loading" />
+          <MessageSquarePlus v-else />
+        </button>
       </div>
     </div>
   </div>
@@ -155,7 +180,8 @@ function show(i: number) {
   background: #f7f9fc;
 }
 .picture {
-  width: min(40vw, 182px);
+  width: clamp(136px, 40vw, 182px);
+  --action-size: 34px;
 }
 .attachments:has(.picture ~ .picture) {
   flex-wrap: nowrap;
@@ -198,6 +224,7 @@ function show(i: number) {
 }
 .caption,
 .filename,
+.add-image,
 a,
 nav {
   display: flex;
@@ -212,17 +239,32 @@ nav {
   padding: 6px 9px;
   text-align: left;
 }
-.caption a {
+.caption a,
+.add-image {
   flex: none;
   border-left: 1px solid var(--line);
   justify-content: center;
-  width: 40px;
+  width: var(--action-size, 40px);
+  padding: 0;
 }
-.caption a,
-.filename {
-  min-height: 40px;
+.caption > * {
+  min-height: var(--action-size, 40px);
   color: var(--accent);
   text-decoration: none;
+}
+.picture .filename {
+  padding: 3px 7px;
+}
+.add-image:disabled {
+  opacity: 0.7;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .loading {
+    animation: rotate 1s linear infinite;
+  }
+  @keyframes rotate {
+    to { transform: rotate(360deg); }
+  }
 }
 span {
   flex: 1;
