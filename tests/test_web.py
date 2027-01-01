@@ -2181,6 +2181,26 @@ def test_nested_cli_prefers_live_terminal_and_rechecks_pid(
         assert not c.get(url).json()["thread"]["tasks"][0]["agent"]
 
 
+def test_tmux_server_is_not_a_task_launcher(fake, cli_worker):
+    # The shared server still has the IDs of the client that started it.
+    server = cli_worker(30, "old")
+    (server / "comm").write_text("tmux: server\n")
+    (server / "cwd").symlink_to(ROOT)
+    for pid in (31, 32):
+        worker = cli_worker(pid, "new")
+        (worker / "stat").write_text(f"{pid} (codex) S 30 " + "0 " * 17 + "20")
+        (worker / "cwd").symlink_to(ROOT)
+        if pid == 32:
+            (worker / "environ").write_bytes(b"")
+
+    with client(write=False) as c:
+        url = f"/api/threads/{ID}"
+        tasks = c.get(url).json()["thread"]["tasks"]
+        assert [t["id"] for t in tasks] == ["proc/31-20/new"]
+        detail = c.get(url + "/agent", params={"task": "proc/32-20/old"})
+        assert detail.status_code == 404
+
+
 def test_isolated_cli_matches_only_its_live_launcher(fake, cli_worker):
     launcher = cli_worker(30, "old\0CODEX_TOOL_CALL_ID=pool")
     (launcher / "comm").write_text("python3\n")

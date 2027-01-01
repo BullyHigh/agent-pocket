@@ -115,6 +115,10 @@ def _parents(worker, candidates):
         p = PROC / pid
         if p.stat().st_uid != os.getuid():
             break
+        # A shared tmux server can retain the IDs of its very first client.
+        # Only processes inside the pane can establish ownership.
+        if (p / "comm").read_bytes().strip() == b"tmux: server":
+            break
         parent, born = _stat(p)
         if born > start:
             break

@@ -123,6 +123,18 @@ npx vite preview --mode demo --host 127.0.0.1
 
 访问输出地址下的 `/demo/`。静态文件在 `dist-demo/`，按 `/demo/` 路径构建。模拟回复固定，输入只在页面内存中处理，刷新后清空。不要把开发服务器或项目根目录发布到公网。手机试连时，只提供该目录内的静态产物，并在隧道入口限制登录邮箱。
 
+## 通过 tmux 启动后台助手
+
+在 Linux 上使用 `tmux new-session -d` 派发任务时，已有的 tmux 服务可能缺少当前 Codex 会话的标识。将 [agent-pocket.tmux.conf](./scripts/agent-pocket.tmux.conf) 保存到固定位置，在用户的 `~/.tmux.conf` 末尾加入下面这行，路径换成实际位置。
+
+```tmux
+source-file ~/.config/tmux/agent-pocket.tmux.conf
+```
+
+已有的 tmux 服务可执行 `tmux source-file ~/.config/tmux/agent-pocket.tmux.conf` 加载配置，无需关闭窗口。之后每次创建会话或重新连接时，tmux 会从客户端同步 `CODEX_THREAD_ID`、`CODEX_SESSION_ID` 和 `CODEX_TOOL_CALL_ID`。已运行的进程保持原有环境。使用 `-E` 时会跳过同步。
+
+建议每次派单都新建 tmux 会话。在已有窗格中用 `send-keys` 输入命令会沿用原有 shell 的环境。网页只核对窗格内的进程，无法从共用的 tmux 服务判断归属。
+
 ## 可选的私网访问
 
 可以使用 [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) 提供仅限私网的 HTTPS 入口。手机和服务端需加入同一私网。保持 Funnel 关闭，避免把服务发布到公网。
