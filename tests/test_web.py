@@ -2218,6 +2218,65 @@ def test_isolated_cli_matches_only_its_live_launcher(fake, cli_worker):
         assert c.get(url + "/agent", params=params).status_code == 404
 
 
+def test_isolated_cli_outlives_terminal_with_scoped_host_launcher(fake, cli_worker):
+    # Only the outer launcher still sees the project directory. The inner
+    # wrapper has the same IDs but runs inside the sandbox alongside the CLI.
+    outer = cli_worker(50, "pool")
+    inner = cli_worker(51, "pool")
+    worker = cli_worker(52, "pool")
+    for p, parent, name in [
+        (outer, 1, "python3"),
+        (inner, 50, "bwrap"),
+        (worker, 51, "codex"),
+    ]:
+        (p / "comm").write_text(name)
+        (p / "stat").write_text(f"{p.name} ({name}) S {parent} " + "0 " * 17 + "10")
+        (p / "cwd").symlink_to(ROOT / "work" if p == outer else "/data")
+    (worker / "environ").write_bytes(b"")
+    url = f"/api/threads/{ID}"
+    params = {"task": "proc/52-10/pool"}
+    with client(write=False) as c:
+        fake["terminals"] = [{"itemId": "pool", "command": "python3 pool.py"}]
+        active = c.get(url).json()["thread"]["tasks"]
+        fake["terminals"].clear()
+        detached = c.get(url).json()["thread"]["tasks"]
+        fake["unloaded"] = True
+        unloaded = c.get(url).json()["thread"]["tasks"]
+        for tasks in (active, detached, unloaded):
+            assert [t["id"] for t in tasks] == [params["task"]]
+        assert "后台进程" in detached[0]["info"]
+        assert "任务 52" in c.get(url + "/agent", params=params).json()["input"]
+
+        # Do not skip a closer, conflicting scope to reach a matching cwd.
+        scope = (inner / "environ").read_bytes()
+        for changed in (
+            scope.replace(ID.encode(), b"other"),
+            scope.replace(b"pool", b"another"),
+            scope + b"CODEX_TOOL_CALL_ID=another\0",
+        ):
+            (inner / "environ").write_bytes(changed)
+            assert not c.get(url).json()["thread"]["tasks"]
+        (inner / "environ").write_bytes(scope)
+        (outer / "cwd").unlink()
+        (outer / "cwd").symlink_to(ROOT.parent)
+        assert c.get(url + "/agent", params=params).status_code == 404
+
+
+def test_detached_isolated_cli_keeps_visible_parent(fake, cli_worker):
+    parent = cli_worker(60, "pool")
+    wrapper = cli_worker(61, "pool")
+    worker = cli_worker(62, "pool")
+    (wrapper / "comm").write_text("bwrap")
+    (worker / "environ").write_bytes(b"")
+    for p, pid in [(parent, 1), (wrapper, 60), (worker, 61)]:
+        (p / "stat").write_text(f"{p.name} (worker) S {pid} " + "0 " * 17 + "10")
+        (p / "cwd").symlink_to(ROOT)
+    with client(write=False) as c:
+        tasks = c.get(f"/api/threads/{ID}").json()["thread"]["tasks"]
+        child = next(t for t in tasks if t["id"] == "proc/62-10/pool")
+        assert child["parentId"] == "proc/60-10/pool"
+
+
 def test_isolated_workers_use_their_own_child_terminal(fake, cli_worker):
     fake["children"] = [
         {
@@ -2258,6 +2317,19 @@ def test_isolated_workers_use_their_own_child_terminal(fake, cli_worker):
         assert "任务 41" in c.get(url + "/agent", params=params).json()["input"]
         fake["child_terminals"] = {"reviewer": pool}
         fake["terminals"] = pool
+        assert c.get(url + "/agent", params=params).status_code == 404
+
+        # A detached launcher can point to an unloaded child. Its session
+        # ID selects which children to check, never authorizes one by itself.
+        fake["unloaded"] = True
+        fake["children"][0]["status"] = {"type": "notLoaded"}
+        launcher = live_cli.PROC / "51"
+        (launcher / "cwd").symlink_to(ROOT)
+        with (launcher / "environ").open("ab") as f:
+            f.write(f"CODEX_SESSION_ID={ID}\0".encode())
+        tasks = {t["id"]: t for t in c.get(url).json()["thread"]["tasks"]}
+        assert tasks[params["task"]]["parentId"] == "agent/builder"
+        fake["children"][0]["parentThreadId"] = "other"
         assert c.get(url + "/agent", params=params).status_code == 404
 
 
