@@ -3098,7 +3098,6 @@ try {
   await addImage.tap()
   await files.getByRole('alert').filter({ hasText: '原图已移除' }).waitFor()
   assert.equal(await files.locator('.picked').count(), 0)
-  await files.getByLabel('关闭提示').click()
   missingImage = false
   const unsolicited = []
   files.on('download', d => unsolicited.push(d))
@@ -3157,6 +3156,7 @@ try {
   await fileDraft.fill('保留这段文字')
   await addImage.tap()
   await files.locator('.picked img').evaluate(img => img.decode())
+  assert.equal(await files.getByRole('alert').filter({ hasText: '原图已移除' }).count(), 0)
   assert.equal(await fileDraft.inputValue(), '保留这段文字')
   assert.equal(uploads.length + submissions.length, 0)
   assert.ok(await toolCard.getByLabel('已添加到对话 图标.png').isDisabled())

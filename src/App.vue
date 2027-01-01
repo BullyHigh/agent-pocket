@@ -332,9 +332,15 @@ function canPick(count: number) {
   }
   return true
 }
+let imageError: { src: string; message: string } | undefined
+function resetImageRequests() {
+  pendingImages.value.clear()
+  imageError = undefined
+}
 async function addImage(src: string, name: string) {
   const target = imageDraft.value
   if (!target || target.disabled || target.selected.has(src) || target.pending.has(src) || !canPick(1)) return
+  if (imageError?.src === src && warning.value === imageError.message) warning.value = ''
   const g = generation
   pendingImages.value.add(src)
   let file: File
@@ -344,6 +350,7 @@ async function addImage(src: string, name: string) {
     if (g !== generation) return
     if (e instanceof ApiError && e.code === 401) return problem(e)
     warning.value = e instanceof ApiError ? e.message : '添加图片失败，请检查网络后重试。'
+    imageError = { src, message: warning.value }
     return
   } finally {
     if (g === generation) pendingImages.value.delete(src)
@@ -781,6 +788,7 @@ function problem(e: unknown) {
       usage.clear()
       // Leave the URL intact so a successful retry also reopens the socket.
       generation++
+      resetImageRequests()
       indexing.value = undefined
       clearTimeout(search)
       history.replaceState({}, '', location.href)
@@ -1216,7 +1224,7 @@ function open(target: string, options: {
     : current.value?.project
   closeLive()
   generation++
-  pendingImages.value.clear()
+  resetImageRequests()
   sheet.value = savedPanel()
   selectedAgent.value = history.state?.agent
   jumpTo = ''
