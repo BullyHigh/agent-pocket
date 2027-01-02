@@ -62,6 +62,7 @@ import {
   type Client,
   type Config,
   type Thread,
+  type ProjectTarget,
   type TrashTarget,
   type Message,
   type RunningTask,
@@ -125,7 +126,7 @@ const questionResults = ref(new Map<string, 'answered' | 'skipped'>())
 const answered = computed(() => answeredForms(items.value, current.value?.inserts))
 type Panel =
   | 'add' | SidePanel | 'desktop'
-  | 'threads' | 'model' | 'model-list' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval' | 'permissions'
+  | 'threads' | 'model' | 'model-list' | 'settings' | 'queue' | 'directory' | 'projects' | 'agent' | 'approval' | 'permissions'
 const sheet = ref<Panel>()
 function isSidePanel(panel?: Panel): panel is SidePanel {
   return panel === 'side' || panel === 'side-queue' || panel === 'side-model' || panel === 'side-model-list'
@@ -246,7 +247,8 @@ function closeSheet(message = '') {
   history.back()
 }
 function chooseDirectory(name: string) {
-  chosen.value = name
+  if (sheet.value === 'projects') project.value = name
+  else chosen.value = name
   closeSheet()
 }
 async function openProject(path: string, name?: string) {
@@ -267,15 +269,25 @@ async function openProject(path: string, name?: string) {
   }
   return result
 }
+function updateProjects(options: Config) {
+  const previous = config.value
+  const changed = (name: string) => name && (!options.projects.includes(name) ||
+    previous.projectPaths?.[name] !== options.projectPaths?.[name])
+  config.value = options
+  if (changed(project.value)) project.value = ''
+  if (changed(chosen.value)) chosen.value = ''
+}
+async function removeProject(target: ProjectTarget) {
+  const scope = config.value.scope
+  const options = await api.removeProject(target)
+  if (scope === config.value.scope) updateProjects({ ...config.value, ...options })
+  return options
+}
 async function trashDirectory(target: TrashTarget) {
   const scope = config.value.scope
   const result = await api.trash(target)
-  if (scope === config.value.scope) {
-    const { warning: notice, ...options } = result
-    config.value = { ...config.value, ...options }
-    if (!options.projects.includes(project.value)) project.value = ''
-    if (!options.projects.includes(chosen.value)) chosen.value = ''
-  }
+  const { warning: notice, ...options } = result
+  if (scope === config.value.scope) updateProjects({ ...config.value, ...options })
   return result
 }
 function closeModelSheet() {
@@ -1195,7 +1207,8 @@ watch(sheet, (panel, previous) => {
   }
   if ((panel === 'settings' || panel === 'permissions') && current.value?.latest && !confirmedMode.value && !fetching.value)
     void sync(false, undefined, true)
-  if (panel === 'directory' || panel === 'threads') void refreshProjects()
+  if (panel === 'directory' || panel === 'threads' || panel === 'projects')
+    void refreshProjects(!!config.value.canBrowse)
   if (panel === 'threads') {
     if (!rows.value.length || !listY) void loadList()
     nextTick(() => {
@@ -1234,7 +1247,8 @@ function open(target: string, options: {
     inheritSettings(previous ?? (loading.value ? undefined : current.value))
   // Keep deltas during review, but never restore approval buttons on a return visit.
   if (current.value?.approvals?.length) snapshots.delete(current.value.id)
-  const previousProject = current.value?.configuredProject === false
+  const previousProject = current.value?.configuredProject === false ||
+    !config.value.projects.includes(current.value?.project ?? '')
     ? ''
     : current.value?.project
   closeLive()
@@ -1265,7 +1279,7 @@ function open(target: string, options: {
   } else if (newChat.value) {
     if (!hasInput.value)
       chosen.value =
-        project.value || previousProject || config.value.projects[0]
+        project.value || previousProject || config.value.projects[0] || ''
     loading.value = false
   } else {
     if (!demo) localStorage.setItem(key(), target)
@@ -1549,28 +1563,35 @@ watch([query, project, fullText], () => {
   if (sheet.value === 'threads')
     search = window.setTimeout(() => loadList(), 240)
 })
-async function refreshProjects() {
-  if (document.hidden || !config.value.scope || Date.now() < configCheckAt) return
+let projectRequest = 0
+const projectError = ref('')
+const syncingProjects = ref(false)
+async function refreshProjects(force = false) {
+  if (document.hidden || !config.value.scope || syncingProjects.value) return
+  if (!force && Date.now() < configCheckAt) return
+  if (force) {
+    projectError.value = ''
+    syncingProjects.value = true
+  }
+  const request = ++projectRequest
   const previous = config.value
   configCheckAt = Date.now() + 5 * 60_000
   try {
-    const updated = await api.config()
-    if (previous !== config.value) return
+    const updated = await api.config(force)
+    if (request !== projectRequest || previous !== config.value) return
     if (updated.scope !== previous.scope) {
       problem(new ApiError('登录身份已更改，请重新连接', undefined, 403))
       return
     }
-    config.value = updated
+    updateProjects(updated)
     if (!updated.writable) sideChats.value = {}
-    if (project.value && !updated.projects.includes(project.value))
-      project.value = ''
-    if (chosen.value && !updated.projects.includes(chosen.value))
-      chosen.value = hasInput.value ? '' : updated.projects[0]
   } catch (e) {
-    if (previous !== config.value) return
+    if (request !== projectRequest || previous !== config.value) return
     configCheckAt = Date.now() + 30_000
     if (denied(e)) problem(e)
+    else if (force) projectError.value = '同步失败，显示上次的项目列表。'
   } finally {
+    if (force) syncingProjects.value = false
     if (waitingForSide.value) configCheckAt = Date.now() + 3000
   }
 }
@@ -1733,9 +1754,11 @@ onBeforeUnmount(() => {
       @close="closeSheet()"
     >
       <template #actions>
-        <button class="icon" title="刷新" aria-label="刷新" @click="loadList()">
+        <button class="icon" title="刷新" aria-label="刷新" @click="refreshProjects(!!config.canBrowse); loadList()">
           <RefreshCw :size="18" />
         </button>
+        <button v-if="config.canBrowse" class="manage-projects" aria-label="管理项目"
+          :disabled="!online" @click="showSheet('projects')">项目</button>
         <button
           class="primary"
           @click="go('new')"
@@ -1827,14 +1850,17 @@ onBeforeUnmount(() => {
       </section>
     </BottomSheet>
     <ProjectSheet
-      v-if="sheet === 'directory' && newChat"
-      :projects="config.projects"
-      :project-paths="config.projectPaths"
+      v-if="(sheet === 'directory' && newChat) || sheet === 'projects'"
+      :managing="sheet === 'projects'"
+      :options="config"
+      :syncing="syncingProjects"
+      :sync-error="projectError"
+      :remove-project="config.projectIds && online ? removeProject : undefined"
       :trash="config.projectPaths && online ? trashDirectory : undefined"
-      :chosen="chosen"
-      :unregistered="config.unregistered"
+      :chosen="sheet === 'projects' ? project : chosen"
       :open-project="config.canBrowse && online ? openProject : undefined"
       :browse="config.canBrowse && online ? api.browse : undefined"
+      @refresh="refreshProjects(true)"
       @select="chooseDirectory"
       @denied="problem"
       @close="closeSheet()"
