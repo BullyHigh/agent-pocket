@@ -119,6 +119,17 @@ try {
   await add.tap()
   await page.getByRole('button', { name: '侧栏提问' }).tap()
   assert.equal(await sideDemo.getByLabel('侧栏消息').inputValue(), '侧问草稿')
+  const demoPicker = sideDemo.getByRole('button', { name: '侧栏模型与推理强度' })
+  const demoEffort = page.getByRole('dialog', { name: '推理强度' })
+  await demoPicker.tap()
+  await demoEffort.getByText('切换模型').tap()
+  await page.getByLabel('搜索模型').waitFor()
+  await page.goBack()
+  await demoEffort.getByText('切换模型').waitFor()
+  await demoEffort.getByRole('button', { name: /^medium$/i }).tap()
+  await demoEffort.waitFor({ state: 'hidden' })
+  assert.match(await demoPicker.innerText(), /medium/i)
+  assert.equal(await sideDemo.getByLabel('侧栏消息').inputValue(), '侧问草稿')
   await sideDemo.getByLabel('关闭侧栏').tap()
   await sideDemo.waitFor({ state: 'hidden' })
   assert.equal(await input.inputValue(), '主对话草稿')
@@ -957,6 +968,11 @@ try {
   }
   if (process.env.SHOTS)
     await manage.screenshot({ path: process.env.SHOTS + '/composer.png' })
+  await manage.locator('input[type=file]').setInputFiles({
+    name: '草稿.txt', mimeType: 'text/plain', buffer: Buffer.from('草稿'),
+  })
+  const draftFile = manage.getByLabel('移除 草稿.txt')
+  await draftFile.waitFor()
   await bar.click()
   const queueSheet = manage.getByRole('dialog')
   await queueSheet.getByText('说明.txt').waitFor()
@@ -984,8 +1000,34 @@ try {
   await lastEntry.getByText('上移').click()
   await firstEntry.getByText('说明.txt').waitFor()
   await firstEntry.getByText('修改', { exact: true }).click()
-  await queueSheet.getByLabel('修改排队消息').fill('先看改动')
-  await queueSheet.getByText('保存修改').click()
+  await queueSheet.waitFor({ state: 'hidden' })
+  assert.equal(await composer.inputValue(), originalText)
+  assert.ok(await composer.evaluate(el => el === document.activeElement))
+  await manage.getByText('保留附件 · 说明.txt').waitFor()
+  assert.ok(await draftFile.isHidden())
+  const saveEdit = manage.getByRole('button', { name: '保存修改' })
+  if (process.env.SHOTS)
+    await manage.screenshot({ path: process.env.SHOTS + '/queue-edit.png' })
+  await composer.fill('还没改完')
+  assert.equal(await manage.evaluate(id => localStorage.getItem('draft.test.' + id), targetId), unsent)
+  Object.assign(inbox[0], { text: '电脑上修改过的消息', version: 'a2' })
+  await manage.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await manage.getByText(/原消息已变化或出队/).waitFor()
+  assert.ok(await saveEdit.isDisabled())
+  assert.equal(await composer.inputValue(), '还没改完')
+  await manage.getByRole('button', { name: '取消', exact: true }).click()
+  assert.equal(await composer.inputValue(), unsent)
+  await draftFile.waitFor()
+  await bar.click()
+  await firstEntry.getByText('修改', { exact: true }).click()
+  await queueSheet.waitFor({ state: 'hidden' })
+  assert.equal(await composer.inputValue(), inbox[0].text)
+  await composer.fill('先看改动')
+  await saveEdit.click()
+  await bar.getByText('先看改动').waitFor()
+  assert.equal(await composer.inputValue(), unsent)
+  await draftFile.click()
+  await bar.click()
   await queueSheet.getByText(/先看改动/).waitFor()
   manage.once('dialog', (d) => d.accept())
   await lastEntry.getByText('删除', { exact: true }).click()
@@ -999,7 +1041,7 @@ try {
   assert.deepEqual(actions, [
     ['down', 'first', 'a', 't'],
     ['up', 'first', 'a', 't'],
-    ['edit', 'first', 'a', 't'],
+    ['edit', 'first', 'a2', 't'],
     ['cancel', 'second', 'b', 't'],
     ['steer', 'first', 'c', 't'],
   ])
@@ -1589,6 +1631,7 @@ try {
   const real = await browser.newPage({
     viewport: { width: 360, height: 780 },
     isMobile: true,
+    permissions: ['clipboard-write', 'clipboard-read'],
   })
   real.setDefaultTimeout(7000)
   await real.clock.install()
@@ -1597,6 +1640,8 @@ try {
     state: 'active',
     project: 'project',
     title: '断线恢复',
+    model: 'gpt-6.2-sol',
+    effort: 'low',
     turnStartedAt: await real.evaluate(() => Math.floor(Date.now() / 1000) - 3600),
     tasks: [
       { id: 'c', name: 'pytest', agent: false, preview: 'pytest tests/test_web.py -q' },
@@ -1630,6 +1675,10 @@ try {
     if (r.request().method() !== 'GET') posts++
     const url = new URL(r.request().url())
     if (offline) return r.abort('internetdisconnected')
+    if (url.pathname === '/api/models') return r.fulfill({ json: [
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', efforts: ['low', 'high'], defaultEffort: 'low' },
+      { id: 'gpt-6.3-astra', name: 'GPT-6.3-Astra', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+    ] })
     if (url.pathname === '/api/threads') return r.fulfill({ json: { threads: [thread] } })
     if (url.pathname.endsWith('/agent')) {
       const task = url.searchParams.get('task')
@@ -1729,39 +1778,185 @@ try {
   const chip = tasks.getByText('侧栏提问')
   const side = real.getByRole('dialog', { name: '侧栏提问' })
   const questions = []
+  const sentChoices = []
   let socketSide
+  const sideSettings = { model: 'gpt-6.3-astra', effort: 'medium' }
+  const progressAt = await real.evaluate(() => new Date(2026, 0, 2, 8, 32).getTime())
+  let sideSnapshot = {
+    settings: sideSettings, running: true,
+    replies: [{ id: 'a', text: '断线期间的进度', phase: 'commentary', completedAtMs: progressAt }],
+  }
   await real.routeWebSocket('**/api/live/side/*', (socket) => {
     socketSide = socket
-    socket.send(JSON.stringify({ ready: true }))
+    const resume = new URL(socket.url()).searchParams.get('session')
+    if (resume) assert.equal(resume, 'session-key')
+    if (resume && !sideSnapshot) {
+      socket.send(JSON.stringify({ error: '临时侧问已过期。' }))
+      return
+    }
+    socket.send(JSON.stringify({
+      ready: true, session: 'session-key', sequence: questions.length,
+      ...(resume ? sideSnapshot : {}),
+    }))
+    let selected
     socket.onMessage((text) => {
+      if (!text) return socket.send(JSON.stringify({ done: true, error: '侧问已停止。' }))
+      if (text.startsWith('@')) {
+        selected = JSON.parse(text.slice(1))
+        return
+      }
       questions.push(text)
+      sentChoices.push(selected)
+      if (selected || questions.length === 1) socket.send(JSON.stringify({ settings: selected || sideSettings }))
+      selected = undefined
       socket.send(JSON.stringify({ id: 'a', delta: '正在分析' }))
     })
   })
   assert.equal(await chip.count(), 0)
   await real.getByRole('button', { name: '添加', exact: true }).click()
   await real.getByRole('button', { name: '侧栏提问' }).click()
+  const sideModel = side.getByRole('button', { name: '侧栏模型与推理强度' })
+  assert.equal(await side.locator('.composer').getByText('主对话', { exact: true }).count(), 0)
+  assert.match(await sideModel.innerText(), /GPT-6.2-Sol.*medium/is)
+  if (process.env.SHOTS) await real.screenshot({ path: process.env.SHOTS + '/side-picker.png' })
   await side.getByLabel('侧栏消息').fill('解释一下')
   assert.ok(await side.getByLabel('发送侧问').isDisabled())
   canSideChat = true
   await side.getByLabel('发送侧问').click({ timeout: 10000 })
   await side.getByText('正在分析').waitFor()
+  assert.match(await sideModel.innerText(), /GPT-6.3-Astra.*medium/is)
   assert.equal(await chip.count(), 0)
   await side.getByLabel('折叠侧栏').click()
   await chip.getByLabel('正在回复').waitFor()
   await commands.waitFor()
   await agents.waitFor()
-  socketSide.send(JSON.stringify({ id: 'a', text: '**独立回复**' }))
+  const sideAnswer = '**独立回复**\n\n```js\nconst n = 1\n```'
+  socketSide.send(JSON.stringify({
+    id: 'a', text: sideAnswer, phase: 'final_answer', completedAtMs: progressAt - 4 * 60_000,
+  }))
   socketSide.send(JSON.stringify({ done: true }))
   await chip.getByLabel('有新回复').waitFor()
   await chip.click()
   await side.locator('strong').getByText('独立回复').waitFor()
+  assert.equal(await side.locator('time').innerText(), '08:28')
+  await side.getByLabel('复制回复').click()
+  await side.getByLabel('已复制回复').waitFor()
+  assert.equal(await real.evaluate(() => navigator.clipboard.readText()), sideAnswer)
+  await side.locator('button[data-copy]').click()
+  await side.getByText('已复制', { exact: true }).waitFor()
+  assert.equal(await real.evaluate(() => navigator.clipboard.readText()), 'const n = 1\n')
   await side.getByLabel('返回主对话').click()
   await chip.click()
   await side.getByLabel('侧栏消息').fill('追问')
+  const sideEffort = real.getByRole('dialog', { name: '推理强度' })
+  await sideModel.click()
+  await sideEffort.getByRole('button', { name: /^medium$/i, pressed: true }).waitFor()
+  if (process.env.SHOTS) await real.screenshot({ path: process.env.SHOTS + '/side-efforts.png' })
+  await sideEffort.getByRole('button', { name: /^xhigh$/i }).click()
+  await sideEffort.waitFor({ state: 'hidden' })
+  assert.equal(await side.getByLabel('侧栏消息').inputValue(), '追问')
   await side.getByLabel('发送侧问').click()
   await side.getByText('正在分析').waitFor()
+  const xhigh = { model: 'gpt-6.3-astra', effort: 'xhigh' }
+  assert.deepEqual(sentChoices, [undefined, xhigh])
+  const sideQueue = side.getByLabel('查看排队消息')
+  for (const text of ['问题一', '问题二', '删除我']) {
+    if (text === '问题二') {
+      await sideModel.click()
+      await sideEffort.getByText('切换模型').click()
+      await real.getByRole('button', { name: 'GPT-6.2-Sol' }).click()
+      await real.getByLabel('搜索模型').waitFor({ state: 'hidden' })
+      assert.match(await sideModel.innerText(), /GPT-6.2-Sol.*low/is)
+    }
+    await side.getByLabel('侧栏消息').fill(text)
+    await side.getByRole('button', { name: '排队', exact: true }).click()
+  }
+  const sideInput = side.getByLabel('侧栏消息')
+  await sideInput.fill('下一条侧问草稿')
+  await sideQueue.click()
+  const queuePanel = real.getByRole('dialog', { name: '排队消息' })
+  await queuePanel.getByText('上移').nth(1).click()
+  await queuePanel.getByText('修改').first().click()
+  await queuePanel.waitFor({ state: 'hidden' })
+  assert.equal(await sideInput.inputValue(), '问题二')
+  assert.ok(await sideInput.evaluate(el => el === document.activeElement))
+  await sideInput.fill('问题二修改')
+  if (process.env.SHOTS) await real.screenshot({ path: process.env.SHOTS + '/side-edit.png' })
+  await side.getByText('保存修改').click()
+  await sideQueue.getByText('问题二修改').waitFor()
+  assert.equal(await sideInput.inputValue(), '下一条侧问草稿')
+  await sideInput.fill('')
+  await sideQueue.click()
+  await queuePanel.waitFor()
+  if (process.env.SHOTS) await real.screenshot({ path: process.env.SHOTS + '/side-manage.png' })
+  real.once('dialog', (d) => d.accept())
+  await queuePanel.getByText('删除', { exact: true }).last().click()
+  await queuePanel.getByText('删除我').waitFor({ state: 'hidden' })
+  await real.goBack()
+  await sideQueue.getByText('问题二修改').waitFor()
   assert.deepEqual(questions, ['=解释一下', '=追问'])
+  await socketSide.close({ code: 1012 })
+  await side.getByText('断线期间的进度').waitFor()
+  assert.match(await sideModel.innerText(), /GPT-6.2-Sol.*low/is)
+  // A recent final answer already gave the reader a time reference.
+  assert.deepEqual(await side.locator('time').allInnerTexts(), ['08:28'])
+  assert.equal(await side.getByText('正在分析').count(), 0)
+  assert.deepEqual(questions, ['=解释一下', '=追问'])
+  await side.getByLabel('折叠侧栏').click()
+  socketSide.send(JSON.stringify({ id: 'a', text: '恢复后的结果' }))
+  socketSide.send(JSON.stringify({ done: true }))
+  await chip.click()
+  await side.getByText('正在分析').waitFor()
+  assert.deepEqual(questions, ['=解释一下', '=追问', '=问题二修改'])
+  assert.deepEqual(sentChoices[2], { model: 'gpt-6.2-sol', effort: 'low' })
+  assert.equal(await side.getByText('恢复后的结果').count(), 1)
+  if (process.env.SHOTS) await real.screenshot({ path: process.env.SHOTS + '/side-queue.png' })
+  await side.getByLabel('停止侧问').click()
+  await side.getByText('侧问已停止。').waitFor()
+  assert.equal(questions.length, 3)
+  await side.getByText('继续发送排队消息').click()
+  await side.locator('.chat-row').getByText('问题一', { exact: true }).waitFor()
+  await side.getByText('正在分析').nth(1).waitFor()
+  assert.equal(questions.at(-1), '=问题一')
+  assert.deepEqual(sentChoices[3], xhigh)
+  await side.getByLabel('侧栏消息').fill('下一问')
+  await side.getByRole('button', { name: '排队', exact: true }).click()
+  // Reconnecting may drain the queue while an edit is still open.
+  await sideInput.fill('保留侧问草稿')
+  await sideQueue.click()
+  await queuePanel.getByText('修改').click()
+  await queuePanel.waitFor({ state: 'hidden' })
+  await sideInput.fill('尚未保存的修改')
+  sideSnapshot = { running: false, replies: [{
+    id: 'a', text: '离线时已答完', phase: 'commentary', completedAtMs: progressAt + 30 * 60_000,
+  }] }
+  await socketSide.close({ code: 1012 })
+  await side.getByText('离线时已答完').waitFor()
+  assert.deepEqual(await side.locator('time').allInnerTexts(), ['08:28', '09:02'])
+  await side.getByText('正在分析').nth(1).waitFor()
+  assert.deepEqual(questions.slice(3), ['=问题一', '=下一问'])
+  await side.getByText(/原消息已变化或出队/).waitFor()
+  assert.equal(await sideInput.inputValue(), '尚未保存的修改')
+  assert.ok(await side.getByText('保存修改').isDisabled())
+  await side.getByRole('button', { name: '取消', exact: true }).click()
+  assert.equal(await sideInput.inputValue(), '保留侧问草稿')
+  await side.getByLabel('侧栏消息').fill('保留问题')
+  await side.getByRole('button', { name: '排队', exact: true }).click()
+  await side.getByLabel('侧栏消息').fill('保留草稿')
+  sideSnapshot = null
+  await socketSide.close({ code: 1012 })
+  await side.getByText(/临时侧问已过期/).waitFor()
+  assert.equal(await side.getByLabel('侧栏消息').inputValue(), '保留草稿')
+  assert.equal(questions.length, 5)
+  await side.getByText('继续发送排队消息').click()
+  await side.getByText('正在分析').nth(2).waitFor()
+  assert.equal(questions.at(-1), '=保留问题')
+  await side.getByLabel('关闭侧栏').click()
+  await side.waitFor({ state: 'hidden' })
+  assert.match(await real.getByLabel('模型与推理强度', { exact: true }).innerText(), /GPT-6.2-Sol.*low/is)
+  await real.getByRole('button', { name: '添加', exact: true }).click()
+  await real.getByRole('button', { name: '侧栏提问' }).click()
+  assert.match(await sideModel.innerText(), /medium/i)
   await side.getByLabel('关闭侧栏').click()
   await side.waitFor({ state: 'hidden' })
   assert.equal(await chip.count(), 0)
@@ -1780,9 +1975,15 @@ try {
   await agentLines.filter({ hasText: 'gpt-6' }).getByText('进行中').waitFor()
   assert.equal(await agentLines.count(), 2)
   // A later reply must stay below the running agents, both live and after sync.
-  const progress = { id: 'initial/progress', role: 'assistant', phase: 'commentary', text: '继续检查' }
+  const progress = {
+    id: 'initial/progress', role: 'assistant', phase: 'commentary',
+    text: '继续检查', completedAtMs: progressAt,
+  }
   live.send(JSON.stringify(progress))
   await real.getByText(progress.text).waitFor()
+  const progressRow = real.locator('article').filter({ hasText: progress.text })
+  assert.equal(await progressRow.locator('time').innerText(), '08:32')
+  assert.equal(await progressRow.getByLabel('复制回复').count(), 0)
   async function assertAgentsBeforeProgress() {
     const rows = await real.locator('.feed .chat-row').allInnerTexts()
     const question = rows.findIndex((row) => row.includes('第一条'))
@@ -1808,6 +2009,8 @@ try {
   )
   await real.clock.fastForward(3100)
   await real.getByText('old.ts').waitFor()
+  assert.equal(await progressRow.locator('time').innerText(), '08:32')
+  if (process.env.SHOTS) await real.screenshot({ path: process.env.SHOTS + '/progress-time.png' })
   assert.equal(await agentLines.count(), 2)
   await assertAgentsBeforeProgress()
   live.send(JSON.stringify({

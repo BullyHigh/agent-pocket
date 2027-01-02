@@ -3,10 +3,7 @@ import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import {
   Plus,
   Check,
-  Copy,
   Search,
-  ArrowUp,
-  Square,
   SquareTerminal,
   ChevronDown,
   ChevronUp,
@@ -31,9 +28,16 @@ import ProjectSheet from './ProjectSheet.vue'
 import ModelSheet from './ModelSheet.vue'
 import HistoryResults from './HistoryResults.vue'
 import QueueSheet from './QueueSheet.vue'
+import QueuePreview from './QueuePreview.vue'
+import { useQueueEditor } from './queueEditor'
+import ChatComposer from './ChatComposer.vue'
+import ReplyMeta from './ReplyMeta.vue'
+import { progressTimes } from './progressTimes'
+import { useCodeCopy } from './clipboard'
 import RunningTasks from './RunningTasks.vue'
 import RemoteDesktop from './RemoteDesktop.vue'
 import SideChat from './SideChat.vue'
+import type { SidePanel } from './sideChat'
 import ApprovalSheet from './ApprovalSheet.vue'
 import QuestionCard, { type Answer } from './QuestionCard.vue'
 import { answeredForms, answerText, encodeReply } from './questionReplies'
@@ -120,17 +124,21 @@ const questionDrafts = ref<Record<string, Answer[]>>({})
 const questionResults = ref(new Map<string, 'answered' | 'skipped'>())
 const answered = computed(() => answeredForms(items.value, current.value?.inserts))
 type Panel =
-  | 'add' | 'side' | 'desktop'
+  | 'add' | SidePanel | 'desktop'
   | 'threads' | 'model' | 'model-list' | 'settings' | 'queue' | 'directory' | 'agent' | 'approval' | 'permissions'
 const sheet = ref<Panel>()
+function isSidePanel(panel?: Panel): panel is SidePanel {
+  return panel === 'side' || panel === 'side-queue' || panel === 'side-model' || panel === 'side-model-list'
+}
+const sidePanel = computed(() => isSidePanel(sheet.value) ? sheet.value : undefined)
 const canSideChat = computed(() => demo || !!config.value.canSideChat)
 const waitingForSide = computed(() =>
-  !canSideChat.value && !!current.value && (sheet.value === 'add' || sheet.value === 'side'),
+  !canSideChat.value && !!current.value && (sheet.value === 'add' || !!sidePanel.value),
 )
 const sideChats = ref<Record<string, 'draft' | 'idle' | 'running' | 'unread'>>({})
 const sideChip = computed(() => {
   const status = sideChats.value[id.value]
-  return sheet.value === 'side' || status === 'draft' ? undefined : status
+  return sidePanel.value || status === 'draft' ? undefined : status
 })
 function showSideChat() {
   sideChats.value[id.value] ??= 'draft'
@@ -148,7 +156,7 @@ function closeSideChat() {
 }
 function savedPanel() {
   const panel = history.state?.panel
-  if (panel === 'side' && !sideChats.value[route()]) return
+  if (isSidePanel(panel) && !sideChats.value[route()]) return
   return panel
 }
 const savedFont = Number(localStorage.getItem('chat.font'))
@@ -157,7 +165,6 @@ const expand = ref(localStorage.getItem('chat.expand') === 'true')
 watch(font, (v) => localStorage.setItem('chat.font', String(v)))
 watch(expand, (v) => localStorage.setItem('chat.expand', String(v)))
 const hasUpdates = ref(false)
-const firstQueued = computed(() => current.value?.queue?.items?.[0])
 const pending = ref<Page>()
 const outgoing = useOutgoing(id)
 const { waiting } = outgoing
@@ -198,17 +205,6 @@ const newOverrides = ref<PermissionChoice>({})
 const choice = computed(() => choices.value[id.value])
 const configured = computed(() =>
   newChat.value ? newModel.value ?? defaultChoice : current.value,
-)
-const modelName = computed(() =>
-  (choice.value?.model || configured.value?.model || '沿用会话模型')
-    .replace(/^gpt-/, 'GPT-')
-    .replace(
-      /-(astra|terra|sol|luna)$/,
-      (_, name: string) => '-' + name[0].toUpperCase() + name.slice(1),
-    ),
-)
-const effortName = computed(
-  () => choice.value?.effort || configured.value?.effort,
 )
 let jumpTo = ''
 const selectedAgent = ref<{ task: string; turn: string }>()
@@ -284,7 +280,7 @@ async function trashDirectory(target: TrashTarget) {
 }
 function closeModelSheet() {
   // Back visits the effort menu. A selection or dismissal returns to chat.
-  history.go(sheet.value === 'model-list' ? -2 : -1)
+  history.go(sheet.value === 'model-list' || sheet.value === 'side-model-list' ? -2 : -1)
 }
 function applyChoice(value: ModelChoice) {
   choices.value[id.value] = value
@@ -310,6 +306,15 @@ const draft = computed({
     drafts.value[id.value] = v
   },
 })
+const queueDisabled = computed(() => busy.value || loading.value || !online.value || !!pending.value)
+const { composerText, editor, beginEdit } = useQueueEditor(draft, {
+  thread: current,
+  change: changeQueue,
+  disabled: queueDisabled,
+  refresh: sync,
+  denied: problem,
+})
+watch(() => !!editor.value, () => resize(), { flush: 'post' })
 const picker = ref<HTMLInputElement>()
 const pickedRow = ref<HTMLElement>()
 const fileDrafts = ref<Record<string, Picked[]>>({})
@@ -322,7 +327,7 @@ const imageDraft = computed<ImageDraft | undefined>(() => {
     add: addImage,
     selected: new Set(files.value.flatMap(f => f.source ? [f.source] : [])),
     pending: pendingImages.value,
-    disabled: busy.value,
+    disabled: busy.value || !!editor.value,
   }
 })
 function canPick(count: number) {
@@ -378,7 +383,7 @@ function selectedFiles() {
   picker.value.value = ''
 }
 function paste(e: ClipboardEvent) {
-  if (e.clipboardData?.files.length) {
+  if (!editor.value && e.clipboardData?.files.length) {
     e.preventDefault()
     pick(e.clipboardData.files)
   }
@@ -485,6 +490,15 @@ const visible = computed(() => {
     if (saved.attachments || (saved.status && saved.status !== 'inProgress'))
       return items.value
     return items.value.map((item) => (item.id === partial.id ? partial : item))
+  }
+  // A page can already contain the full text when the completion event arrives.
+  if (partial.completedAtMs && !saved.completedAtMs && partial.text === saved.text) {
+    const completed = {
+      ...saved,
+      phase: partial.phase ?? saved.phase,
+      completedAtMs: partial.completedAtMs,
+    }
+    return items.value.map(item => item.id === partial.id ? completed : item)
   }
   if (
     saved.questions ||
@@ -654,6 +668,7 @@ const finalReplies = computed(() => {
   }
   return replies
 })
+const timedProgress = computed(() => progressTimes(visible.value, finalReplies.value))
 // Only the thread's task list can precede the corresponding history or live
 // item. Keep the first observed turn and preceding stored item across polls.
 type PendingAgent = { id: string; after: string; task: RunningTask }
@@ -1273,7 +1288,7 @@ function openCreated(target: string, sandbox?: string) {
 }
 function draftAnswer(answers: string[]) {
   const text = answerText(answers)
-  draft.value = draft.value ? draft.value + '\n' + text : text
+  composerText.value = composerText.value ? composerText.value + '\n' + text : text
   nextTick(() => {
     resize()
     input.value?.focus()
@@ -1517,31 +1532,7 @@ function resize(event?: Event) {
   measure.remove()
   el.style.height = height + 'px'
 }
-const copiedReply = ref('')
-let copyTimer = 0
-async function copyReply(message: Message) {
-  try {
-    await navigator.clipboard.writeText(message.text)
-    clearTimeout(copyTimer)
-    copiedReply.value = message.id
-    copyTimer = window.setTimeout(() => (copiedReply.value = ''), 1400)
-  } catch {
-    warning.value = '复制受限，请长按选择文字'
-  }
-}
-async function copyCode(e: MouseEvent) {
-  const btn = (e.target as Element).closest('button[data-copy]')
-  if (!btn) return
-  try {
-    await navigator.clipboard.writeText(
-      btn.parentElement?.querySelector('code')?.textContent || '',
-    )
-    btn.textContent = '已复制'
-    setTimeout(() => (btn.textContent = '复制'), 1400)
-  } catch {
-    warning.value = '复制受限，请长按选择文字'
-  }
-}
+const copyCode = useCodeCopy(warning)
 let refresh = 0,
   search = 0
 watch([query, project, fullText], () => {
@@ -1715,7 +1706,6 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   generation++
   footerObserver.disconnect()
-  clearTimeout(copyTimer)
   clearTimeout(releaseTimer)
   Object.keys(fileDrafts.value).forEach(releaseFiles)
   closeLive()
@@ -1958,25 +1948,17 @@ onBeforeUnmount(() => {
               :earlier="turnOf(m.id) !== (current?.turn || current?.latest) + '/'"
               :result="answered.get(m.id) ?? questionResults.get(id + '/' + m.id)"
               :recorded="answered.has(m.id)"
-              :disabled="!config.writable || busy || loading || !online || compacting || !!pending"
+              :disabled="!config.writable || busy || editor?.saving || loading || !online || compacting || !!pending"
               @draft="draftAnswer"
               @answer="answerQuestion(m, $event)"
             />
             <Attachments :message="m" :thread="id" :reply="!m.questions?.length" :image-draft="imageDraft">
-              <div v-if="finalReplies.has(m.id)" class="reply-meta">
-                <time v-if="m.completedAtMs" :title="new Date(m.completedAtMs).toLocaleString()">
-                  {{ new Date(m.completedAtMs).toTimeString().slice(0, 5) }}
-                </time>
-                <button
-                  class="reply-copy"
-                  :aria-label="copiedReply === m.id ? '已复制回复' : '复制回复'"
-                  title="复制完整回复"
-                  @click="copyReply(m)"
-                >
-                  <Check v-if="copiedReply === m.id" />
-                  <Copy v-else />
-                </button>
-              </div>
+              <ReplyMeta
+                v-if="finalReplies.has(m.id) || timedProgress.has(m.id)"
+                :timestamp="m.completedAtMs"
+                :copy-text="finalReplies.has(m.id) ? m.text : undefined"
+                @warning="warning = $event"
+              />
             </Attachments>
             <ActivityGroup
               v-if="m.agentReports?.length"
@@ -2070,11 +2052,12 @@ onBeforeUnmount(() => {
       @click="copyCode"
     />
     <QueueSheet
-      v-if="sheet === 'queue' && current && config.writable"
+      v-if="sheet === 'queue' && current && config.writable && !editor"
       :thread="current"
-      :disabled="busy || loading || !online || !!pending"
+      :disabled="queueDisabled"
       :change="changeQueue"
       :refresh="sync"
+      @edit="beginEdit"
       @denied="problem"
       @close="closeSheet()"
     />
@@ -2104,15 +2087,19 @@ onBeforeUnmount(() => {
       v-for="(_, parent) in sideChats"
       :key="parent"
       :thread="parent"
-      :open="sheet === 'side' && parent === id"
+      :panel="parent === id ? sidePanel : undefined"
+      :parent="current?.id === parent ? current : undefined"
+      :load-models="models.get"
+      @panel="showSheet"
+      @close-model="closeModelSheet"
+      @denied="problem"
       :available="canSideChat"
       :active="active"
       :online="online"
       :font="font"
       @status="sideChats[parent] = $event"
-      @collapse="closeSheet()"
+      @back="closeSheet()"
       @close="closeSideChat"
-      @click="copyCode"
     />
     <footer ref="footer" :class="{ 'keyboard-open': keyboardOpen, welcome }">
       <PocketLogo v-if="welcome" />
@@ -2152,24 +2139,15 @@ onBeforeUnmount(() => {
         @side="showSideChat"
         @agent="showAgent"
       />
+      <QueuePreview v-if="!editor" :queue="current?.queue" @click="showSheet('queue')" />
       <button
-        v-if="firstQueued"
-        class="queued"
-        @click="showSheet('queue')"
-        aria-label="查看排队消息"
-      >
-        已排队 {{ current?.queue?.count }} 条
-        <span>{{ firstQueued.text || firstQueued.files.join('、') }}</span>
-        <ChevronDown />
-      </button>
-      <button
-        v-else-if="current?.queue === null && active"
+        v-if="current?.queue === null && active"
         class="queued"
         @click="sync()"
       >
         队列暂时不可用 · 点此重试
       </button>
-      <div v-if="config.writable && files.length" ref="pickedRow" class="picked">
+      <div v-if="config.writable && !editor && files.length" ref="pickedRow" class="picked">
         <div v-for="(f, i) in files" :key="i">
           <img v-if="f.preview" :src="f.preview" alt="" />
           <span :title="f.file.name">{{ f.file.name }}</span>
@@ -2197,49 +2175,57 @@ onBeforeUnmount(() => {
       </button>
       <small v-if="storageError">本机存储不可用，草稿暂时只保留在当前页面</small>
       <button class="search-progress" v-if="findMessage" @click="findMessage = ''">正在定位消息 · 取消</button>
-      <div class="composer" v-if="config.writable && id">
-        <!-- 独立的点击区域，避免手机浏览器把边框上的轻触转给相邻按钮。 -->
-        <div
-          class="composer-pad"
-          aria-hidden="true"
-          @mousedown.prevent
-          @click="!busy && input?.focus()"
-        ></div>
-        <div class="input-line">
-          <input
-            type="file"
-            ref="picker"
-            hidden
-            multiple
-            @change="selectedFiles"
-          />
-          <button
-            class="attach"
-            aria-label="添加"
-            aria-haspopup="dialog"
-            :aria-expanded="sheet === 'add'"
-            :disabled="busy"
-            @click="showSheet('add')"
-          >
-            <Plus />
-          </button>
-          <textarea
-            @paste="paste"
-            rows="1"
-            @focus="scroll"
-            @blur="keyboardFeedHeight = undefined"
-            @compositionend="resize"
-            @input="resize"
-            ref="input"
-            :readonly="busy"
-            aria-label="消息"
-            :placeholder="
-              active ? '输入消息，排队或插入本轮…' : newChat ? '想做点什么？' : '给 Codex 发消息…'
-            "
-            v-model="draft"
-          ></textarea>
-        </div>
-        <div class="cli-tools">
+      <ChatComposer
+        v-if="config.writable && id"
+        :edit="editor"
+        :active="active"
+        :has-input="hasInput"
+        :can-send="!pendingImages.size && !loading && !busy && !compacting && online && (newChat || !!current)"
+        :can-stop="canFollow"
+        :can-queue="canFollow && current?.queue !== null"
+        :model="choice?.model || configured?.model"
+        :effort="choice?.effort || configured?.effort"
+        :model-disabled="busy || !online || (!newChat && !current)"
+        @model="showSheet('model')"
+        @submit="submit"
+        @stop="stop"
+      >
+        <input
+          v-if="!editor"
+          type="file"
+          ref="picker"
+          hidden
+          multiple
+          @change="selectedFiles"
+        />
+        <button
+          v-if="!editor"
+          class="attach"
+          aria-label="添加"
+          aria-haspopup="dialog"
+          :aria-expanded="sheet === 'add'"
+          :disabled="busy"
+          @click="showSheet('add')"
+        >
+          <Plus />
+        </button>
+        <textarea
+          @paste="paste"
+          rows="1"
+          @focus="scroll"
+          @blur="keyboardFeedHeight = undefined"
+          @compositionend="resize"
+          @input="resize"
+          ref="input"
+          :readonly="busy || editor?.saving"
+          :maxlength="editor ? 100000 : undefined"
+          aria-label="消息"
+          :placeholder="
+            editor ? '修改排队消息…' : active ? '输入消息，排队或插入本轮…' : newChat ? '想做点什么？' : '给 Codex 发消息…'
+          "
+          v-model="composerText"
+        ></textarea>
+        <template #tools>
           <img
             v-if="config.hasCliIcon && !iconFailed"
             class="cli-mark"
@@ -2263,54 +2249,8 @@ onBeforeUnmount(() => {
             <ShieldQuestion v-else />
             <Clock3 v-if="!nextAccess && permission && !confirmedMode" :size="12" class="last-mode" />
           </button>
-          <button
-            aria-label="模型与推理强度"
-            class="model-trigger"
-            :disabled="busy || !online || (!newChat && !current)"
-            @click="showSheet('model')"
-          >
-            <span>{{ modelName }}</span>
-            <b v-if="effortName">· {{ effortName }}</b>
-          </button>
-        </div>
-        <div v-if="active" class="running-actions">
-          <template v-if="hasInput">
-            <button
-              :disabled="!canFollow || pendingImages.size > 0 || current?.queue === null"
-              @click="submit('queue')"
-              title="本轮结束后发送"
-            >
-              排队
-            </button>
-            <button
-              :disabled="!canFollow || pendingImages.size > 0"
-              @click="submit('steer')"
-              title="插入当前轮"
-            >
-              插入
-            </button>
-          </template>
-          <button
-            class="icon send"
-            :disabled="!canFollow"
-            aria-label="停止"
-            @click="stop"
-          >
-            <Square :size="15" fill="currentColor" />
-          </button>
-        </div>
-        <button
-          v-else
-          class="icon send"
-          :disabled="
-            loading || busy || compacting || !online || pendingImages.size > 0 || !hasInput || (!newChat && !current)
-          "
-          aria-label="发送"
-          @click="submit()"
-        >
-          <ArrowUp :size="22" />
-        </button>
-      </div>
+        </template>
+      </ChatComposer>
       <small v-if="busy && !waiting.length && !loading">正在处理…</small>
       <small v-else-if="!config.writable && online">只读模式</small>
       <nav class="chat-bar" aria-label="会话导航">

@@ -448,6 +448,9 @@ article {
 .reply-body:has(.reply-meta time) {
   --reply-space: 68px;
 }
+.reply-body:has(.reply-meta time:only-child) {
+  --reply-space: 40px;
+}
 /* Keep the space with the last word so earlier lines can use the full width. */
 .reply-body:has(.reply-meta) .markdown > p:last-child::after {
   content: '\2060';
@@ -459,11 +462,15 @@ article {
 .reply-meta {
   position: absolute;
   right: -5px;
-  bottom: calc(0.5lh - 15px);
+  bottom: 0.5lh;
+  translate: 0 50%;
   display: flex;
   align-items: center;
   gap: 2px;
   white-space: nowrap;
+}
+.reply-meta:has(time:only-child) {
+  right: 0;
 }
 .reply-copy {
   width: 30px;

@@ -1,12 +1,23 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { ArrowLeft, ArrowUp, ChevronDown, MessageSquare, Square, X } from 'lucide-vue-next'
-import { demo } from './api'
-import { renderMarkdown } from './markdown'
+import { computed, nextTick, ref, watch } from 'vue'
+import { ArrowLeft, ChevronDown, MessageSquare, X } from 'lucide-vue-next'
+import type { ApiError, Client, ModelChoice, Thread } from './api'
+import { useSideChat, type SidePanel } from './sideChat'
+import { useCodeCopy } from './clipboard'
+import { progressTimes } from './progressTimes'
+import Attachments from './Attachments.vue'
+import ReplyMeta from './ReplyMeta.vue'
+import ChatComposer from './ChatComposer.vue'
+import ModelSheet from './ModelSheet.vue'
+import QueuePreview from './QueuePreview.vue'
+import QueueSheet from './QueueSheet.vue'
+import { useQueueEditor } from './queueEditor'
 
 const props = defineProps<{
   thread: string
-  open: boolean
+  parent?: Thread
+  panel?: SidePanel
+  loadModels: Client['models']
   available: boolean
   active: boolean
   online: boolean
@@ -14,131 +25,75 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   status: [value: 'idle' | 'running' | 'unread']
-  collapse: []
+  back: []
   close: []
+  panel: [value: SidePanel]
+  closeModel: []
+  denied: [error: ApiError]
 }>()
 const dialog = ref<HTMLDialogElement>()
 const feed = ref<HTMLElement>()
-const draft = ref('')
-const messages = ref<{ user?: boolean; id?: string; text: string }[]>([])
-const running = ref(false)
-const stopping = ref(false)
-const error = ref('')
-let socket: WebSocket | undefined
-let ready = false
-let timer = 0
+const warning = ref('')
+const copyCode = useCodeCopy(warning)
+const {
+  messages, model, choice, draft, running, stopping, reconnecting, error,
+  queue, paused, changeQueue, resumeQueue, submit, stop,
+} = useSideChat(props)
+const queueThread = computed(() => ({ id: props.thread, queue: queue.value }))
+const { composerText, editor, beginEdit } = useQueueEditor(draft, {
+  thread: queueThread,
+  change: changeQueue,
+})
+function applyChoice(value: ModelChoice) {
+  choice.value = value
+  emit('closeModel')
+}
+const timedProgress = computed(() => progressTimes(messages.value))
 let follow = true
 
 function scroll() {
   const el = feed.value
-  if (el && props.open) follow = el.scrollHeight - el.scrollTop - el.clientHeight < 50
+  if (el && props.panel) follow = el.scrollHeight - el.scrollTop - el.clientHeight < 50
 }
 function bottom() {
   const el = feed.value
-  if (el && props.open && follow) el.scrollTop = el.scrollHeight
+  if (el && props.panel && follow) el.scrollTop = el.scrollHeight
 }
-watch([dialog, () => props.open], ([el, open]) => {
+watch([dialog, () => !!props.panel], ([el, open]) => {
   if (open) {
     el?.showModal()
     if (messages.value.length && !running.value) emit('status', 'idle')
     bottom()
   } else el?.close()
 }, { flush: 'post' })
-
-function finish(reason = '') {
-  running.value = stopping.value = false
-  error.value = reason
-  emit('status', props.open ? 'idle' : 'unread')
-  nextTick(bottom)
-}
-function receive(frame: { id?: string; text?: string; delta?: string; done?: boolean; error?: string }) {
-  if (frame.done || frame.error) return finish(frame.error)
-  const last = messages.value.at(-1)
-  if (last && !last.user && last.id === frame.id)
-    last.text = frame.text ?? last.text + (frame.delta || '')
-  else messages.value.push({ id: frame.id, text: frame.text ?? frame.delta ?? '' })
-  nextTick(bottom)
-}
-function sendQuestion(ws: WebSocket, text: string) {
-  // Split on code points so even four-byte UTF-8 fits the gateway's 2 KiB limit.
-  const chars = Array.from(text)
-  for (let i = 0; i < chars.length; i += 500) {
-    const prefix = i + 500 < chars.length ? '+' : '='
-    ws.send(prefix + chars.slice(i, i + 500).join(''))
-  }
-}
-function send() {
-  const text = draft.value.trim()
-  if (!text || running.value || !props.online || !props.available) return
-  follow = true
-  draft.value = error.value = ''
-  messages.value.push({ user: true, text })
-  running.value = true
-  emit('status', 'running')
-  nextTick(bottom)
-  if (demo) {
-    timer = window.setTimeout(() => {
-      receive({ text: '这是模拟侧问回复。你可以继续追问，主对话仍会照常进行。' })
-      finish()
-    }, 800)
-    return
-  }
-  if (socket?.readyState === WebSocket.OPEN && ready) return sendQuestion(socket, text)
-  const url = new URL('/api/live/side/' + encodeURIComponent(props.thread), location.href)
-  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const ws = socket = new WebSocket(url)
-  ready = false
-  ws.onmessage = (event) => {
-    if (socket !== ws) return
-    const frame = JSON.parse(event.data)
-    // On the public listener the open event precedes device authentication.
-    if (!frame.ready) return receive(frame)
-    if (ready || ws.readyState !== WebSocket.OPEN) return
-    ready = true
-    sendQuestion(ws, text)
-  }
-  ws.onclose = () => {
-    if (socket !== ws) return
-    socket = undefined
-    finish((error.value || '侧问连接已断开。') + ' 再次提问将从主对话重新开始。')
-  }
-}
-function stop() {
-  if (socket?.readyState === WebSocket.OPEN && ready) {
-    stopping.value = true
-    socket.send('')
-  } else {
-    clearTimeout(timer)
-    socket?.close()
-    socket = undefined
-    finish('侧问已停止。')
-  }
-}
-onBeforeUnmount(() => {
-  clearTimeout(timer)
-  if (socket) {
-    socket.onmessage = socket.onclose = null
-    socket.close()
-  }
+watch(running, (busy) => {
+  emit('status', busy ? 'running' : props.panel ? 'idle' : 'unread')
 })
+watch([() => messages.value.at(-1)?.text, () => messages.value.length, running, error, queue], bottom, { flush: 'post' })
+function send() {
+  warning.value = ''
+  follow = true
+  submit()
+  nextTick(bottom)
+}
 </script>
 
 <template>
-  <dialog ref="dialog" aria-label="侧栏提问" @cancel.prevent="emit('collapse')">
+  <dialog ref="dialog" class="side" aria-label="侧栏提问" @cancel.prevent="emit('back')">
     <header>
-      <button class="icon" aria-label="返回主对话" title="返回主对话" @click="emit('collapse')">
+      <button class="icon" aria-label="返回主对话" title="返回主对话" @click="emit('back')">
         <ArrowLeft />
       </button>
       <h2>侧栏提问</h2>
       <small v-if="active">主对话运行中</small>
-      <button class="icon fold" aria-label="折叠侧栏" title="折叠侧栏" @click="emit('collapse')">
+      <button class="icon fold" aria-label="折叠侧栏" title="折叠侧栏" @click="emit('back')">
         <ChevronDown />
       </button>
       <button class="icon" aria-label="关闭侧栏" title="关闭并清空侧问" @click="emit('close')">
         <X />
       </button>
     </header>
-    <section ref="feed" :style="{ fontSize: font + 'px' }" @scroll.passive="scroll">
+    <section ref="feed" :style="{ fontSize: font + 'px' }" @scroll.passive="scroll" @click="copyCode">
       <div v-if="!messages.length" class="empty">
         <MessageSquare />
         <strong>关于主对话，想问点什么？</strong>
@@ -146,37 +101,85 @@ onBeforeUnmount(() => {
         <span>折叠后可以继续，关闭后清空。</span>
       </div>
       <div v-for="(m, i) in messages" :key="i" class="chat-row">
-        <div v-if="m.user" class="user">{{ m.text }}</div>
-        <div v-else v-memo="[m.text]" class="markdown" v-html="renderMarkdown(m.text)"></div>
+        <div v-if="m.role === 'user'" class="user">{{ m.text }}</div>
+        <Attachments v-else :message="m" :thread="thread" reply>
+          <ReplyMeta
+            v-if="m.text.trim() && (m.completedAtMs || !running || i < messages.length - 1)"
+            :copy-text="m.text"
+            :timestamp="m.phase === 'final_answer' || timedProgress.has(m.id) ? m.completedAtMs : undefined"
+            @warning="warning = $event"
+          />
+        </Attachments>
       </div>
-      <small v-if="running" role="status">{{ stopping ? '正在停止…' : '正在回复…' }}</small>
+      <small v-if="reconnecting" role="status">{{ online ? '正在恢复侧问连接…' : '等待联网后恢复侧问…' }}</small>
+      <small v-else-if="running" role="status">{{ stopping ? '正在停止…' : '正在回复…' }}</small>
       <p v-if="error" role="alert">{{ error }}</p>
     </section>
+    <aside v-if="warning" class="error" role="alert">
+      {{ warning }}<button aria-label="关闭提示" @click="warning = ''"><X /></button>
+    </aside>
     <small v-if="!available" class="waiting" role="status">
       正在等待侧问服务就绪。可以先写问题，就绪后点发送。
     </small>
-    <div class="composer">
+    <QueuePreview v-if="!editor" :queue="queue" @click="emit('panel', 'side-queue')" />
+    <button
+      v-if="!editor && paused && queue.count"
+      class="resume"
+      :disabled="running || !online || !available"
+      @click="resumeQueue"
+    >继续发送排队消息</button>
+    <ChatComposer
+      side
+      :edit="editor"
+      :active="running"
+      :model="model?.model"
+      :effort="model?.effort"
+      :model-disabled="!online"
+      :has-input="!!draft.trim()"
+      :can-send="available && online"
+      :can-queue="available"
+      :can-stop="!stopping"
+      @model="emit('panel', 'side-model')"
+      @submit="send"
+      @stop="stop"
+    >
       <textarea
-        v-model="draft"
+        v-model="composerText"
+        :readonly="editor?.saving"
         rows="1"
         autofocus
         maxlength="100000"
         aria-label="侧栏消息"
-        :placeholder="online ? '输入侧栏问题…' : '等待连接…'"
+        :placeholder="editor ? '修改排队消息…' : running ? '输入下一条侧问，排队发送…' : online ? '输入侧栏问题…' : '等待连接…'"
         @focus="bottom"
       ></textarea>
-      <button v-if="running" class="icon send" aria-label="停止侧问" :disabled="stopping" @click="stop">
-        <Square :size="15" fill="currentColor" />
-      </button>
-      <button v-else class="icon send" aria-label="发送侧问" :disabled="!available || !online || !draft.trim()" @click="send">
-        <ArrowUp :size="22" />
-      </button>
-    </div>
+    </ChatComposer>
+    <ModelSheet
+      v-if="panel === 'side-model' || panel === 'side-model-list'"
+      :choosing-model="panel === 'side-model-list'"
+      :load="loadModels"
+      :model="model?.model"
+      :effort="model?.effort"
+      @models="emit('panel', 'side-model-list')"
+      @back="emit('back')"
+      @close="emit('closeModel')"
+      @denied="emit('denied', $event)"
+      @apply="applyChoice"
+    />
+    <QueueSheet
+      v-if="panel === 'side-queue' && !editor"
+      :thread="queueThread"
+      :change="changeQueue"
+      :disabled="false"
+      hide-steer
+      @edit="beginEdit"
+      @close="emit('back')"
+    />
   </dialog>
 </template>
 
 <style scoped>
-dialog {
+.side {
   margin: auto;
   width: min(100%, 760px);
   max-width: 100%;
@@ -186,11 +189,11 @@ dialog {
   border: 0;
   color: inherit;
 }
-dialog[open] {
+.side[open] {
   display: flex;
   flex-direction: column;
 }
-dialog::backdrop {
+.side::backdrop {
   background: #151a1f60;
 }
 header {
@@ -237,12 +240,15 @@ section {
   padding: 4px 12px;
 }
 .composer {
-  border: 1px solid #cfd6e0;
-  margin: 4px 5px 6px;
-  padding: 5px 6px 5px 10px;
+  margin: 0 5px 6px;
 }
-.icon.send {
-  grid-row: 1;
+.composer :deep(.model-trigger:enabled) {
+  min-height: 33px;
+  pointer-events: auto;
+}
+.resume {
+  color: var(--accent);
+  min-height: 34px;
 }
 p {
   color: #a33127;

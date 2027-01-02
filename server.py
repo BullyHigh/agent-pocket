@@ -35,6 +35,7 @@ from file_access import LocalFile, Scope
 from permissions import Permissions
 from projection import MODEL_CONNECTION_ERROR
 from recovery import NetworkChecks
+from side_chat import SideSession
 
 COMPACT_POLL_SECONDS = 3
 LOG = logging.getLogger("codexweb")
@@ -205,11 +206,6 @@ class TrashDirectory(BaseModel):
     confirmed: StrictBool
 
 
-class ModelChoice(BaseModel):
-    model: str
-    effort: str
-
-
 class Submit(BaseModel):
     id: UUID | None = None
     project: str
@@ -217,7 +213,7 @@ class Submit(BaseModel):
     attachments: list[UUID] = Field(default_factory=list, max_length=8)
     title: str = Field(default="", max_length=80)
     request: UUID
-    choice: ModelChoice | None = None
+    choice: bridge.ModelChoice | None = None
     sandbox: Literal["readOnly", "workspaceWrite", "dangerFullAccess"] | None = None
     approval: Literal["manual", "auto", "never"] | None = None
     mode: Literal["start", "queue", "steer"] = "start"
@@ -428,10 +424,16 @@ def create_app(cfg: Settings):
         except RPC_ERRORS:
             LOG.warning("Codex project list unavailable")
 
+    side_sessions: dict[str, SideSession] = {}
+    side_jobs = set()
+
     @asynccontextmanager
     async def lifespan(_app):
         await sync_projects()
         yield
+        for session in list(side_sessions.values()):
+            session.close()
+        await asyncio.gather(*side_jobs, return_exceptions=True)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(GZipMiddleware, minimum_size=800, compresslevel=4)
@@ -1191,62 +1193,20 @@ def create_app(cfg: Settings):
             await rpc.call("turn/interrupt", threadId=tid, turnId=p.turn)
         return {"requested": True}
 
-    async def side_session(ws, rpc, tid):
-        # One socket owns one ephemeral fork. The browser only supplies text,
-        # never the destination of turn/start or turn/interrupt.
-        side = None
-        await ws.send_json({"ready": True})
-        while True:
-            frame = await ws.receive_text()
-            if frame == "":
-                # A stop tap can arrive just after completion.
-                continue
-            # The public listener limits incoming WebSocket messages to 2 KiB.
-            text = ""
-            while frame.startswith("+") and len(text) <= 100000:
-                text += frame[1:]
-                frame = await ws.receive_text()
-            text += frame[1:]
-            if not frame.startswith("=") or not text.strip() or len(text) > 100000:
-                raise HTTPException(400, "请输入 1 至 100000 个字符。")
-            parent = await bridge.inspect_thread(
-                rpc, tid, cfg.projects, all_chats=cfg.all_chats
-            )
-            if side is None:
-                side = await bridge.fork_side_chat(rpc, parent)
-                cwd = parent["cwd"]
-            elif parent["cwd"] != cwd:
-                raise HTTPException(409, "主对话目录已变化，请重新打开侧问。")
-            started = await rpc.call(
-                "turn/start", threadId=side, input=[{"type": "text", "text": text}]
-            )
-            turn = started["turn"]["id"]
-            reply = asyncio.create_task(
-                bridge.side_reply(rpc, side, turn, ws.send_json)
-            )
-            incoming = asyncio.create_task(ws.receive())
-            finished = False
-            try:
-                await asyncio.wait(
-                    (reply, incoming), return_when=asyncio.FIRST_COMPLETED
-                )
-                if reply.done():
-                    error = reply.result()
-                    finished = True
-                elif incoming.result().get("text") == "":
-                    error = "侧问已停止。"
-                else:
-                    return
-            finally:
-                incoming.cancel()
-                reply.cancel()
-                await asyncio.gather(incoming, reply, return_exceptions=True)
-                if not finished:
-                    await rpc.call("turn/interrupt", threadId=side, turnId=turn)
-            await ws.send_json({"done": True, "error": error})
+    async def run_side(session):
+        try:
+            async with bridge.connect(experimental=True) as rpc:
+                await session.run(rpc, cfg)
+        except HTTPException as exc:
+            session.publish({"error": exc.detail})
+        except RPC_ERRORS as exc:
+            session.publish({"error": rpc_hint(exc) or "侧问连接失败，请重试。"})
+        finally:
+            side_sessions.pop(session.key, None)
+            session.close()
 
     @app.websocket("/api/live/side/{thread}")
-    async def side_chat(ws: WebSocket, thread: UUID):
+    async def side_chat(ws: WebSocket, thread: UUID, session: str | None = None):
         expiry = await cfg.authorize(ws)
         if not cfg.write or not expiry:
             await ws.close(code=1008)
@@ -1254,17 +1214,32 @@ def create_app(cfg: Settings):
         await ws.accept()
         try:
             try:
-                async with (
-                    asyncio.timeout(expiry - time.time()),
-                    bridge.connect(experimental=True) as rpc,
-                ):
-                    await side_session(ws, rpc, str(thread))
+                async with asyncio.timeout(expiry - time.time()):
+                    if session is None:
+                        side = SideSession(str(thread))
+                        side_sessions[side.key] = side
+                        task = asyncio.create_task(run_side(side))
+                        side_jobs.add(task)
+                        task.add_done_callback(side_jobs.discard)
+                    else:
+                        side = side_sessions.get(session)
+                        if side is None or side.parent != str(thread) or side.closed:
+                            raise HTTPException(404, "临时侧问已过期。")
+                        # Recheck access before replaying any text. The worker may
+                        # be receiving a reply, so never read its RPC connection.
+                        async with bridge.connect() as rpc:
+                            await side.inspect(rpc, cfg)
+                        if side.closed:
+                            raise HTTPException(404, "临时侧问已过期。")
+                    await side.attach(ws)
             except HTTPException as exc:
                 await ws.send_json({"error": exc.detail})
+            except TimeoutError:
+                # A fresh WebSocket can reauthorize and rejoin this fork.
+                await ws.close(code=1008)
+                return
             except RPC_ERRORS as exc:
-                await ws.send_json(
-                    {"error": rpc_hint(exc) or "侧问连接失败，请重新打开。"}
-                )
+                await ws.send_json({"error": rpc_hint(exc) or "侧问连接失败，请重试。"})
             await ws.close()
         except (WebSocketDisconnect, OSError):
             pass

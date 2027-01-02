@@ -20,6 +20,7 @@ import permissions
 import projects
 import rollout
 import server
+import side_chat
 from server import ROOT, Settings, create_app
 
 ORIGIN = "http://127.0.0.1:8787"
@@ -132,6 +133,8 @@ def fake(tmp_path, monkeypatch):
                 state["fork"] = params
                 result = {
                     "thread": dict(thread, id="side", forkedFromId=ID, ephemeral=True),
+                    "model": "side-model",
+                    "reasoningEffort": "high",
                     "cwd": state["cwd"],
                     "modelProvider": thread["modelProvider"],
                     "approvalPolicy": params["approvalPolicy"],
@@ -141,6 +144,7 @@ def fake(tmp_path, monkeypatch):
                 state["boundary"] = params
             if method == "turn/start" and params["threadId"] == "side":
                 state.setdefault("side_inputs", []).append(params["input"])
+                state.setdefault("side_turns", []).append(params)
                 for source in (ID, "side"):
                     ws.send(
                         json.dumps(
@@ -173,6 +177,8 @@ def fake(tmp_path, monkeypatch):
                 continue
             if method == "turn/interrupt" and params["threadId"] == "side":
                 state["side_stop"] = params
+                if "interrupted" in state:
+                    state["interrupted"].set()
                 ws.send(json.dumps({"id": req["id"], "result": {}}))
                 continue
             if method in ("thread/resume", "thread/start"):
@@ -698,12 +704,18 @@ def test_side_chat_while_parent_running(fake):
         for question in ("第一问", "追问"):
             ws.send_text("+" + question[:1])
             ws.send_text("=" + question[1:])
+            if question == "第一问":
+                assert ws.receive_json()["settings"] == {
+                    "model": "side-model",
+                    "effort": "medium",
+                }
             assert ws.receive_json() == {"id": "a", "delta": "side"}
             assert ws.receive_json()["done"]
         assert fake["calls"].count("thread/fork") == 1
         assert fake["fork"]["threadId"] == ID and fake["fork"]["ephemeral"]
         assert fake["fork"]["sandbox"] == "read-only"
         assert fake["boundary"]["threadId"] == "side"
+        assert fake["side_turns"][0]["effort"] == "medium"
         assert fake["side_inputs"] == [
             [{"type": "text", "text": "第一问"}],
             [{"type": "text", "text": "追问"}],
@@ -715,6 +727,132 @@ def test_side_chat_while_parent_running(fake):
         assert ws.receive_json()["done"]
         assert fake["side_stop"] == {"threadId": "side", "turnId": "answer"}
         assert fake["busy"]
+
+
+def test_side_chat_choice_applies_to_first_turn_and_survives_reconnect(fake):
+    fake["busy"] = True
+    url = "ws://127.0.0.1:8787/api/live/side/" + ID
+    choice = {"model": "test-model", "effort": "low"}
+    with client() as c:
+        with c.websocket_connect(url, headers=HEADERS) as ws:
+            resume = url + "?session=" + ws.receive_json()["session"]
+            ws.send_text("@" + json.dumps(choice))
+            ws.send_text("+第一")
+            ws.send_text("=问")
+            assert ws.receive_json()["settings"] == choice
+            assert ws.receive_json()["delta"] == "side"
+            assert ws.receive_json()["done"]
+            assert fake["fork"]["model"] == choice["model"]
+            assert fake["side_turns"] == [
+                dict(
+                    threadId="side",
+                    input=[{"type": "text", "text": "第一问"}],
+                    **choice,
+                )
+            ]
+            ws.close(code=1006)
+        with c.websocket_connect(resume, headers=HEADERS) as ws:
+            assert ws.receive_json()["settings"] == choice
+            assert fake["busy"]
+
+
+def test_side_chat_can_correct_unavailable_choice_without_losing_context(fake):
+    url = "ws://127.0.0.1:8787/api/live/side/" + ID
+    with client() as c, c.websocket_connect(url, headers=HEADERS) as ws:
+        assert ws.receive_json()["ready"]
+        ws.send_text("=先用默认设置")
+        assert ws.receive_json()["settings"]["model"] == "side-model"
+        assert ws.receive_json()["delta"] == "side"
+        assert ws.receive_json()["done"]
+        ws.send_text('@{"model":"test-model","effort":"invalid"}')
+        ws.send_text("=无效选项")
+        rejected = ws.receive_json()
+        assert rejected["done"] and "不可用" in rejected["error"]
+        assert len(fake["side_turns"]) == 1
+        ws.send_text('@{"model":"test-model","effort":"low"}')
+        ws.send_text("=换个模型继续")
+        assert ws.receive_json()["settings"] == {"model": "test-model", "effort": "low"}
+        assert ws.receive_json()["delta"] == "side"
+        assert ws.receive_json()["done"]
+        assert fake["calls"].count("thread/fork") == 1
+        assert fake["side_turns"][-1]["effort"] == "low"
+        assert fake["side_turns"][-1]["model"] == "test-model"
+
+
+def test_side_chat_recovers_active_and_finished_replies(fake):
+    fake["hold_side"] = True
+    url = "ws://127.0.0.1:8787/api/live/side/" + ID
+    with client() as c:
+        with c.websocket_connect(url, headers=HEADERS) as ws:
+            resume = url + "?session=" + ws.receive_json()["session"]
+            ws.send_text("=第一问")
+            settings = ws.receive_json()["settings"]
+            assert ws.receive_json()["delta"] == "side"
+            ws.close(code=1006)
+        with c.websocket_connect(resume, headers=HEADERS) as ws:
+            state = ws.receive_json()
+            assert state["running"] and state["sequence"] == 1
+            assert state["settings"] == settings
+            assert state["replies"] == [{"id": "a", "text": "side"}]
+            assert "side_stop" not in fake
+            ws.send_text("")
+            assert ws.receive_json()["done"]
+            fake["hold_side"] = False
+            ws.send_text("=追问")
+            assert ws.receive_json()["delta"] == "side"
+            assert ws.receive_json()["done"]
+            ws.send_text('@{"model":"test-model","effort":"low"}')
+            ws.send_text("+半条")
+            ws.close(code=1006)
+        with c.websocket_connect(resume, headers=HEADERS) as ws:
+            state = ws.receive_json()
+            assert not state["running"] and state["sequence"] == 2
+            assert state["replies"] == [{"id": "a", "text": "side"}]
+            ws.send_text("=最后")
+            assert ws.receive_json()["delta"] == "side"
+            assert ws.receive_json()["done"]
+        assert fake["calls"].count("thread/fork") == 1
+        assert [m[0]["text"] for m in fake["side_inputs"]] == ["第一问", "追问", "最后"]
+        assert "model" not in fake["side_turns"][-1]
+
+
+def test_side_chat_rechecks_parent_before_replay(fake):
+    url = "ws://127.0.0.1:8787/api/live/side/" + ID
+    with client() as c:
+        with c.websocket_connect(url, headers=HEADERS) as ws:
+            key = ws.receive_json()["session"]
+            ws.send_text("=问题")
+            while not ws.receive_json().get("done"):
+                pass
+            ws.close(code=1006)
+        wrong = url.replace(ID, str(uuid4()))
+        with c.websocket_connect(wrong + "?session=" + key, headers=HEADERS) as ws:
+            assert ws.receive_json().get("error")
+        fake["cwd"] = "/other"
+        with c.websocket_connect(url + "?session=" + key, headers=HEADERS) as ws:
+            frame = ws.receive_json()
+            assert frame.get("error") and "replies" not in frame
+
+
+@pytest.mark.parametrize("code", [1000, 1006])
+def test_side_chat_close_or_expiry_stops_only_the_fork(fake, monkeypatch, code):
+    if code == 1006:
+        monkeypatch.setattr(side_chat, "RECONNECT_SECONDS", 0.01)
+    stopped = threading.Event()
+    fake.update(hold_side=True, busy=True, interrupted=stopped)
+    url = "ws://127.0.0.1:8787/api/live/side/" + ID
+    with client() as c:
+        with c.websocket_connect(url, headers=HEADERS) as ws:
+            key = ws.receive_json()["session"]
+            ws.send_text("=问题")
+            assert ws.receive_json()["settings"]
+            assert ws.receive_json()["delta"]
+            ws.close(code=code)
+            assert stopped.wait(2)
+        assert fake["side_stop"] == {"threadId": "side", "turnId": "answer"}
+        assert fake["busy"]
+        with c.websocket_connect(url + "?session=" + key, headers=HEADERS) as ws:
+            assert ws.receive_json().get("error")
 
 
 def test_side_chat_requires_write_and_parent_access(fake):
@@ -1418,6 +1556,39 @@ def test_activity_and_progress_stream_only_display_fields():
         "phase": "commentary",
         "text": "正在复查",
     }
+
+
+def test_progress_uses_item_time_in_history_and_live_streams():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    item = {"id": "a", "type": "agentMessage", "text": "检查中", "phase": "commentary"}
+    entry = {
+        "threadId": ID,
+        "turnId": "t",
+        "item": item,
+        "completedAtMs": 1700000000123,
+    }
+    events = [
+        {"method": "item/completed", "params": entry},
+        {
+            "method": "turn/completed",
+            "params": {"threadId": ID, "turn": {"id": "t", "status": "completed"}},
+        },
+    ]
+    rpc = AsyncMock()
+    rpc.call.return_value = {"data": [entry]}
+    history = asyncio.run(bridge.history(rpc, ID, ""))
+    assert history["items"][0]["completedAtMs"] == entry["completedAtMs"]
+    rpc.event.side_effect = events
+    live = []
+    asyncio.run(bridge.stream(rpc, ID, "t", live.append))
+    assert live == history["items"]
+    rpc.event.side_effect = events
+    send = AsyncMock()
+    asyncio.run(bridge.side_reply(rpc, ID, "t", send))
+    assert send.await_args.args[0]["phase"] == "commentary"
+    assert send.await_args.args[0]["completedAtMs"] == entry["completedAtMs"]
 
 
 def test_history_pagination_and_legacy_fallback():

@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import HTTPException
+from pydantic import BaseModel
 from websockets.asyncio.client import unix_connect
 
 import agent_reports
@@ -190,8 +191,8 @@ async def latest(rpc, tid):
     return next(iter(turns["data"]), None)
 
 
-def _history_item(item, entry):
-    # Item pages can record completion on the envelope. Legacy turn pages
+def _timed_item(item, entry):
+    # Item pages and events can record completion on the envelope. Legacy turn pages
     # only have a turn completion time (in seconds) for the final reply.
     if item.get("type") != "agentMessage" or item.get("completedAtMs") is not None:
         return item
@@ -219,7 +220,7 @@ async def _items(rpc, tid, cursor, turn=None):
                 "thread/items/list", **params, **scope, limit=45, deferImages=True
             )
             entries = [
-                (e["turnId"], _history_item(e["item"], e)) for e in reversed(r["data"])
+                (e["turnId"], _timed_item(e["item"], e)) for e in reversed(r["data"])
             ]
         except RpcError as exc:
             if cursor or exc.code not in (-32601, -32600):
@@ -255,7 +256,7 @@ async def _items(rpc, tid, cursor, turn=None):
     if legacy:
         r = await rpc.call("thread/turns/list", **params, limit=2, itemsView="full")
         entries = [
-            (t["id"], _history_item(item, t))
+            (t["id"], _timed_item(item, t))
             for t in reversed(r["data"])
             for item in t["items"]
         ]
@@ -926,6 +927,18 @@ async def models(rpc):
             return choices
 
 
+class ModelChoice(BaseModel):
+    model: str
+    effort: str
+
+    async def check(self, rpc):
+        if not any(
+            m["id"] == self.model and self.effort in m["efforts"]
+            for m in await models(rpc)
+        ):
+            raise HTTPException(409, "模型或推理强度不可用，请重新选择。")
+
+
 async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
     choice = payload.choice
     overrides = {}
@@ -936,11 +949,8 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
         overrides["approvalsReviewer"] = (
             "user" if payload.approval == "manual" else "auto_review"
         )
-    if choice and not any(
-        m["id"] == choice.model and choice.effort in m["efforts"]
-        for m in await models(rpc)
-    ):
-        raise HTTPException(409, "模型或推理强度不可用，请重新选择。")
+    if choice:
+        await choice.check(rpc)
     if payload.id:
         tid = str(payload.id)
         thread = await check_idle(rpc, tid, projects, all_chats=all_chats)
@@ -1029,13 +1039,13 @@ async def begin(rpc, payload, projects, created, project_id=None, *, all_chats):
     )
 
 
-async def fork_side_chat(rpc, parent):
+async def fork_side_chat(rpc, parent, choice=None):
     result = await rpc.call(
         "thread/fork",
         threadId=parent["id"],
         cwd=parent["cwd"],
         modelProvider=parent["modelProvider"],
-        model=parent.get("model"),
+        model=choice.model if choice else parent.get("model"),
         ephemeral=True,
         excludeTurns=True,
         sandbox="read-only",
@@ -1075,7 +1085,10 @@ async def fork_side_chat(rpc, parent):
             }
         ],
     )
-    return side["id"]
+    return side["id"], {
+        "model": result.get("model") or side.get("model") or parent.get("model"),
+        "effort": choice.effort if choice else "medium",
+    }
 
 
 async def side_reply(rpc, tid, turn, send):
@@ -1096,8 +1109,15 @@ async def side_reply(rpc, tid, turn, send):
         if method == "item/agentMessage/delta":
             await send({"id": p["itemId"], "delta": p["delta"]})
         elif method == "item/completed" and p["item"]["type"] == "agentMessage":
-            item = p["item"]
-            await send({"id": item["id"], "text": item["text"]})
+            item = project_item(_timed_item(p["item"], p))
+            if item:
+                await send(
+                    {
+                        k: item[k]
+                        for k in ("id", "text", "phase", "completedAtMs")
+                        if k in item
+                    }
+                )
 
 
 async def stream(
@@ -1156,6 +1176,7 @@ async def stream(
         elif method in ("item/started", "item/completed"):
             raw = p["item"]
             if method == "item/completed":
+                raw = _timed_item(raw, p)
                 tools.discard(raw.get("id"))
             elif raw.get("type") in (
                 "commandExecution",
