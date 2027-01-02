@@ -18,6 +18,24 @@ def visible(name):
     return bool(name) and not name.startswith(".") and name.isprintable()
 
 
+def browsable(path):
+    return (
+        path != HOME
+        and path.is_relative_to(HOME)
+        and all(map(visible, path.relative_to(HOME).parts))
+    )
+
+
+def existing_projects(paths, ids):
+    # A directory may have been trashed before startup or by another listener.
+    paths = {
+        name: path
+        for name, path in paths.items()
+        if not browsable(path) or path.exists()
+    }
+    return paths, {name: pid for name, pid in ids.items() if name in paths}
+
+
 @contextmanager
 def directory(cfg, label):
     if not cfg.write or not cfg.all_chats:
@@ -41,7 +59,7 @@ def directory(cfg, label):
         raise HTTPException(409, "目录已移动或无法访问，请重新选择。")
 
 
-def browse(cfg, label, fixed=()):
+def browse(cfg, label):
     if label is None:
         parent = HOME / "projects"
         label = "~/projects" if parent.is_dir() and not parent.is_symlink() else "~"
@@ -55,25 +73,17 @@ def browse(cfg, label, fixed=()):
             key=str.casefold,
         )
         identity = directory_trash.identity(os.fstat(fd))
-    project = next((k for k, v in cfg.projects.items() if v == path), None)
+    project = next(
+        (k for k, v in cfg.projects.items() if v == path and k in cfg.project_ids), None
+    )
     result = {"path": label, "directories": names, "project": project}
-    if not protected(path, fixed):
+    if path != HOME:
         result["trash"] = {
             "path": label,
             "identity": identity,
             "projectId": cfg.project_ids.get(project),
         }
     return result
-
-
-def protected(path, fixed):
-    app = Path(__file__).resolve().parent
-    return (
-        path == HOME
-        or app.is_relative_to(path)
-        or path.is_relative_to(app)
-        or any(root.is_relative_to(path) for root in fixed)
-    )
 
 
 async def registered(rpc):
@@ -107,6 +117,19 @@ class Catalog:
         self.ids = cfg.project_ids.copy()
 
     def restore(self, entries):
+        self.fixed, self.ids = existing_projects(self.fixed, self.ids)
+        # A restored folder may have been re-registered after project/delete.
+        registered_roots = {
+            (entry["id"], Path(root["path"]))
+            for entry in entries
+            for root in entry["roots"]
+        }
+        self.ids = {
+            name: pid
+            for name, pid in self.ids.items()
+            if (pid, self.fixed[name]) in registered_roots
+            or not browsable(self.fixed[name])
+        }
         paths, ids = self.fixed.copy(), self.ids.copy()
         aliases = {path: name for name, path in paths.items()}
         # Project list order changes with recent activity. Keep aliases
@@ -136,49 +159,81 @@ class Catalog:
         return {
             name: label_for(path)
             for name, path in self.fixed.items()
-            if name not in self.cfg.project_ids
-            and path != HOME
-            and path.is_relative_to(HOME)
-            and all(map(visible, path.relative_to(HOME).parts))
+            if name not in self.cfg.project_ids and browsable(path)
         }
 
     def options(self):
-        return {
-            "projects": list(self.cfg.projects),
-            "unregistered": self.unregistered(),
-            "projectPaths": {
-                name: label_for(path)
-                for name, path in self.cfg.projects.items()
-                if not protected(path, self.fixed.values())
-            },
+        # Startup arguments are also folder shortcuts. Once unregistered,
+        # a shortcut must not bring a project back on the next restart.
+        shortcuts = self.unregistered()
+        names = [name for name in self.cfg.projects if name not in shortcuts]
+        paths = {
+            name: label_for(self.cfg.projects[name])
+            for name in names
+            if browsable(self.cfg.projects[name])
         }
+        available = set(shortcuts.values())
+        try:
+            folders = browse(self.cfg, "~/projects")
+        except HTTPException:
+            pass  # The conventional projects folder is optional.
+        else:
+            available.update("~/projects/" + name for name in folders["directories"])
+        return {
+            "projects": names,
+            "unregistered": shortcuts,
+            "projectPaths": paths,
+            "projectIds": {
+                name: self.cfg.project_ids[name]
+                for name in paths
+                if name in self.cfg.project_ids
+            },
+            "availableDirectories": sorted(
+                available.difference(paths.values()), key=str.casefold
+            ),
+        }
+
+    def check_registration(self, entries, path, expected_id):
+        matches = [
+            entry
+            for entry in entries
+            if any(Path(root["path"]) == path for root in entry["roots"])
+        ]
+        if len(matches) > 1 or (matches and len(matches[0]["roots"]) > 1):
+            raise HTTPException(409, "目录关联多个项目或工作目录，请先在电脑上确认。")
+        if (matches[0]["id"] if matches else None) != expected_id:
+            self.restore(entries)
+            raise HTTPException(409, "项目登记已变化，请刷新后重新确认。")
+
+    async def remove(self, target):
+        with directory(self.cfg, target.path) as (_, path):
+            if path == HOME:
+                raise HTTPException(400, "请选择项目目录。")
+        async with bridge.connect(experimental=True) as rpc:
+            entries = await registered(rpc)
+            self.check_registration(entries, path, target.projectId)
+            try:
+                await rpc.call("project/delete", projectId=target.projectId)
+            except (bridge.RpcError, WebSocketException, OSError):
+                raise HTTPException(502, "项目移除结果未确认，请刷新项目列表核对。")
+            self.restore([e for e in entries if e["id"] != target.projectId])
 
     async def trash(self, target, running):
         with directory(self.cfg, target.path) as (fd, path):
-            if protected(path, self.fixed.values()):
-                raise HTTPException(409, "服务依赖此目录，不能移到回收站。")
+            if path == HOME:
+                raise HTTPException(409, "不能将主目录移到回收站。")
             if directory_trash.identity(os.fstat(fd)) != target.identity:
                 raise HTTPException(409, "目录已变化，请重新打开并确认。")
         async with bridge.connect(experimental=True) as rpc:
             entries = await registered(rpc)
-            matches = []
-            for entry in entries:
-                for root in entry["roots"]:
-                    other = Path(root["path"])
-                    if other == path:
-                        matches.append(entry)
-                    elif other.is_relative_to(path):
-                        raise HTTPException(
-                            409, "目录内还有其他 Codex 项目，请先单独处理。"
-                        )
-            if len(matches) > 1 or (matches and len(matches[0]["roots"]) > 1):
-                raise HTTPException(
-                    409, "目录关联多个项目或工作目录，请先在电脑上确认。"
-                )
-            project_id = matches[0]["id"] if matches else None
-            if project_id != target.projectId:
-                self.restore(entries)
-                raise HTTPException(409, "项目登记已变化，请重新打开并确认。")
+            project_id = target.projectId
+            self.check_registration(entries, path, project_id)
+            if any(
+                path in Path(root["path"]).parents
+                for entry in entries
+                for root in entry["roots"]
+            ):
+                raise HTTPException(409, "目录内还有其他 Codex 项目，请先单独处理。")
             await bridge.check_directory_idle(rpc, path, running)
             parent = target.path.rsplit("/", 1)[0]
             with directory(self.cfg, parent) as (fd, _):
@@ -198,7 +253,7 @@ class Catalog:
         path = self.cfg.projects.get(name)
         if path is None:
             raise HTTPException(403, "项目不可写")
-        if name not in self.fixed:
+        if self.cfg.all_chats and self.cfg.write and browsable(path):
             with directory(self.cfg, label_for(path)):
                 pass
         return path
@@ -222,12 +277,8 @@ class Catalog:
             ]
             fixed = next((n for n, p in self.fixed.items() if p == path), None)
             pinned = self.ids.get(fixed)
-            if pinned:
+            if any(e["id"] == pinned for e in matches):
                 matches = [e for e in matches if e["id"] == pinned]
-                if not matches:
-                    raise HTTPException(
-                        409, "配置的 Codex 项目与目录不匹配，请核对项目。"
-                    )
             if len(matches) > 1:
                 raise HTTPException(
                     409, "此目录属于多个 Codex 项目，请先在电脑上确认。"

@@ -79,12 +79,19 @@ class Settings:
         default_factory=lambda: os.getenv("AGENT_POCKET_ALL_FILES") == "1"
     )
 
+    def validate_projects(self):
+        if self.write and self.all_chats:
+            self.projects, self.project_ids = projects.existing_projects(
+                self.projects, self.project_ids
+            )
+        elif not self.projects:
+            raise ValueError("请指定已有项目目录")
+        if any(not p.is_absolute() or not p.is_dir() for p in self.projects.values()):
+            raise ValueError("请指定已有项目目录")
+
     def __post_init__(self):
         self.keys = None
-        if not self.projects or any(
-            not p.is_absolute() or not p.is_dir() for p in self.projects.values()
-        ):
-            raise ValueError("请指定已有项目目录")
+        self.validate_projects()
         if self.serve_socket or self.serve_login or self.serve_ips:
             if (
                 self.team
@@ -197,6 +204,12 @@ class OpenProject(BaseModel):
 
 class DirectoryQuery(BaseModel):
     path: str | None = None
+
+
+class RemoveProject(BaseModel):
+    path: str
+    projectId: str
+    confirmed: StrictBool
 
 
 class TrashDirectory(BaseModel):
@@ -406,10 +419,10 @@ def create_app(cfg: Settings):
             all_files=cfg.all_files,
         )
 
-    async def sync_projects():
+    async def sync_projects(force=False):
         nonlocal checked_at
         if not can_create or (
-            checked_at is not None and time.monotonic() - checked_at < 30
+            not force and checked_at is not None and time.monotonic() - checked_at < 30
         ):
             return
         try:
@@ -423,6 +436,8 @@ def create_app(cfg: Settings):
                 checked_at = time.monotonic()
         except RPC_ERRORS:
             LOG.warning("Codex project list unavailable")
+            if force:
+                raise HTTPException(502, "项目列表同步失败，请重试。")
 
     side_sessions: dict[str, SideSession] = {}
     side_jobs = set()
@@ -497,11 +512,11 @@ def create_app(cfg: Settings):
         return response
 
     @app.get("/api/config")
-    async def config():
+    async def config(refreshProjects: bool = False):
         scope = hashlib.sha256(
             (cfg.origin + (cfg.serve_login or cfg.email)).encode()
         ).hexdigest()[:16]
-        await sync_projects()
+        await sync_projects(force=refreshProjects)
         return {
             **(
                 catalog.options()
@@ -526,7 +541,7 @@ def create_app(cfg: Settings):
 
     @app.post("/api/directories")
     def directories(query: DirectoryQuery):
-        return projects.browse(cfg, query.path, catalog.fixed.values())
+        return projects.browse(cfg, query.path)
 
     @app.post("/api/directories/trash")
     async def trash_directory(target: TrashDirectory):
@@ -548,6 +563,16 @@ def create_app(cfg: Settings):
         async with project_lock:
             path = p.path if p.path is not None else "~/projects"
             return {"name": await catalog.open(path, p.name)}
+
+    @app.post("/api/projects/remove")
+    async def remove_project(target: RemoveProject):
+        if not can_create:
+            raise HTTPException(403, "当前服务未开放项目管理")
+        if not target.confirmed:
+            raise HTTPException(400, "请先确认要移除的项目。")
+        async with project_lock, start_lock:
+            await catalog.remove(target)
+            return catalog.options()
 
     @app.get("/api/models")
     async def models():
@@ -1344,13 +1369,10 @@ if __name__ == "__main__":
     parser.add_argument("--serve-ip", action="append", default=[])
     args = parser.parse_args()
     ids = {name: pid for _, name, pid in args.codex_project}
-    dirs = {
-        name: Path(path).resolve(strict=True) for path, name, _ in args.codex_project
-    }
-    dirs.update({p.resolve().name: p.resolve(strict=True) for p in args.projects})
+    dirs = {name: Path(path).resolve() for path, name, _ in args.codex_project}
+    dirs.update({p.resolve().name: p.resolve() for p in args.projects})
     if (
-        not dirs
-        or "" in dirs
+        "" in dirs
         or len(dirs) != len(args.projects) + len(args.codex_project)
         or len(set(dirs.values())) != len(dirs)
     ):

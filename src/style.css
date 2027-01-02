@@ -88,6 +88,11 @@ header {
   height: min(86dvh, var(--target));
   height: min(86dvh, var(--fixed) + round(down, var(--target) - var(--fixed), var(--thread-row)));
 }
+.manage-projects {
+  flex: none;
+  min-height: 36px;
+  color: var(--accent);
+}
 .threads:has(.history) {
   --history-bar: 37px;
 }

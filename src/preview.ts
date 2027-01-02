@@ -11,6 +11,9 @@ function directoryOptions() {
   return {
     projects: [...projects],
     projectPaths: Object.fromEntries(Array.from(projectPaths, ([path, name]) => [name, path])),
+    projectIds: Object.fromEntries(projects.map(name => [name, name])),
+    availableDirectories: (demoFolders['~/projects'] || [])
+      .map(name => '~/projects/' + name).filter(path => !projectPaths.has(path)),
   }
 }
 const rows = [
@@ -270,10 +273,16 @@ export const preview: Client = {
   async config() {
     return { ...directoryOptions(), writable: true, scope: 'demo', canBrowse: true, canSetPermissions: true }
   },
-  async browse(path = '~/projects') {
+  async browse(path = demoFolders['~'].includes('projects') ? '~/projects' : '~') {
     const project = projectPaths.get(path) ?? null
     return { path, directories: demoFolders[path] || [], project,
-      trash: path === '~' || path === '~/projects' ? undefined : { path, projectId: project, identity: path } }
+      trash: path === '~' ? undefined : { path, projectId: project, identity: path } }
+  },
+  async removeProject({ path, projectId }) {
+    if (projectPaths.get(path) !== projectId) throw new ApiError('项目已变化，请刷新。')
+    projects.splice(projects.indexOf(projectId), 1)
+    projectPaths.delete(path)
+    return directoryOptions()
   },
   async trash({ path }) {
     if ([...projectPaths.keys()].some(p => p.startsWith(path + '/')))

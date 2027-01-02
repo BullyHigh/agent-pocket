@@ -439,6 +439,7 @@ def test_scope_and_history(fake):
 
 def test_all_chats_uses_current_account_for_lists_and_direct_access(fake, tmp_path):
     url = "/api/threads/" + ID
+    fake["projects"] = [{"id": "p", "name": "web", "roots": [{"path": str(ROOT)}]}]
     with client(all_chats=True) as c:
         assert c.get("/api/config").json()["projects"] == ["web"]
         rows = c.get(
@@ -3550,6 +3551,94 @@ def test_browser_scope_and_replaced_directory(fake, tmp_path, monkeypatch):
         assert "thread/start" not in fake["calls"]
 
 
+def test_project_refresh_and_existing_folders(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    root = tmp_path / "projects"
+    path = root / "World of Numbers"
+    path.mkdir(parents=True)
+    (root / "other").mkdir()
+    (root / ".private").mkdir()
+    (root / "link").symlink_to(path)
+    with client(all_chats=True) as c:
+        config = c.get("/api/config").json()
+        label = "~/projects/World of Numbers"
+        assert set(config["availableDirectories"]) == {label, "~/projects/other"}
+        fake["projects"] = [
+            {"id": "desktop", "name": "Numbers", "roots": [{"path": str(path)}]}
+        ]
+        fresh = c.get("/api/config?refreshProjects=true").json()
+        assert fresh["projectPaths"]["Numbers"] == label
+        assert fresh["availableDirectories"] == ["~/projects/other"]
+        result = c.post("/api/projects", json={"path": label}, headers=HEADERS)
+        assert result.json()["name"] == "Numbers"
+        assert "project/create" not in fake["calls"]
+
+
+def test_remove_project_keeps_folder_and_can_reopen(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    folder = tmp_path / "code"
+    folder.mkdir()
+    file = folder / "notes.txt"
+    file.write_text("keep")
+    fake["projects"] = [{"id": "old", "name": "code", "roots": [{"path": str(folder)}]}]
+    fake["cwd"] = str(folder)
+    options = {"all_chats": True, "project_root": folder, "project_ids": {"web": "old"}}
+    url = "/api/projects/remove"
+    with client(**options) as c:
+        config = c.get("/api/config").json()
+        target = {
+            "path": "~/code",
+            "projectId": config["projectIds"]["web"],
+            "confirmed": True,
+        }
+        result = c.post(url, json=target, headers=HEADERS)
+        assert result.is_success and not result.json()["projects"]
+        assert not fake["projects"] and file.read_text() == "keep"
+        assert c.get("/api/threads/" + ID).is_success
+    with client(**options) as c:
+        config = c.get("/api/config").json()
+        assert not config["projects"] and "~/code" in config["availableDirectories"]
+        assert c.post(
+            "/api/projects", json={"path": "~/code"}, headers=HEADERS
+        ).is_success
+        assert c.post(url, json=target, headers=HEADERS).status_code == 409
+        assert fake["projects"]
+        assert file.read_text() == "keep"
+
+
+def test_remove_requires_confirmed_single_project(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    folder = tmp_path / "code"
+    folder.mkdir()
+    root = {"path": str(folder)}
+    entry = {"id": "id", "name": "code", "roots": [root]}
+    fake["projects"] = [entry]
+    url = "/api/projects/remove"
+    target = {"path": "~/code", "projectId": "id", "confirmed": True}
+    for options in ({"write": False, "all_chats": True}, {"all_chats": False}):
+        with client(**options) as c:
+            assert c.post(url, json=target, headers=HEADERS).status_code == 403
+    with client(all_chats=True) as c:
+        assert (
+            c.post(url, json=dict(target, confirmed=False), headers=HEADERS).status_code
+            == 400
+        )
+        for entries in [
+            [dict(entry, roots=[root, {"path": str(tmp_path / "elsewhere")}])],
+            [entry, dict(entry, id="another")],
+            [dict(entry, roots=[{"path": str(tmp_path / "moved")}])],
+        ]:
+            fake["projects"] = entries
+            assert c.post(url, json=target, headers=HEADERS).status_code == 409
+        assert "project/delete" not in fake["calls"]
+        fake.update(projects=[entry], reject_delete=True)
+        assert c.post(url, json=target, headers=HEADERS).status_code == 502
+        assert (
+            c.get("/api/config?refreshProjects=true").json()["projectIds"]["code"]
+            == "id"
+        )
+
+
 def test_trash_confirmed_project_and_restore_files(fake, tmp_path, monkeypatch):
     monkeypatch.setattr(projects, "HOME", tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local/share"))
@@ -3588,6 +3677,48 @@ def test_trash_confirmed_project_and_restore_files(fake, tmp_path, monkeypatch):
         assert path.is_dir()
 
 
+def test_trash_startup_project_and_restart(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "HOME", tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local/share"))
+    folder = tmp_path / "projects" / "agent-pocket"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(projects, "__file__", str(folder / "projects.py"))
+    label = "~/projects/agent-pocket"
+    fake["projects"] = [
+        {"name": "web", "id": "original", "roots": [{"path": str(folder)}]}
+    ]
+    options = {
+        "all_chats": True,
+        "project_root": folder,
+        "project_ids": {"web": "original"},
+    }
+    with client(**options) as c:
+        assert c.get("/api/config").json()["projectPaths"] == {"web": label}
+        target = c.post(
+            "/api/directories", json={"path": label}, headers=HEADERS
+        ).json()["trash"]
+        assert target["projectId"] == "original"
+        result = c.post(
+            "/api/directories/trash",
+            json=dict(target, confirmed=True),
+            headers=HEADERS,
+        ).json()
+        assert not result["projects"] and not result["projectPaths"]
+        assert not fake["projects"] and not folder.exists()
+    with client(**options) as c:
+        assert not c.get("/api/config").json()["projects"]
+        (trashed,) = (tmp_path / ".local/share/Trash/files").iterdir()
+        trashed.rename(folder)
+        c.post(
+            "/api/projects", json={"path": label}, headers=HEADERS
+        ).raise_for_status()
+    with client(**options) as c:
+        target = c.post(
+            "/api/directories", json={"path": label}, headers=HEADERS
+        ).json()["trash"]
+        assert target["projectId"] == fake["projects"][0]["id"] != "original"
+
+
 def test_trash_boundaries_and_active_descendant(fake, tmp_path, monkeypatch):
     monkeypatch.setattr(projects, "HOME", tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local/share"))
@@ -3604,12 +3735,11 @@ def test_trash_boundaries_and_active_descendant(fake, tmp_path, monkeypatch):
             ).json()
 
         target = dict(browse("~/work")["trash"], confirmed=True)
-        for label in ("~", "~/service", "~/service/app"):
-            assert "trash" not in browse(label)
-            assert (
-                c.post(url, json=dict(target, path=label), headers=HEADERS).status_code
-                == 409
-            )
+        assert "trash" not in browse("~")
+        assert (
+            c.post(url, json=dict(target, path="~"), headers=HEADERS).status_code == 409
+        )
+        assert "trash" in browse("~/service/app")
         fake.update(busy=True, cwd=str(path / "sub"))
         assert c.post(url, json=target, headers=HEADERS).status_code == 409
         fake["busy"] = False

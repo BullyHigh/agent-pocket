@@ -3,6 +3,8 @@ import { displayReply, type QuestionReply } from './questionReplies'
 export interface Config {
   projects: string[]
   projectPaths?: Record<string, string>
+  projectIds?: Record<string, string>
+  availableDirectories?: string[]
   canBrowse?: boolean
   unregistered?: Record<string, string>
   writable: boolean
@@ -23,7 +25,9 @@ export interface TrashTarget {
   identity: string
   projectId: string | null
 }
-export type TrashResult = Pick<Config, 'projects' | 'projectPaths' | 'unregistered'> & { warning?: string }
+export type ProjectTarget = { path: string; projectId: string }
+export type ProjectOptions = Pick<Config, 'projects' | 'projectPaths' | 'projectIds' | 'unregistered' | 'availableDirectories'>
+export type TrashResult = ProjectOptions & { warning?: string }
 export interface ModelOption {
   id: string
   name: string
@@ -237,8 +241,9 @@ export interface Client {
   cancelCompact(id: string, request: string): Promise<void>
   usage(): Promise<UsageReport>
   resetQuota(): Promise<{ outcome: ResetOutcome }>
-  config(): Promise<Config>
+  config(refreshProjects?: boolean): Promise<Config>
   openProject(path: string, name?: string): Promise<{ name: string }>
+  removeProject(target: ProjectTarget): Promise<ProjectOptions>
   browse(path?: string): Promise<Directory>
   trash(target: TrashTarget): Promise<TrashResult>
   models(): Promise<ModelOption[]>
@@ -375,8 +380,9 @@ const real: Client = {
     resetRequest = undefined
     return result
   },
-  config: () => get('config'),
+  config: (refresh) => get(refresh ? 'config?refreshProjects=true' : 'config'),
   openProject: (path, name) => get('projects', { path, name }),
+  removeProject: (target) => get('projects/remove', { ...target, confirmed: true }),
   browse: (path) => get('directories', { path }),
   trash: (target) => get('directories/trash', { ...target, confirmed: true }),
   models: () => get('models'),
